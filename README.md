@@ -63,13 +63,15 @@ Related LiteLLM security resources:
 Imagine you have a RAG system and want to compare embedding encoders and
 rerankers. You will define a group for each combination in `config.yaml`.
 
-Both groups also include the LLMs: Mistral (inference), Guard, Judge, and LiteLLM entries.
+Both groups also include the LLMs: Qwen2.5-14B (inference), Guard, Qwen2.5-7B
+(judge), and LiteLLM entries. The alternative `rag_old` group uses Mistral as
+`inference_old`.
 They are configured in `model_groups`:
 
 ```yaml
 model_groups:
-  rag: [mistral, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
-  rag_old: [mistral, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
+  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
+  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
 ```
 
 Then run simply with --start which will create not existing containers.
@@ -113,8 +115,9 @@ Client (Copilot, RAG app, ...)
 |              v                                          |
 | Docker host ports bound to 127.0.0.1                    |
 |   8003 -> [vLLM: Guard]                                 |
-|   8001 -> [vLLM: Mistral]                               |
-|   8013 -> [vLLM: Judge]                                 |
+|   8001 -> [vLLM: Mistral] (alternative inference)       |
+|   8013 -> [vLLM: Qwen2.5-14B inference]                 |
+|   8018 -> [vLLM: Qwen2.5-7B judge]                      |
 |   8014 -> [vLLM: BGE M3 embeddings]                     |
 |   8015 -> [vLLM: BGE reranker]                          |
 |   8005 -> [vLLM: Coder]  (alternative workload)         |
@@ -427,7 +430,8 @@ harinezumigel-llm-stack litellm --stop &&
 ```
 
 Each backend needs a distinct port and a matching `*_API_BASE`. The example uses
-8003 for Guard, 8013 for the 14B judge, and 8005 for `coder`; LiteLLM uses 4000.
+8003 for Guard, 8013 for the 14B inference model, 8018 for the 7B judge, and
+8005 for `coder`; LiteLLM uses 4000.
 The RAG embedding/reranking backends use 8014/8015 for BGE and 8016/8017 for
 Snowflake/mMARCO. These private backend ports do not need inbound LAN access.
 The launcher expands env references. Whitespace-separated inline comments are
@@ -441,6 +445,7 @@ under `MODEL_ROOT`, for example:
 ├── mistral-7b-instruct-v0.3/
 ├── llama-guard3-8b/
 ├── Qwen2.5-14B-Instruct/
+├── Qwen2.5-7B-Instruct/
 ├── Qwen3-Coder-Next-AWQ/
 ├── bge-m3/
 ├── bge-reranker-v2-m3/
@@ -485,13 +490,14 @@ must exist even for help/list operations. Deployment settings are read from
 Use `/opt/litellm/config/config.yaml` to define model entries, reusable groups,
 and proxy settings. The following sections explain these parts together.
 
-#### A realistic Mistral entry
+#### The alternative Mistral entry
 
-This shortened example illustrates the supplied Mistral 7B profile and how its
-`mistral` alias connects it to the `rag` group. It is for reference: **do not
-replace or edit the existing `mistral_7b` entry for this walkthrough**, and do not
-add a duplicate model or a second `model_list` key. The Guard, judge, and coder
-entries also remain as supplied.
+This shortened example illustrates the supplied Mistral 7B profile and its
+`inference_old` CLI alias; it is an alternative to the `inference` model in the
+`rag` group. This example is for reference: **do not replace or edit the
+existing `mistral_7b` entry for this walkthrough**, and do not add a duplicate
+model or a second `model_list` key. The Guard, judge, and coder entries also
+remain as supplied.
 
 ```yaml
 model_list:
@@ -506,7 +512,7 @@ model_list:
     rebuild: true
     model_info:
       mode: inference
-      alias: mistral
+      alias: inference_old
       model_dir: mistral-7b-instruct-v0.3
       generation_config: vllm
       override_generation_config:
@@ -535,8 +541,10 @@ model_list:
 ```
 
 These are hardware-dependent starting values, not universal sizing rules.
-The example RAG fractions are Mistral 0.27 + Guard 0.16 + judge 0.28 = 0.71;
-`coder` uses 0.90. Fractions are GPU memory budgets, not compute limits.
+The supplied `rag` group budgets 0.35 for inference, 0.16 for Guard, 0.20 for
+the judge, and 0.08 each for embeddings and reranking (0.87 total).
+`rag_old` totals 0.79 with Mistral at 0.27; `coder` uses 0.90. Fractions are
+GPU memory budgets, not compute limits.
 Weights, KV cache, context size, concurrency, and unified-memory behavior all
 affect whether the models actually fit.
 
@@ -555,28 +563,25 @@ be unique. It does not rename an API model. With this entry, vLLM serves
 #### Define reusable groups
 
 Replace the top-level `model_groups` mapping in your installed YAML with this
-mapping, alongside `model_list`. The supplied example already has `rag`,
-`rag_old`, and `quick`; **add `coding` before using the switching commands**:
+mapping, alongside `model_list`. The supplied example already has `rag` and
+`rag_old`; **add `coding` before using the switching commands**:
 
 ```yaml
 model_groups:
   rag:
-    - mistral
+    - inference
     - guard
     - judge
     - bge-m3
     - bge-reranker-v2-m3
     - litellm
   rag_old:
-    - mistral
+    - inference_old
     - guard
     - judge
     - mmarco-reranker
     - snowflake-embedder
     - litellm
-  quick:
-    - mistral
-    - guard
   coding:
     - coder
     - litellm
@@ -826,15 +831,15 @@ port, so similarly prefixed model names are not included in its logs or stops.
 | Start a cross-encoder by CLI alias (mMARCO) | `harinezumigel-llm-stack mmarco-reranker --start` |
 | Start the BGE embedding encoder by CLI alias | `harinezumigel-llm-stack bge-m3-embedder --start` |
 | Start the BGE cross-encoder by CLI alias | `harinezumigel-llm-stack bge-reranker --start` |
-| Select several backends without a group | `harinezumigel-llm-stack mistral guard judge --start` |
-| Wait for one backend with bounded startup logs | `harinezumigel-llm-stack mistral --start --startup-logs` |
-| Enable per-request sampling logs | `harinezumigel-llm-stack mistral --start --request-logging` |
+| Select several backends without a group | `harinezumigel-llm-stack inference guard judge --start` |
+| Wait for one backend with bounded startup logs | `harinezumigel-llm-stack inference_old --start --startup-logs` |
+| Enable per-request sampling logs | `harinezumigel-llm-stack inference_old --start --request-logging` |
 | Use a different readiness deadline | `harinezumigel-llm-stack --group rag --start --startup-timeout 600` |
 | Preview selected recreation | `harinezumigel-llm-stack --group rag --start --recreate --dry-run` |
 | Read-only status of all configured models and LiteLLM | `harinezumigel-llm-stack --status` |
 | Container status for configured models | `harinezumigel-llm-stack all --ps` |
 | Recent grouped log snapshots | `harinezumigel-llm-stack --group rag --show-log --tail 50` |
-| Follow one backend | `harinezumigel-llm-stack mistral --stream-log` |
+| Follow one backend | `harinezumigel-llm-stack inference_old --stream-log` |
 | Follow proxy logs | `harinezumigel-llm-stack litellm --show-log --follow` |
 | Locate Docker and proxy logs | `harinezumigel-llm-stack all --show-log-path` |
 | Clean proxy log files | `harinezumigel-llm-stack litellm --clean-log` |
@@ -845,9 +850,10 @@ argument parser, including log paths, cleanup, status, and startup modifiers.
 Use `--status` alone to list every configured model, including models without
 containers, and the LiteLLM proxy's running/stopped state and PIDs for this
 configuration. Matching containers include `docker ps -a` details: name, state,
-ID, image, uptime/exit status, and published ports. Not-started models appear
-first; running or restarting models appear last, followed by LiteLLM. Unrelated
-containers are excluded.
+readiness, ID, image, uptime/exit status, creation date/time in compact UTC
+format, and published ports.
+Not-started models appear first; running or restarting models appear last,
+followed by LiteLLM. Unrelated containers are excluded.
 
 For running vLLM containers, readiness means an application startup-complete
 message was found in Docker logs since the container's latest start. For
@@ -953,17 +959,18 @@ Preview with `--dry-run` and save any logs you need before cleaning.
 
 ### Call the proxy
 
-With the RAG group running, use the target host's LAN IP from the example above
+With the `rag` group running, use the target host's LAN IP from the example above
 (replace it if yours differs) and replace the placeholder with your proxy master key:
 
 ```bash
 curl http://192.168.100.50:4000/v1/chat/completions \
   -H 'Authorization: Bearer YOUR_LITELLM_MASTER_KEY' \
   -H 'Content-Type: application/json' \
-  -d '{"model":"mistral_7b","messages":[{"role":"user","content":"Explain retrieval-augmented generation briefly."}],"max_tokens":128}'
+  -d '{"model":"qwen2_5_14b_instruct","messages":[{"role":"user","content":"Explain retrieval-augmented generation briefly."}],"max_tokens":128}'
 ```
 
-This calls Mistral directly through the proxy, not the complete RAG workflow.
+This calls the Qwen2.5-14B inference model directly through the proxy, not the
+complete RAG workflow.
 
 ## Troubleshooting and safety
 

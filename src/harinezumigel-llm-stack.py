@@ -1391,7 +1391,7 @@ class LLMStack:
             print(result.stderr.strip())
             sys.exit(1)
 
-        fields = ("Names", "State", "ID", "Image", "Status", "Ports")
+        fields = ("Names", "State", "ID", "Image", "Status", "CreatedAt", "Ports")
         containers: list[dict[str, str]] = []
         for line in result.stdout.splitlines():
             if not line.strip():
@@ -1417,12 +1417,12 @@ class LLMStack:
         rows = [
             (
                 "MODEL",
-                "STATE",
-                "READINESS",
+                "STATE/READY",
                 "CONTAINER",
                 "ID",
                 "IMAGE",
                 "STATUS",
+                "CREATED",
                 "PORTS",
             )
         ]
@@ -1441,27 +1441,46 @@ class LLMStack:
                     if state == "running"
                     else "-"
                 )
+                try:
+                    created_at = datetime.datetime.strptime(
+                        " ".join(container["CreatedAt"].split()[:3]),
+                        "%Y-%m-%d %H:%M:%S %z",
+                    )
+                except ValueError as exc:
+                    print(
+                        "ERROR: Invalid Docker creation timestamp for "
+                        f"{container['Names']}: {exc}"
+                    )
+                    sys.exit(1)
                 rows.append(
                     (
                         model_name,
-                        state,
-                        readiness,
+                        f"{state}/{readiness}" if state == "running" else state,
                         container["Names"],
                         container["ID"],
                         container["Image"],
                         container["Status"],
+                        created_at.astimezone(datetime.timezone.utc).strftime(
+                            "%Y-%m-%d %H:%M:%SZ"
+                        ),
                         container["Ports"] or "-",
                     )
                 )
         rows[1:] = sorted(
             rows[1:],
-            key=lambda row: (row[1] in ("running", "restarting"), row[0], row[3]),
+            key=lambda row: (
+                row[1].startswith(("running/", "restarting")),
+                row[0],
+                row[2],
+            ),
         )
         widths = [max(len(row[index]) for row in rows) for index in range(8)]
         for row in rows:
             line = "  ".join(value.ljust(width) for value, width in zip(row, widths))
-            if row[1] == "running":
-                line = terminal_style(line, code="32" if row[2] == "ready" else "36")
+            if row[1].startswith("running/"):
+                line = terminal_style(
+                    line, code="32" if row[1] == "running/ready" else "36"
+                )
             elif row[1] == "restarting":
                 line = terminal_style(line, code="36")
             print(line)
@@ -3778,8 +3797,8 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "--status",
         action="store_true",
         help=(
-            "Show all configured models with Docker details and LiteLLM process "
-            "status (must be used alone)"
+            "Show all configured models with Docker details, creation time, and "
+            "LiteLLM process status (must be used alone)"
         ),
     )
     parser.add_argument(

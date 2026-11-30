@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11/30/2026 Revision 133]
+
+### Added
+- Add container creation times in compact UTC format to `--status` and combine
+  state and readiness in one column. Report invalid Docker timestamps as errors.
+- Add regression coverage for timestamp formatting and invalid values.
+
+### Changed
+- Update the example RAG groups and README for Qwen2.5-14B inference,
+  Qwen2.5-7B judging, and the `inference_old` Mistral alias. Remove the
+  outdated `quick` group and update the documented GPU memory budgets.
+
 ## [11/18/2026 Revision 125]
 
 ### Added

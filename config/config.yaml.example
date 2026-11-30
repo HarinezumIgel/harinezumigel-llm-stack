@@ -20,22 +20,20 @@ litellm_settings:
 
 model_groups:
   rag:
-    - qwen2.5-7b
+    - inference
     - guard
     - judge
     - bge-m3
     - bge-reranker-v2-m3
     - litellm
   rag_old:
-    - mistral
+    - inference_old
     - guard
     - judge
     - mmarco-reranker
     - snowflake-embedder
     - litellm
-  quick:
-    - qwen2.5-7b
-    - guard
+
 
 
 model_list:
@@ -49,7 +47,9 @@ model_list:
   # - model_info.mode groups startup summaries and log hints only in the launcher.
   # - Missing mode (or chat) displays as Inference; embedding/rerank stay separate.
   # - max_output_tokens: 1 is launcher metadata only for pooling models.
-  # - Each RAG group budgets 0.71 for chat models + 0.08 + 0.08 = 0.87.
+  # - rag budgets 0.71 for inference, guard, and judge, plus 0.08 + 0.08
+  #   for embedding and reranking (0.87 total). rag_old budgets 0.79 total.
+  # - model_info.alias is a launcher shortcut, not a LiteLLM API alias.
   # ---------------------------------------------------------------------------
   # RAG embeddings and reranking
   # Provider model names match --served-model-name, not local directory names.
@@ -200,7 +200,8 @@ model_list:
       max_input_tokens: 768
       max_output_tokens: 64
       max_tokens: 64
-      # Shared Spark budget: guard 0.16 + mistral 0.27 + judge 0.28 = 0.71.
+      # rag: guard 0.16 + inference 0.35 + judge 0.20 = 0.71.
+      # rag_old: guard 0.16 + inference_old 0.27 + judge 0.20 = 0.63.
       gpu_memory_utilization: 0.16
       enforce_eager: true
       ipc: host
@@ -222,6 +223,8 @@ model_list:
       license: "See upstream model license"
       upstream: "https://huggingface.co/meta-llama/Llama-Guard-3-8B"
 
+  # ---------------------------------------------------------------------------
+  # General inference and evaluation models
   # ---------------------------------------------------------------------------
   # model: llama_3_1_8b  alias: llama
   # ---------------------------------------------------------------------------
@@ -271,7 +274,7 @@ model_list:
       upstream: "https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct"
 
   # ---------------------------------------------------------------------------
-  # model: mistral_7b  alias: mistral
+  # model: mistral_7b  alias: inference_old
   # ---------------------------------------------------------------------------
   - model_name: mistral_7b
     litellm_params:
@@ -311,7 +314,7 @@ model_list:
       output_cost_per_token: 0
       description: "Fast general assistant, summaries, command-line help."
       detail: "Mistral 7B v0.3 fast lightweight fallback model with 32K context"
-      alias: "mistral"
+      alias: "inference_old"
       license: "See upstream model license"
       upstream: "https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3"
 
@@ -578,7 +581,7 @@ model_list:
 
 
   # ---------------------------------------------------------------------------
-  # model: qwen2_5_7b_instruct  alias: qwen2.5-7b
+  # model: qwen2_5_7b_instruct  alias: judge
   # ---------------------------------------------------------------------------
   - model_name: qwen2_5_7b_instruct
     litellm_params:
@@ -602,11 +605,11 @@ model_list:
         temperature: 0.7
         top_p: 0.8
         top_k: 20
-      context_length: 32768
-      max_input_tokens: 28672
-      max_output_tokens: 4096
-      max_tokens: 4096
-      gpu_memory_utilization: 0.27
+      context_length: 8192
+      max_input_tokens: 6144
+      max_output_tokens: 2048
+      max_tokens: 1024
+      gpu_memory_utilization: 0.20
       ipc: host
       dtype: auto
       max_num_seqs: 1
@@ -618,15 +621,15 @@ model_list:
       cache_read_input_token_cost: 0
       input_cost_per_token: 0
       output_cost_per_token: 0
-      description: "General-purpose assistant for chat, reasoning, and everyday tasks."
-      detail: "Qwen2.5-7B-Instruct with 32K context and native model precision"
-      alias: "qwen2.5-7b"
+      description: "Small evaluator/judge model for RAG answer assessment."
+      detail: "Qwen2.5-7B-Instruct RAG judge with 8K configured context and native model precision"
+      alias: "judge"
       license: "Apache-2.0"
       upstream: "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"
 
 
   # ---------------------------------------------------------------------------
-  # model: qwen2_5_14b_instruct  alias: judge
+  # model: qwen2_5_14b_instruct  alias: inference
   # ---------------------------------------------------------------------------
   - model_name: qwen2_5_14b_instruct
 
@@ -648,25 +651,24 @@ model_list:
         temperature: 0.0
         top_p: 1.0
 
-      # Native model context is larger, but for judging this is usually enough.
-      context_length: 8192
-      max_input_tokens: 6144
-      max_output_tokens: 2048
-      max_tokens: 1024
+      # Configured context length for the inference model.
+      context_length: 32768
+      max_input_tokens: 28672
+      max_output_tokens: 4096
+      max_tokens: 4096
 
-      # Shares the Spark with mistral and guard; leave memory for the OS.
-      gpu_memory_utilization: 0.28
+      # Shares the Spark with guard, judge, embedding, and reranking in rag.
+      gpu_memory_utilization: 0.35
       enforce_eager: true
 
       ipc: host
 
       dtype: auto
 
-      # Single evaluation request at a time
+      # Single inference request at a time.
       max_num_seqs: 1
 
-      # No need for large batching on a judge
-      max_num_batched_tokens: 2048
+      max_num_batched_tokens: 4096
 
       quantization: null
 
@@ -686,14 +688,13 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
-      description: "Dedicated RAG evaluation and grounding judge."
+      description: "General-purpose inference model for RAG answers."
 
       detail: >
-        Qwen2.5-14B-Instruct configured for deterministic
-        assessment of groundedness, hallucinations,
-        contradictions, completeness, and answer quality.
+        Qwen2.5-14B-Instruct configured for RAG inference with
+        32K context and deterministic generation defaults.
 
-      alias: "judge"
+      alias: "inference"
 
       license: "Apache-2.0"
 

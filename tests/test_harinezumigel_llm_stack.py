@@ -3038,6 +3038,7 @@ class TestStackStatus(unittest.TestCase):
                 "ID": "abc123",
                 "Image": "vllm/example:tag",
                 "Status": "Up 2 hours (healthy)",
+                "CreatedAt": "2026-11-29 15:39:35 +0100 CET",
                 "Ports": "0.0.0.0:8001->8000/tcp",
             },
             {
@@ -3046,6 +3047,7 @@ class TestStackStatus(unittest.TestCase):
                 "ID": "paused123",
                 "Image": "vllm/example:tag",
                 "Status": "Up 1 hour (Paused)",
+                "CreatedAt": "2026-11-29 13:39:35 +0000 UTC",
                 "Ports": "8000/tcp",
             },
             {
@@ -3054,6 +3056,7 @@ class TestStackStatus(unittest.TestCase):
                 "ID": "def456",
                 "Image": "vllm/old:tag",
                 "Status": "Exited (1) 3 minutes ago",
+                "CreatedAt": "2026-11-28 14:39:35 +0000 UTC",
                 "Ports": "",
             },
         ]
@@ -3100,12 +3103,16 @@ class TestStackStatus(unittest.TestCase):
         text = output.getvalue()
         for container in containers[:3]:
             for value in container.values():
-                if value:
+                if value and value != container["CreatedAt"]:
                     self.assertIn(value, text)
         for container in containers[3:]:
             self.assertNotIn(container["Names"], text)
         self.assertIn("missing", text)
         self.assertIn("not created", text)
+        self.assertIn("STATE/READY", text)
+        self.assertIn("running/ready", text)
+        self.assertIn("2026-11-29 14:39:35Z", text)
+        self.assertNotIn("+0000 UTC", text)
         self.assertIn("LiteLLM: running", text)
         self.assertIn("PID(s): 123", text)
         self.assertNotIn("456", text.split("=== LiteLLM Status ===")[1])
@@ -3148,6 +3155,7 @@ class TestStackStatus(unittest.TestCase):
                 "ID": "abc123",
                 "Image": "vllm/example:tag",
                 "Status": "Up 2 hours",
+                "CreatedAt": "2026-11-29 14:39:35 +0000 UTC",
                 "Ports": "8000/tcp",
             },
             {
@@ -3156,6 +3164,7 @@ class TestStackStatus(unittest.TestCase):
                 "ID": "def456",
                 "Image": "vllm/example:tag",
                 "Status": "Exited (0)",
+                "CreatedAt": "2026-11-28 14:39:35 +0000 UTC",
                 "Ports": "",
             },
         ]
@@ -3222,6 +3231,7 @@ class TestStackStatus(unittest.TestCase):
                 "ID": "id",
                 "Image": "image",
                 "Status": state,
+                "CreatedAt": "2026-11-29 14:39:35 +0000 UTC",
                 "Ports": "",
             }
             for name, port, state in (
@@ -3391,6 +3401,14 @@ class TestStackStatus(unittest.TestCase):
             (0, "{}", "", "missing expected text fields"),
             (0, "[]", "", "missing expected text fields"),
             (0, '{"Names": 42}', "", "missing expected text fields"),
+            (
+                0,
+                '{"Names":"vllm-qwen_model-8001","State":"running","ID":"id",'
+                '"Image":"image","Status":"Up 1m","CreatedAt":"unknown",'
+                '"Ports":""}',
+                "",
+                "Invalid Docker creation timestamp",
+            ),
         ]
         for returncode, stdout, stderr, message in cases:
             with self.subTest(stdout=stdout, returncode=returncode):
