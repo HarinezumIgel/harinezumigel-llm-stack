@@ -817,7 +817,7 @@ class TestMultiModel(unittest.TestCase):
         self.data["model_groups"]["stack"] = ["first", "lite-llm", "second"]
         self.data["model_groups"]["proxy"] = ["litellm"]
         self.write_config()
-        selections = [
+        selections: list[tuple[tuple[str, ...], list[str]]] = [
             (("--group", "stack"), ["first", "second", "litellm"]),
             (("first", "llm-lite", "second"), ["first", "second", "litellm"]),
             (("--group", "proxy"), ["litellm"]),
@@ -899,7 +899,8 @@ class TestMultiModel(unittest.TestCase):
                 )
 
     def test_invalid_display_mode_fails_before_launch(self):
-        for mode in (None, "", 42, []):
+        modes: tuple[object, ...] = (None, "", 42, [])
+        for mode in modes:
             with self.subTest(mode=mode):
                 self.data["model_list"][0]["model_info"]["mode"] = mode
                 self.write_config()
@@ -1020,7 +1021,7 @@ class TestMultiModel(unittest.TestCase):
         script = app.RequestLogging.STARTUP.replace(
             app.RequestLogging.FILE, str(mode_file)
         )
-        command = [
+        command: list[str] = [
             "sh",
             "-c",
             script,
@@ -1134,9 +1135,11 @@ class TestMultiModel(unittest.TestCase):
     def test_setting_request_logging_copies_mode_and_dry_run_is_read_only(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
-                copied = []
+                copied: list[str] = []
 
-                def _copy(command, **_kwargs):
+                def _copy(
+                    command: list[str], **_kwargs: Any
+                ) -> subprocess.CompletedProcess[str]:
                     copied.append(Path(command[2]).read_text(encoding="ascii"))
                     self.assertEqual(
                         command[3], f"vllm-model-8101:{app.RequestLogging.FILE}"
@@ -1666,6 +1669,11 @@ class TestMultiModel(unittest.TestCase):
                 "top_k": 20,
             },
             "qwen2_5_1_5b_instruct": {"temperature": 0.0, "top_p": 1.0},
+            "qwen2_5_7b_instruct": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+            },
             "qwen2_5_14b_instruct": {"temperature": 0.0, "top_p": 1.0},
             "qwen3.5": {
                 "temperature": 0.2,
@@ -1754,15 +1762,25 @@ class TestMultiModel(unittest.TestCase):
                 )
             )
             stack.load_models()
-            common = ["mistral_7b", "llama_guard3_8b", "qwen2_5_14b_instruct"]
-            for group, pair in (
-                ("rag", ["bge-m3", "bge-reranker-v2-m3"]),
+            for group, common, pair, expected_budget in (
+                (
+                    "rag",
+                    [
+                        "qwen2_5_14b_instruct",
+                        "llama_guard3_8b",
+                        "qwen2_5_7b_instruct",
+                    ],
+                    ["bge-m3", "bge-reranker-v2-m3"],
+                    0.87,
+                ),
                 (
                     "rag_old",
+                    ["mistral_7b", "llama_guard3_8b", "qwen2_5_7b_instruct"],
                     [
                         "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
                         "Snowflake/snowflake-arctic-embed-l-v2.0",
                     ],
+                    0.79,
                 ),
             ):
                 with self.subTest(group=group):
@@ -1773,7 +1791,7 @@ class TestMultiModel(unittest.TestCase):
                             stack.models[name].gpu_memory_utilization
                             for name in selected[:-1]
                         ),
-                        0.87,
+                        expected_budget,
                     )
 
             for name, (mode, directory, port, context) in profiles.items():
