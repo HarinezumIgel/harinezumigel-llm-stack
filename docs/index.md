@@ -34,6 +34,7 @@ Select models or groups, check configuration, monitor startup, and inspect logs.
 - [How the components fit together](#how-the-components-fit-together)
 - [LiteLLM security incident](#litellm-october-2026-incident)
 - [Get started](#get-started)
+  - [Qwen4 example](#qwen4-example)
 - [Day-to-day commands](#day-to-day-commands)
 - [Preflight checks](#preflight-checks)
 - [Project resources](#project-resources)
@@ -42,20 +43,32 @@ Select models or groups, check configuration, monitor startup, and inspect logs.
 
 ## Recent changes
 
+- **Qwen4:** the example uses an FP8 checkpoint, a pinned per-model image, and
+  the Rust frontend. Its CLI alias is `coder`. The supplied checkpoint requires
+  a reviewed
+  `trust_remote_code: true` opt-in; full-context memory fit is unverified.
+- **Installation:** choose `INSTALL_ROOT` in `config/env.example`, then run
+  `python3 setup.py` to install and configure in one step. It links the command
+  to the installed launcher and provides a separate `test_configured_models.py`
+  command. Reinstalls require
+  `DELETE`, preserve logs and configuration backups, and create a fresh venv.
+- **Configuration discovery:** the installed launcher loads its own `config/env`
+  without a shell export and rejects an `INSTALL_ROOT` that does not match its
+  resolved installation directory.
 - **Configuration checks:** `--check-config` validates settings and reports
   local image availability and registry updates without starting services.
-- **Qwen4:** the example uses an FP8 checkpoint, a pinned per-model image, and
-  the Rust frontend. The supplied checkpoint requires a reviewed
-  `trust_remote_code: true` opt-in; full-context memory fit is unverified.
+  Missing images include `docker pull` guidance preceded by a license-acceptance
+  reminder; no-newer-tag messages explain the applied filters.
 - **Container reuse:** startup compares configured settings with stored Docker
   settings and provides a recreate command for differences. Privileged and
   remote-code settings trigger security warnings.
 - **Preflight and cleanup:** image updates are reported without pulling.
   Docker log cleanup, including dry-run, requires sudo and rejects symlink paths.
-- **Model checker:** `--recreate --preview` shows the plan without confirmation
-  or service changes; actual model checks stop configured services.
 - **Model loading:** `load_format` is now forwarded to vLLM when configured.
   Example models use `load_format: auto`.
+- **`test_configured_models.py`:** `test_configured_models.py --recreate --preview`
+  shows the plan without confirmation or service changes; actual tests stop
+  configured services.
 
 See the [changelog](https://github.com/HarinezumIgel/harinezumigel-llm-stack/blob/main/CHANGELOG.md)
 and [full operating guide](https://github.com/HarinezumIgel/harinezumigel-llm-stack#readme).
@@ -66,16 +79,29 @@ and [full operating guide](https://github.com/HarinezumIgel/harinezumigel-llm-st
 harinezumigel-llm-stack --list
 harinezumigel-llm-stack --check-config
 harinezumigel-llm-stack --status
-harinezumigel-llm-stack --group rag --start --dry-run
-harinezumigel-llm-stack --group rag --start
-harinezumigel-llm-stack guard --stream-log
-harinezumigel-llm-stack --group rag --stop
-python src/test_configured_models.py --recreate --preview
+harinezumigel-llm-stack coder --start --dry-run
+harinezumigel-llm-stack coder --start
+harinezumigel-llm-stack coder --stream-log
+harinezumigel-llm-stack coder --stop
+test_configured_models.py --recreate --preview
 ```
 
 `--check-config` and `--status` must each be used alone. Dry-runs still perform
-Docker, GPU, and potentially network checks. The model-checker command is run
-from the checkout; omit `--recreate` to preview ordinary checks.
+Docker, GPU, and potentially network checks. Setup installs the
+`test_configured_models.py` command in `~/.local/bin`, pointing to the installed
+script; run it from any directory, not the checkout copy.
+Use `test_configured_models.py --preview` to preview tests without recreating
+containers, or `test_configured_models.py --recreate --preview` to preview
+recreation and tests. Neither preview changes services.
+
+`coder` is the configured alias for `qwen4-35b-a3b-fp8`.
+**Before starting, download both its Docker image and the complete Qwen4 LLM
+checkpoint.** These are separate downloads; pulling the image does not replace
+downloading the model weights, tokenizer, configuration, and required model code.
+Store the checkpoint in `$MODEL_ROOT/Qwen4-35B-A3B-FP8`. Nothing is downloaded
+automatically. Follow the [Qwen4 download instructions](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/INSTALL.md#example-qwen4),
+accept the applicable license terms, and review the checkpoint code before
+enabling the required `trust_remote_code` setting.
 
 ## Screenshots
 
@@ -139,12 +165,61 @@ see [project-specific mitigations](https://github.com/HarinezumIgel/harinezumige
 ## Get started
 
 1. Read the [requirements and installation guide](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/INSTALL.md),
-   then run `python3 setup.py` from the repository root to install and configure.
-2. Download complete model files and the selected vLLM image; setup does not
-   download them.
-3. Review models, aliases, groups, and runtime settings using the
+   choose `INSTALL_ROOT` in `config/env.example` (default `/opt/litellm`), then
+   run the combined installer/wizard from the repository root as your normal user:
+   ```bash
+   python3 setup.py
+   ```
+2. **Before starting, manually download the configured Docker image(s) and
+   complete LLM checkpoint.** Review and accept their license terms and any
+   required access agreements. Setup reports image availability but does not
+   download images or models. Find the model download page in
+   `model_info.upstream` and store files under `MODEL_ROOT` in the subdirectory
+   named by `model_info.model_dir`.
+3. Replace placeholder keys and review models, aliases, groups, and runtime
+   settings using the
    [configuration guide](https://github.com/Harinezumigel/harinezumigel-llm-stack#configure-the-deployment).
-4. Preview your selection with `--dry-run`, then start it.
+4. Check the installed configuration and images:
+   ```bash
+   harinezumigel-llm-stack --check-config
+   ```
+   Missing images include pull commands and a license-review reminder.
+   This check does not validate local model files; start/dry-run checks report
+   missing model directories. Nothing is downloaded automatically.
+5. Preview your selection with `--dry-run`, then start it.
+
+Run the installed command from any directory. Active configuration is under
+`$INSTALL_ROOT/config/`, not the checkout. No shell export of `INSTALL_ROOT`
+is needed; its loaded value must match the launcher's installation location.
+To change settings without reinstalling, use the installed wizard:
+
+```bash
+/opt/litellm/venv/bin/python /opt/litellm/src/setup.py --configure-only
+```
+
+Substitute your chosen root if different. Reinstalling instead requires typing
+`DELETE`: setup backs up configuration, retains `logs/`, `install_logs/`, and
+`old_configs/`, and replaces everything else, including the venv. Stop running
+services first. Updated examples initialize the new configuration; backups are
+not automatically restored.
+
+### Qwen4 example
+
+Use `coder` or its full configured name, `qwen4-35b-a3b-fp8`; the directory name
+`Qwen4-35B-A3B-FP8` is not a CLI model name. Qwen4 uses its
+`model_info.docker_image` override rather than the shared `VLLM_DOCKER_IMAGE`.
+See [Qwen4 image and checkpoint downloads](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/INSTALL.md#example-qwen4)
+for the explicit Docker pull and Hugging Face commands.
+
+Review the checkpoint code and dependencies before enabling
+`model_info.trust_remote_code: true`; this permits model-provided code to execute
+in the container. The example's full-context memory fit is unverified.
+With the configured image and checkpoint already downloaded:
+
+```bash
+harinezumigel-llm-stack coder --start --dry-run
+harinezumigel-llm-stack coder --start
+```
 
 Starting a group does not stop other groups or unselected models. Stop the old
 workload explicitly before switching if both cannot fit in memory.

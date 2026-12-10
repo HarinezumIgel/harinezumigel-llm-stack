@@ -1374,7 +1374,41 @@ class TestMultiModel(unittest.TestCase):
         )
         self.assertNotIn("group/batch startup", self.output.getvalue())
 
-    def test_missing_action_and_help_list_all_cli_options(self):
+    def test_missing_action_reports_error_without_help(self):
+        for target in ("first", "litellm"):
+            with self.subTest(target=target):
+                self.output.seek(0)
+                self.output.truncate()
+                with self.assertRaises(SystemExit) as error:
+                    self.run_command(target)
+                self.assertEqual(error.exception.code, 1)
+                text = self.output.getvalue()
+                self.assertTrue(text.startswith("ERROR: Specify an action"))
+                self.assertEqual(len(text.splitlines()), 1)
+
+    def test_unknown_model_reports_error_without_help(self):
+        for action in (
+            ("--start", "--stream-log"),
+            ("--ps",),
+            ("--stop",),
+            ("--show-log",),
+            ("--show-log-path",),
+            ("--clean-log",),
+        ):
+            with self.subTest(action=action):
+                self.output.seek(0)
+                self.output.truncate()
+                with self.assertRaises(SystemExit) as error:
+                    self.run_command("Qwen2.5-7B-Instruct", *action)
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual(
+                    self.output.getvalue().lower(),
+                    "error: unknown model 'qwen2.5-7b-instruct'\n",
+                )
+        self.start.assert_not_called()
+        self.start_litellm.assert_not_called()
+
+    def test_explicit_help_lists_all_cli_options(self):
         options = (
             "--start",
             "--stop",
@@ -1395,17 +1429,8 @@ class TestMultiModel(unittest.TestCase):
             "--list",
             "--help",
         )
-        for target in ("first", "litellm"):
-            with self.subTest(target=target):
-                self.output.seek(0)
-                self.output.truncate()
-                with self.assertRaises(SystemExit) as error:
-                    self.run_command(target)
-                self.assertEqual(error.exception.code, 1)
-                text = self.output.getvalue()
-                for option in options:
-                    self.assertIn(option, text)
-        help_text = self.stack.generate_help()
+        self.run_command("--help")
+        help_text = self.output.getvalue()
         for option in options:
             self.assertIn(option, help_text)
 

@@ -34,6 +34,9 @@ SCRIPT_DIR = PROJECT_DIR / "src"
 sys.path.insert(0, str(SCRIPT_DIR))
 import hls_safe_logs
 
+# Preload the checkout helper before mocked launcher paths redirect sibling imports.
+importlib.import_module("hls_preflight")
+
 # Import the main script as a module
 # Using importlib to handle the file with dashes in the name
 spec = importlib.util.spec_from_file_location(
@@ -3438,15 +3441,154 @@ class TestCLIProgramName(unittest.TestCase):
                 if expected != "harinezumigel-llm-stack":
                     self.assertNotIn("harinezumigel-llm-stack", text)
 
+    def test_no_newer_tags_note_explains_family_date_and_nightly_filters(self) -> None:
+        app = harinezumigel_llm_stack
+        image = "nvcr.io/nvidia/vllm:26.02-py3"
+        notes: dict[str, str] = {}
+        report = app.ConfigCheck([], [], [], image_notes=notes)
+        response = {
+            "images": [
+                {"tag": "26.01-py3", "pushedDate": "2026-01-01T00:00:00Z"},
+                {"tag": "26.02-py3", "pushedDate": "2026-02-01T00:00:00Z"},
+                {"tag": "nightly-py3", "pushedDate": "2026-03-01T00:00:00Z"},
+                {"tag": "26.03-py2", "pushedDate": "2026-03-01T00:00:00Z"},
+            ]
+        }
+        with (
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ),
+            patch.object(app.PreflightChecks, "check_image_update", return_value=None),
+            patch.object(
+                app.PreflightChecks, "_read_registry_json", return_value=response
+            ),
+            patch.object(app.PreflightChecks, "_docker_platform") as platform,
+        ):
+            self.stack._check_config_image(image, report)
+        self.assertIn(f"No newer matching tags found for {image!r}", notes[image])
+        self.assertIn("filters applied: same tag family (pattern:", notes[image])
+        self.assertIn("-py3)", notes[image])
+        self.assertIn("published after '26.02-py3'", notes[image])
+        self.assertIn("nightly tags excluded", notes[image])
+        self.assertNotIn("Docker platform", notes[image])
+        platform.assert_not_called()
+        self.assertEqual(report.warnings, [])
+
+    def test_no_newer_tags_note_includes_applied_platform_filter(self) -> None:
+        app = harinezumigel_llm_stack
+        image = "nvcr.io/nvidia/vllm:26.02-py3"
+        notes: dict[str, str] = {}
+        report = app.ConfigCheck([], [], [], image_notes=notes)
+        response = {
+            "images": [
+                {"tag": "26.02-py3", "pushedDate": "2026-02-01T00:00:00Z"},
+                {"tag": "26.03-py3", "pushedDate": "2026-03-01T00:00:00Z"},
+            ]
+        }
+        with (
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ),
+            patch.object(app.PreflightChecks, "check_image_update", return_value=None),
+            patch.object(
+                app.PreflightChecks, "_read_registry_json", return_value=response
+            ),
+            patch.object(
+                app.PreflightChecks, "_docker_platform", return_value=("linux", "arm64")
+            ),
+            patch.object(
+                app.PreflightChecks,
+                "_registry_tag_platforms",
+                return_value=(f"sha256:{'a' * 64}", {("linux", "amd64")}),
+            ) as inspect,
+        ):
+            self.stack._check_config_image(image, report)
+        self.assertIn("filters applied:", notes[image])
+        self.assertIn("supports Docker platform linux/arm64", notes[image])
+        inspect.assert_called_once_with("nvcr.io/nvidia/vllm:26.03-py3")
+        self.assertEqual(report.warnings, [])
+
+    def test_missing_image_pull_guidance_requires_license_review_first(self) -> None:
+        runner = MagicMock(
+            return_value=subprocess.CompletedProcess([], 1, "", "No such image")
+        )
+        checks = harinezumigel_llm_stack.PreflightChecks("vllm/example:tag", runner)
+        with self.assertRaises(RuntimeError) as error:
+            checks.check_image_available()
+        text = str(error.exception)
+        self.assertIn("review and accept the image publisher's license terms", text)
+        self.assertLess(text.index("Before downloading"), text.index("docker pull"))
+
+    def test_updated_image_pull_guidance_requires_license_review_first(self) -> None:
+        runner = MagicMock(
+            return_value=subprocess.CompletedProcess(
+                [], 0, '{"digest":"sha256:new"}', ""
+            )
+        )
+        checks = harinezumigel_llm_stack.PreflightChecks(
+            "nvcr.io/nvidia/vllm:26.02-py3@sha256:old", runner
+        )
+        with patch.object(checks, "_registry_image_created", return_value="Created"):
+            text = checks.check_image_update()
+        assert text is not None
+        self.assertIn("review and accept the image publisher's license terms", text)
+        self.assertLess(text.index("Before downloading"), text.index("docker pull"))
+
+    def test_newer_tag_pull_guidance_requires_license_review_first(self) -> None:
+        checks = harinezumigel_llm_stack.PreflightChecks(
+            "nvcr.io/nvidia/vllm:26.02-py3", MagicMock()
+        )
+        response = {
+            "images": [
+                {"tag": "26.02-py3", "pushedDate": "2026-02-01T00:00:00Z"},
+                {"tag": "26.03-py3", "pushedDate": "2026-03-01T00:00:00Z"},
+            ]
+        }
+        with (
+            patch.object(checks, "_read_registry_json", return_value=response),
+            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(
+                checks,
+                "_registry_tag_platforms",
+                return_value=(f"sha256:{'a' * 64}", {("linux", "arm64")}),
+            ),
+        ):
+            text = checks.check_newer_image_tags(include_digests=True)
+            without_commands = checks.check_newer_image_tags()
+        assert text is not None
+        assert without_commands is not None
+        self.assertIn("review and accept the image publisher's license terms", text)
+        self.assertLess(text.index("Before downloading"), text.index("docker pull"))
+        self.assertNotIn("docker pull", without_commands)
+        self.assertNotIn("Before downloading", without_commands)
+
     def test_parser_error_uses_invoked_filename(self) -> None:
-        output = io.StringIO()
-        with patch.object(sys, "argv", ["/tmp/bin/llm", "--invalid-option"]):
-            with redirect_stderr(output), self.assertRaises(SystemExit) as error:
+        cases = (
+            (["--invalid-option"], "unrecognized arguments: --invalid-option"),
+            (["--startup-timeout"], "expected one argument"),
+            (["--startup-timeout", "bad"], "invalid float value"),
+            (["--quiet", "--startup-logs"], "mutually exclusive"),
+            (["--request-logging", "--disable-log-requests"], "not allowed with"),
+        )
+        for arguments, message in cases:
+            output = io.StringIO()
+            with (
+                self.subTest(arguments=arguments),
+                patch.object(sys, "argv", ["/tmp/bin/llm", *arguments]),
+                redirect_stderr(output),
+                self.assertRaises(SystemExit) as error,
+            ):
                 harinezumigel_llm_stack.parse_args()
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn("usage: llm ", output.getvalue())
-        self.assertIn("llm: error:", output.getvalue())
-        self.assertNotIn("harinezumigel-llm-stack", output.getvalue())
+            self.assertEqual(error.exception.code, 2)
+            self.assertTrue(output.getvalue().startswith("ERROR: llm: "))
+            self.assertIn(message, output.getvalue())
+            self.assertEqual(len(output.getvalue().splitlines()), 1)
+            self.assertNotIn("usage:", output.getvalue())
+            self.assertNotIn("harinezumigel-llm-stack", output.getvalue())
 
     def test_banner_uses_invoked_filename(self) -> None:
         output = io.StringIO()

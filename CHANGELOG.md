@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Install a `~/.local/bin/test_configured_models.py` symlink to the installed
+  test script, alongside the launcher command. Document the script by name
+  and use its command directly from any working directory.
+- Show a license-review/acceptance reminder before image download commands in
+  configuration checks, including missing images, digest updates, and newer tags.
+- Explain the tag-family, publication-date, nightly, and applicable Docker
+  platform filters when image checks find no newer matching tags.
 - Add an interactive deployment setup wizard with private logs and an explicit
   Qwen4 remote-code prompt.
 - Validate model-declared required settings before startup. The Qwen4 example
@@ -28,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reruns the wizard on a current installation.
 - Move concise setup steps to `INSTALL.md` and make `/opt/litellm/config/` the
   explicit location for deployment-specific changes.
+- Expand `INSTALL.md` with a quick-start path and detailed Qwen4 instructions
+  using its `coder` alias. Document manual image/checkpoint downloads before
+  starting, explicit digest-pinned Docker pull and Hugging Face commands,
+  upstream download URLs, and license/access acceptance requirements.
+- Refresh the landing page with `setup.py`, `--check-config`, installed
+  `test_configured_models.py` commands, and Qwen4 examples. Separate
+  checkout-based development tests from installed CLI use in the contributor guide.
+- Read the installation root from `INSTALL_ROOT` in `config/env.example`.
+  Reinstallation requires `DELETE`, backs up configuration, preserves
+  `logs/`, `install_logs/`, and `old_configs/`, and always creates a new venv
+  using the checkout's reviewed dependencies and configuration examples.
 - Pin LiteLLM to the reviewed 1.108.28 LTS wheel with platform-specific
   SHA-256 hashes; retain Prisma 0.15.0 and PyYAML 6.0.3, which satisfy its
   declared dependency ranges.
@@ -40,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the README and landing page with recent changes and command overviews.
 
 ### Fixed
+- Keep CLI parameter and model errors concise instead of appending usage or
+  full help; explicit `--help` still shows the complete guide.
+- Locate runtime configuration from the resolved installed launcher path before
+  requiring `INSTALL_ROOT`. Reject a configured root that resolves elsewhere
+  instead of switching installations; normal use needs no shell export.
+- Document installed `test_configured_models.py` commands and separate
+  checkout-based tests from installed runtime use. Clarify that `--check-config` reports missing
+  images, while start/dry-run checks report missing model directories.
 - Refuse container reuse when a required setting or configured
   `trust_remote_code` differs from Docker's stored configuration or cannot be
   verified; leave already-running containers untouched.
@@ -63,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop log cleanup when a symlink is encountered in a target path. Docker log
   inspection and truncation use the same no-follow file handle; even dry-run
   inspection now requires sudo.
-- Allow the model checker's `--recreate --preview` without confirmation.
+- Allow `test_configured_models.py --recreate --preview` without confirmation.
 - Update the example NVIDIA image to 26.11 and pin the Qwen4 image by digest.
   The Qwen4 example uses the `qwen4-35b-a3b-fp8` name and disables MTP.
 
@@ -97,7 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explicit `docker pull` command when missing rather than downloading them.
   Driver probes and backend launches disable Docker's automatic image pull.
 - Check the complete configuration and selected models' effective images in
-  the model checker before changing services.
+  `test_configured_models.py` before changing services.
 - Report already-empty Docker logs without truncating them again during cleanup.
 - Show Docker privilege, Rust frontend, tensor parallelism and FlashInfer
   autotune settings in the vLLM startup summary; style the vLLM length label

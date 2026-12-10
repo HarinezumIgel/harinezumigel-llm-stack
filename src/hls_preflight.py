@@ -16,6 +16,11 @@ from urllib.request import urlopen
 
 from hls_terminal import terminal_print as print
 
+_IMAGE_DOWNLOAD_LICENSE_NOTICE = (
+    "Before downloading, review and accept the image publisher's license terms "
+    "and any required access agreement."
+)
+
 
 class CommandRunner(Protocol):
     """Callable interface used to run checked host and Docker commands."""
@@ -48,6 +53,7 @@ class PreflightChecks:
     def __init__(self, image: str, command_runner: CommandRunner) -> None:
         self.image = image
         self._run_command = command_runner
+        self.newer_tag_filters: list[str] = []
 
     def check_image_available(self, *, include_id: bool = False) -> str | None:
         """Require the configured image to exist locally before launching."""
@@ -76,6 +82,7 @@ class PreflightChecks:
             command = shlex.join(["docker", "pull", self.image])
             raise RuntimeError(
                 f"Docker image {self.image!r} is not available locally.\n"
+                f"{_IMAGE_DOWNLOAD_LICENSE_NOTICE}\n"
                 f"Download it with: {command}\nThen retry."
             )
         raise RuntimeError(
@@ -193,6 +200,7 @@ class PreflightChecks:
                 f"The registry digest for {self.image!r} differs from the local "
                 "image. Review the available image update; nothing was downloaded."
                 f"\n{created_details}"
+                f"\n{_IMAGE_DOWNLOAD_LICENSE_NOTICE}"
                 f"\nDownload command: {pull_command}{pin_details}"
                 "\nRecreate existing containers to use the updated image."
             )
@@ -200,6 +208,7 @@ class PreflightChecks:
 
     def check_newer_image_tags(self, *, include_digests: bool = False) -> str | None:
         """Find tags published after the configured tag in supported registries."""
+        self.newer_tag_filters = []
         reference = self.image.split("@", 1)[0]
         if "@" in self.image and not self._has_tag(reference):
             return self._image_update_warning(
@@ -220,6 +229,11 @@ class PreflightChecks:
             if baseline is None:
                 raise ValueError(f"configured tag {tag!r} was not found")
             family = self._tag_family_pattern(repository, tag)
+            self.newer_tag_filters = [
+                f"same tag family (pattern: {family.pattern})",
+                f"published after {tag!r}",
+                "nightly tags excluded",
+            ]
             newer = sorted(
                 (
                     (name, date)
@@ -243,6 +257,9 @@ class PreflightChecks:
 
         try:
             platform = self._docker_platform()
+            self.newer_tag_filters.append(
+                f"supports Docker platform {platform[0]}/{platform[1]}"
+            )
             candidates: list[tuple[str, datetime, str]] = []
             for name, date in newer:
                 tag_reference = f"{repository}:{name}"
@@ -267,6 +284,8 @@ class PreflightChecks:
                 else f"          {'Tag':<{width}}  Published (UTC)"
             ),
         ]
+        if include_digests:
+            lines.insert(1, _IMAGE_DOWNLOAD_LICENSE_NOTICE)
         for index, (name, date, digest) in enumerate(candidates):
             published = date.astimezone(timezone.utc).isoformat(timespec="seconds")
             marker = "LATEST  " if index == 0 else "        "

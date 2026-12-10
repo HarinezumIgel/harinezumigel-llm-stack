@@ -21,13 +21,13 @@ Your host architecture, GPU, and driver must support the selected vLLM image.
 ## Contents
 
 - **Overview:** [Recent changes](#recent-changes) · [Quick commands](#quick-commands) ·
-  [Screenshots](#screenshots) · [Videos](#videos) ·
-  [RAG example](#use-case-experiment-with-rag-encoders-and-rerankers)
+  [RAG example](#use-case-experiment-with-rag-encoders-and-rerankers) ·
+  [Screenshots](#screenshots) · [Videos](#videos)
 - **Set up:** [Architecture](#components-at-a-glance) ·
   [Install](INSTALL.md) ·
   [Configure](#configure-the-deployment)
 - **Operate:** [Run and switch workloads](#run-and-switch-workloads) ·
-  [CLI reference](#cli-reference) · [Model checker](#check-all-configured-models) ·
+  [CLI reference](#cli-reference) · [test_configured_models.py](#check-all-configured-models) ·
   [Troubleshooting and safety](#troubleshooting-and-safety)
 - **Project:** [Security incident](#litellm-october-2026-incident) ·
   [Development](#development-and-project-information) · [Credits](#credits) ·
@@ -38,22 +38,32 @@ Your host architecture, GPU, and driver must support the selected vLLM image.
 Since the last GitHub update:
 
 - **One-step installation:** `python3 setup.py` installs the stack and runs the
-  interactive configuration wizard; there is no separate `install.sh` step.
+  interactive configuration wizard. It creates command symlinks for
+  `harinezumigel-llm-stack` and `test_configured_models.py` in `~/.local/bin`.
+  Reinstallation requires `DELETE`, backs up configuration, retains log/backup
+  directories, and always creates a new venv.
+- **Installation paths:** choose `INSTALL_ROOT` in `config/env.example`.
+  The installed launcher loads its own `config/env` without a shell export
+  and rejects a configured root that differs from its resolved location.
 - **Configuration diagnostics:** `--check-config` validates configuration and
   environment references, checks local images, and reports image update
   information without starting services.
 - **Qwen4 and vLLM options:** a Qwen4 FP8 example adds a per-model image, Rust
-  frontend, and longer startup timeout. It requires a reviewed
-  `trust_remote_code: true` opt-in for the supplied checkpoint; full-context
-  memory fit is unverified. Watch [Watch the live-command demo](assets/videos/qwen4-live-demo.mp4).
+  frontend, and longer startup timeout. Use its `coder` alias, and download
+  both the Docker image and complete LLM checkpoint before starting.
+  The supplied checkpoint requires a reviewed `trust_remote_code: true` opt-in; full-context
+  memory fit is unverified. Watch the [live-command demo](assets/videos/qwen4-live-demo.mp4).
 - **Safer reuse:** startup compares configured container settings with Docker's
   stored settings and shows differences and a recreate command. Security
   warnings highlight privileged mode and trusted remote code.
 - **Image checks:** images must already be present locally; registry and
-  platform-aware tag checks suggest updates without pulling them.
-- **Model checker and logs:** `--recreate --preview` previews sequential model
-  checks; actual checks stop configured services. Log cleanup rejects symlink
-  paths and requires sudo for Docker logs, even in dry-run.
+  platform-aware tag checks suggest updates without pulling them. Pull guidance
+  includes license-acceptance reminders; no-newer-tag messages explain filters.
+- **`test_configured_models.py` and logs:** `test_configured_models.py --recreate --preview`
+  previews sequential model tests; actual tests stop configured services.
+  Log cleanup rejects symlink paths and requires sudo for Docker logs, even in dry-run.
+- **Concise errors:** parameter, model, and configuration errors do not append
+  usage or full help. Request the guide explicitly with `--help`.
 - **Model loading:** `load_format` is now forwarded to vLLM when configured;
   example models use `load_format: auto`.
 
@@ -66,16 +76,65 @@ See the [changelog](CHANGELOG.md) for details.
 | List aliases and groups | `harinezumigel-llm-stack --list` |
 | Check configuration and images | `harinezumigel-llm-stack --check-config` |
 | Check all configured service status | `harinezumigel-llm-stack --status` |
-| Preview, then start a group | `harinezumigel-llm-stack --group rag --start --dry-run`<br>`harinezumigel-llm-stack --group rag --start` |
-| Preview recreation after config changes | `harinezumigel-llm-stack --group rag --start --recreate --dry-run` |
-| Inspect or follow logs | `harinezumigel-llm-stack guard --show-log --tail 100`<br>`harinezumigel-llm-stack guard --stream-log` |
-| Stop a group | `harinezumigel-llm-stack --group rag --stop` |
-| Preview model smoke tests | `python src/test_configured_models.py --preview` |
+| Preview, then start Qwen4 (`coder` alias) | `harinezumigel-llm-stack coder --start --dry-run`<br>`harinezumigel-llm-stack coder --start` |
+| Preview Qwen4 recreation after config changes | `harinezumigel-llm-stack coder --start --recreate --dry-run` |
+| Inspect or follow Qwen4 logs | `harinezumigel-llm-stack coder --show-log --tail 100`<br>`harinezumigel-llm-stack coder --stream-log` |
+| Stop Qwen4 | `harinezumigel-llm-stack coder --stop` |
+| Start the alternative RAG workload | `harinezumigel-llm-stack --group rag --start` |
+| Preview model smoke tests | `test_configured_models.py --preview` |
+| Preview model recreation and smoke tests | `test_configured_models.py --recreate --preview` |
 
 `--check-config` and `--status` are standalone commands. Dry-runs still perform
 Docker, GPU, and potentially network checks. Recreation requires `rebuild: true`
 and deletes container-local data; mounted model files are retained. For details,
-see the [CLI reference](#cli-reference) and [model checker](#check-all-configured-models).
+see the [CLI reference](#cli-reference) and [test_configured_models.py](#check-all-configured-models).
+
+**Before a start or start dry-run, download both the configured Docker image(s)
+and the complete LLM checkpoint.** They are separate downloads; pulling an image
+does not download the model weights. For Qwen4, use the `model_info.docker_image`
+override and store the checkpoint in `$MODEL_ROOT/Qwen4-35B-A3B-FP8`.
+Review and accept the applicable licenses and assess the checkpoint code before
+enabling `trust_remote_code`. See the
+[Qwen4 download and startup instructions](INSTALL.md#example-qwen4).
+
+## Use case: experiment with RAG encoders and rerankers
+
+A group is a named, ordered selection in `model_groups` in `config.yaml`.
+`--group rag` applies the command to that group's models and LiteLLM.
+The example defines two RAG groups: `rag` uses Qwen2.5-14B and BGE;
+`rag_old` uses Mistral, Snowflake, and mMARCO. Both include Guard, Judge,
+and LiteLLM:
+
+```yaml
+model_groups:
+  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
+  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
+```
+
+Download every selected model's checkpoint and effective Docker image first.
+`--start` creates missing backend containers and reuses existing ones;
+`--stop` stops the selected services but leaves their containers in place.
+Starting a group does not stop other groups or unselected models. Stop the
+previous workload first if both cannot fit in memory. Shared group members
+refer to the same services, not separate instances.
+
+```bash
+# Preview, then start the BGE-based RAG group.
+harinezumigel-llm-stack --group rag --start --dry-run
+harinezumigel-llm-stack --group rag --start
+
+# After stopping client traffic, switch to the alternative encoder/reranker.
+harinezumigel-llm-stack --group rag --stop &&
+  harinezumigel-llm-stack --group rag_old --start
+
+# Stop the group, check recent logs, or follow one backend's logs.
+harinezumigel-llm-stack --group rag_old --stop
+harinezumigel-llm-stack --group rag_old --show-log --tail 50
+harinezumigel-llm-stack snowflake-embedder --stream-log
+```
+
+The launcher manages services; the client application orchestrates the RAG
+pipeline and decides when to call inference, Guard, Judge, embeddings, or reranking.
 
 ## Screenshots
 
@@ -90,12 +149,6 @@ see the [CLI reference](#cli-reference) and [model checker](#check-all-configure
 
 ### Checking configuration
 ![Configuration check](assets/pics/Config_Check.png)
-
-## Videos
-
-- [Qwen4 live-command demo](assets/videos/qwen4-live-demo.mp4)
-- [Qwen4 live-command demo (security copy)](assets/videos/qwen4-live-demo-security.mp4)
-- [RAG group live-command demo](assets/videos/rag-group-live-demo.mp4)
 
 ## Legal
 >  **Important** Provided **as is**, without warranty. Read the [disclaimer](#disclaimer)
@@ -129,36 +182,6 @@ Related LiteLLM security resources:
 
 - [Upstream advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 - [Upstream investigation](https://docs.litellm.ai/blog/security-incident-oct-21-2026-attack-chain)
-
-## Use case: experiment with RAG encoders and rerankers
-
-The example defines two RAG groups in `config.yaml`. `rag` uses Qwen2.5-14B
-and BGE; `rag_old` uses Mistral, Snowflake, and mMARCO. Both include Guard,
-Judge, and LiteLLM:
-
-```yaml
-model_groups:
-  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
-  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
-```
-
-`--start` creates missing containers and reuses existing ones; `--stop` leaves
-containers in place.
-
-```bash
-# Create and start the BGE-based RAG group the first time.
-harinezumigel-llm-stack --group rag --start --dry-run
-harinezumigel-llm-stack --group rag --start
-
-# After stopping client traffic, switch to the alternative encoder/reranker.
-harinezumigel-llm-stack --group rag --stop &&
-  harinezumigel-llm-stack --group rag_old --start
-
-# Stop the group, check recent logs, or follow one backend's logs.
-harinezumigel-llm-stack --group rag_old --stop
-harinezumigel-llm-stack --group rag_old --show-log --tail 50
-harinezumigel-llm-stack snowflake-embedder --stream-log
-```
 
 ## Components at a glance
 
@@ -200,28 +223,53 @@ Review [Docker and UFW security](SECURITY.md#critical-security-note-on-docker--u
 
 ## Installation
 
-From the repository root, run:
+Choose `INSTALL_ROOT` in `config/env.example` before installing; it defaults
+to `/opt/litellm` and must be an absolute path ending in `litellm`, with at least
+two components below `/`. From the repository root, run as your normal user:
 
 ```bash
 python3 setup.py
 ```
 
-This installs the stack and guides you through configuration in one run.
-Model files and the selected vLLM image must still be downloaded separately.
+This installs the stack and guides you through configuration in one run, but
+does not download Docker images/model checkpoints or start services.
+The configured image(s) and complete LLM checkpoint must be downloaded manually
+before starting. Setup reports image availability; `--check-config` reports
+missing images with pull guidance. Start/dry-run checks report missing model
+directories. Review and accept each publisher's license/access requirements.
 See [INSTALL.md](INSTALL.md) for requirements, prompts, and reinstall safety.
-**Deployment configuration is in `/opt/litellm/config/`**; the checkout's
-`config/` directory contains example files.
+
+Setup creates two symlinks under `~/.local/bin`:
+
+- `harinezumigel-llm-stack` → `$INSTALL_ROOT/src/harinezumigel-llm-stack.py`
+- `test_configured_models.py` → `$INSTALL_ROOT/src/test_configured_models.py`
+
+Both use installed scripts, not the checkout. Symlink creation failures abort
+installation; existing regular files require confirmation before
+replacement. If `~/.local/bin` is not already on `PATH`, setup warns; add
+`export PATH="$HOME/.local/bin:$PATH"` to your shell profile.
+
+**Deployment configuration is in `$INSTALL_ROOT/config/`**; the checkout's
+`config/` directory contains example files. Paths below use the default root;
+substitute your chosen root if different.
 
 ## Configure the deployment
 
 The installer initializes `/opt/litellm/config/env` and
 `/opt/litellm/config/config.yaml` from the
-[env example](config/env.example) and
+[env.example](config/env.example) and
 [config.yaml example](config/config.yaml.example), then runs the configuration
 wizard. Review and edit the installed files as needed before starting anything;
 the catalog includes alternative models, not a recommendation to run them all.
 To rerun only the wizard on a current installation, see
 [Configure the deployment](INSTALL.md#configure-the-deployment).
+
+Use the installed command from any working directory. It resolves its symlink
+to locate the installation, loads that installation's `config/env` into its
+process environment, and requires `INSTALL_ROOT` to resolve to the same root.
+Missing/empty or mismatched values are errors; it never switches installations.
+No manual shell export is needed. Do not run the runtime launcher from the
+checkout. See [configuration discovery](INSTALL.md#how-the-launcher-finds-configuration).
 
 - **`config.yaml` defines the models:** their names, aliases, groups, and runtime
   settings. See the [config.yaml guide](#configyaml-guide-models-groups-and-runtime-settings).
@@ -233,6 +281,8 @@ To rerun only the wizard on a current installation, see
 
 Edit `/opt/litellm/config/env`:
 
+- Keep `INSTALL_ROOT` equal to the installation's location. It is not a way
+  to redirect the launcher to another installation.
 - Set `MODEL_ROOT` to the parent directory containing your model directories
   and `VLLM_MODEL_VOLUME` to mount
   that same directory at `/models` (example: `/opt/models:/models`).
@@ -240,6 +290,7 @@ Edit `/opt/litellm/config/env`:
 - Check `LITELLM_BIN` and `LITELLM_VENV_ACTIVATE` point to your proxy environment.
 - Choose a `VLLM_DOCKER_IMAGE` compatible with your host; check `nvidia-smi`
   and the image's requirements rather than assuming the example tag fits.
+  It applies to all models unless `model_info.docker_image` overrides it.
   Pin it with `@sha256:...`, as in the example, so a moved tag cannot silently
   change the selected image. Docker verifies the manifest and layer digests;
   a separate checksum implementation is unnecessary. See
@@ -316,75 +367,84 @@ under `MODEL_ROOT`, for example:
 └── mmarco-mMiniLMv2-L12-H384-v1/
 ```
 
-Download complete weights, tokenizer, and configuration files from the upstream
-repository, subject to its license and access requirements. If you choose a
-different root, update both `MODEL_ROOT` and `VLLM_MODEL_VOLUME`. For example:
+Find the model's download source in its `model_info.upstream` entry in
+`config/config.yaml`. Follow its repository URL or publisher guidance.
+Review and accept the applicable license and any required gated-access agreement
+before downloading or using the checkpoint; authenticate with `hf auth login`
+if access requires it. Download complete weights, tokenizer, configuration, and
+required model code. The installer does not accept licenses on your behalf.
+
+If you choose a different root, update both `MODEL_ROOT` and
+`VLLM_MODEL_VOLUME`. For Qwen4, with the Hugging Face `hf` CLI available:
 
 ```bash
-hf download mistralai/Mistral-7B-Instruct-v0.3 \
-  --local-dir /opt/models/mistral-7b-instruct-v0.3
+hf download Qwen/Qwen4-35B-A3B-FP8 \
+  --local-dir /opt/models/Qwen4-35B-A3B-FP8
 ```
 
 The launcher does not download models. Keep weights and other persistent data
-on mounted host storage. The deployment base is fixed as `/opt/litellm`;
-`LITELLM_CONFIG` is not used.
+on mounted host storage. The deployment base is the configured `INSTALL_ROOT`
+(default `/opt/litellm`); `LITELLM_CONFIG` is not used.
 
 ### config.yaml guide: models, groups, and runtime settings
 
 Use `/opt/litellm/config/config.yaml` to define model entries, reusable groups,
 and proxy settings. The following sections explain these parts together.
 
-#### The alternative Mistral entry
+#### The Qwen4 entry
 
-This shortened example illustrates the supplied Mistral 7B profile and its
-`inference_old` CLI alias; it is an alternative to the `inference` model in the
-`rag` group. This example is for reference: **do not replace or edit the
-existing `mistral_7b` entry for this walkthrough**, and do not add a duplicate
-model or a second `model_list` key. The Guard, judge, and coder entries also
-remain as supplied.
+This example illustrates the supplied Qwen4 FP8 profile and its `coder`
+CLI alias. It is separate from the `inference` model in the `rag` group.
+This example is for reference: **do not replace the existing
+`qwen4-35b-a3b-fp8` entry for this walkthrough**, and do not add a duplicate
+model or a second `model_list` key. The other model entries remain as supplied.
+Download the image and complete checkpoint first. Before enabling
+`trust_remote_code`, review the checkpoint code and dependencies and assess
+the risks; the declared requirement blocks startup while it remains false.
 
 ```yaml
 model_list:
-  - model_name: mistral_7b
+  - model_name: qwen4-35b-a3b-fp8
     litellm_params:
       litellm_provider: openai
-      model: openai/mistral_7b
-      api_base: os.environ/MISTRAL_7B_API_BASE
+      model: openai/qwen4-35b-a3b-fp8
+      api_base: os.environ/QWEN4_35B_A3B_FP8_API_BASE
       api_key: os.environ/LOCAL_VLLM_API_KEY
       request_timeout: 600
       num_retries: 0
     rebuild: true
     model_info:
-      privileged: false
-      trust_remote_code: false
       mode: inference
-      alias: inference_old
-      model_dir: mistral-7b-instruct-v0.3
+      model_dir: Qwen4-35B-A3B-FP8
       load_format: auto
-      generation_config: vllm
-      override_generation_config:
-        temperature: 0.7
-        top_p: 0.9
-      context_length: 32768
-      max_input_tokens: 28000
-      max_output_tokens: 2048
-      max_tokens: 2048
-      gpu_memory_utilization: 0.27
-      enforce_eager: false
+      docker_image: docker.io/vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
+      privileged: false
       ipc: host
-      dtype: auto
+      use_rust_frontend: true
+      tensor_parallel_size: 1
+      max_model_len: 1048576
+      disable_flashinfer_autotune: true
+      context_length: 1048576
+      max_input_tokens: 786432
+      max_output_tokens: 262144
+      gpu_memory_utilization: 0.75
       max_num_seqs: 1
-      max_num_batched_tokens: 4096
-      speculative_config:
-        method: ngram
-        num_speculative_tokens: 5
-        prompt_lookup_max: 4
-        prompt_lookup_min: 2
+      dtype: auto
+      generation_config: auto
+      trust_remote_code: false
+      required_settings:
+        trust_remote_code:
+          value: true
       enable_prefix_caching: true
-      description: "Fast general assistant, summaries, command-line help."
-      detail: "Mistral 7B v0.3 fast lightweight fallback model with 32K context"
-      license: "See upstream model license"
-      upstream: "https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3"
+      kv_cache_dtype: fp8
+      attention_config:
+        indexer_kv_dtype: fp8
+      enable_auto_tool_choice: true
+      tool_call_parser: qwen4
+      reasoning_parser: qwen4
+      alias: coder
+      description: "Qwen4 FP8 reasoning and coding assistant with tool calling."
+      upstream: "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8"
 ```
 
 These are hardware-dependent starting values, not universal sizing rules.
@@ -406,8 +466,8 @@ general_settings:
 
 **Names matter:** `model_info.alias` is a case-sensitive CLI shortcut and must
 be unique. It does not rename an API model. With this entry, vLLM serves
-`mistral_7b`, LiteLLM routes `openai/mistral_7b`, and API clients request
-`"model": "mistral_7b"` regardless of which CLI name started it.
+`qwen4-35b-a3b-fp8`, LiteLLM routes `openai/qwen4-35b-a3b-fp8`, and API clients
+request `"model": "qwen4-35b-a3b-fp8"` even when it was started as `coder`.
 
 #### Define reusable groups
 
@@ -480,6 +540,7 @@ LiteLLM metadata is allowed if it is JSON-compatible.
 A parser nested in `reasoning_config` is moved to `--reasoning-parser`;
 conflicting parsers and legacy `enable_reasoning` / `enable_thinking` keys
 there are rejected.
+#### Configuration / container differences
 
 Model starts and dry-runs warn in yellow by default when Docker privileged mode or
 `trust_remote_code` is enabled. Reused containers retain their original
@@ -503,28 +564,40 @@ security settings and note that existing containers require recreation to apply
 changed settings.
 
 The Qwen4 example adapts the [DGX Spark FP8 vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=dgx_spark_gb10&variant=default)
-and expects the checkpoint in `/opt/models/Qwen4-35B-A3B-FP8`. It uses a
-digest-pinned `vllm/vllm-openai:qwen4` image, which must be downloaded separately:
-`docker pull docker.io/vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`.
-The example disables privileged Docker access and remote model code. The supplied
-Qwen4 checkpoint requires `trust_remote_code: true` to start. The launcher checks
-this requirement before starting the selected model and explains the required
-opt-in. Review the model code and assess the risks before setting
-`model_info.trust_remote_code: true`; recreate an existing container to apply
-the change. The checkpoint
-uses FP8-quantized weights, and the Spark recipe uses an FP8 KV cache because
-NVFP4 KV cache is unsupported on GB10. The example requests the full 1,048,576-token
-context explicitly, allows one active sequence, uses 0.75 GPU memory utilization,
-and disables MTP to reduce memory pressure. Unlike the recipe's `auto` limit,
-the explicit limit does not fall back to a smaller context if the cache cannot
-fit. Full-context fit on GB10 is unverified: weights, CPU-offloaded embeddings,
-cache, and loading overhead require substantial shared memory, and startup can
-still exhaust it. Stop other models and monitor available memory during startup.
-The example sets `engine_ready_timeout_s: 7200` for slow model initialization.
-This is separate from the launcher's `--startup-timeout` readiness monitor
-(900 seconds by default); when monitoring, allow extra time, for example
-`--startup-timeout 7500`. The model checker also has a separate startup timeout.
-Recreate existing containers to apply a changed engine-ready timeout.
+and defines the CLI name `qwen4-35b-a3b-fp8` with alias `coder`.
+Its checkpoint must be downloaded separately into
+`$MODEL_ROOT/Qwen4-35B-A3B-FP8` (default `/opt/models/Qwen4-35B-A3B-FP8`).
+The directory name is not a CLI model name. Review and accept the applicable
+image/model license terms before downloading. Pull the image pinned in the
+supplied `model_info.docker_image` override:
+
+```bash
+docker pull \
+  docker.io/vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
+```
+
+Use the image reference from your installed configuration; pulling it does not
+download the checkpoint. Privileged access and remote code default to disabled,
+but Qwen4 requires `model_info.trust_remote_code: true`. Review the model code
+and assess the risks before enabling it; recreate existing containers afterward.
+
+The example uses FP8 weights/cache, one active sequence, and a 0.75 GPU memory
+budget. Its explicit 1,048,576-token context cannot automatically shrink to fit.
+Full-context fit on GB10 is unverified; stop other models and monitor memory.
+NVFP4 KV cache is unsupported on GB10.
+
+Like the other models, Qwen4 leaves `engine_ready_timeout_s` unset to use its
+image's vLLM default. This is separate from the launcher's readiness monitor
+(900 seconds by default) and `test_configured_models.py`'s startup timeout.
+Recreate existing containers to remove the previous engine-ready override.
+
+After downloading both the configured image and complete checkpoint and
+reviewing/enabling the required remote-code setting, preview and start:
+
+```bash
+harinezumigel-llm-stack coder --start --dry-run
+harinezumigel-llm-stack coder --start
+```
 
 The example config enables n-gram speculative decoding for LLMs without a
 model-specific speculative setup, except Qwen4, where it is disabled. The
@@ -561,32 +634,16 @@ It determines the starting point:
 - `vllm` (the launcher default): skip the model's generation configuration and
   apply your overrides to vLLM's built-in defaults.
 
-Use generation-config keys supported by the vLLM version in your container
-image. The launcher forwards the mapping rather than filtering unsupported
-keys. To apply changed defaults to an existing container, use
-`--start --recreate` (requires `rebuild: true`).
+Use keys supported by your image's vLLM version; the launcher forwards them
+without filtering. Apply changes with `--start --recreate` (`rebuild: true` required).
 
-Keep deployment sampling defaults in `model_info.override_generation_config`,
-not duplicated in `litellm_params`. The launcher rejects a parameter defined in
-both locations, even when the values are identical. Existing proxy-only defaults
-in `litellm_params` remain supported and are handled by LiteLLM. The sampling
-summary labels the two sources as `backend default` and `proxy default`;
-these are configured defaults, not necessarily the values used by each request.
+Put backend sampling defaults in `model_info.override_generation_config`.
+Proxy-only defaults in `litellm_params` remain supported, but duplicating a
+parameter across both locations is rejected. Summaries label these sources
+`backend default` and `proxy default`, not per-request values.
 
-Explicit request sampling values take precedence over backend sampling defaults.
-For example, a VS Code client sending `temperature: 0.2` overrides a backend
-default of `0.7`, provided the client sends it and LiteLLM forwards it.
-Server-wide limits still apply; for example,
-`max_new_tokens` in the generation configuration can cap output length.
-
-**Migrating an existing configuration:** move sampling defaults such as
-`temperature`, `top_p`, and penalties from `litellm_params` into
-`model_info.override_generation_config`, resolving conflicting values explicitly.
-Keep routing, authentication, and proxy settings in `litellm_params`. Set
-`generation_config: auto` explicitly if you want to retain inherited model
-generation defaults; otherwise the launcher now uses `vllm`. Recreate backend
-containers to apply the new startup settings, and restart LiteLLM after changing
-its configuration.
+Explicit request values override backend defaults when forwarded by LiteLLM;
+server-wide limits, such as `max_new_tokens`, still apply.
 
 ## Run and switch workloads
 
@@ -751,6 +808,14 @@ are errors with a manual pull command. Registry digest differences or failed
 checks are warnings. Supported NGC and Docker Hub tag families also report
 later platform-compatible tags, but not model or GPU compatibility. Registry
 checks require network access and Docker Buildx; they do not pull images.
+Before each set of `docker pull` suggestions, the check reminds you to review
+and accept the image publisher's license terms and any required access agreement.
+It does not accept licenses or prompt for acceptance.
+When no newer matching tags are found, the note lists the filters applied:
+tag-family pattern, publication after the configured tag, and exclusion of
+nightly tags. Docker OS/architecture is listed only when newer family-matching
+tags were inspected for platform support. These filters do not verify model
+or NVIDIA driver compatibility.
 
 `--status` runs the configuration check and continues even if it reports issues.
 Readiness is inferred from startup logs, not current API health; inaccessible
@@ -767,39 +832,47 @@ or unidentifiable logs result in `unknown`.
 
 ### Check all configured models
 
-Use the model checker to make sequential API smoke tests through the local
-LiteLLM proxy:
+Use `test_configured_models.py` to make sequential API smoke tests through the
+local LiteLLM proxy. Setup installs its command symlink in `~/.local/bin`,
+pointing to `$INSTALL_ROOT/src/test_configured_models.py`. With `~/.local/bin`
+on `PATH`, run it from any directory, not the checkout copy:
 
 ```bash
 # Preview eligible model checks without starting containers or making requests.
-python src/test_configured_models.py --preview
+test_configured_models.py --preview
 
 # Test every configured model.
-python src/test_configured_models.py
+test_configured_models.py
 
-# Preview regeneration, then rebuild, test, report, and stop each model in turn.
-python src/test_configured_models.py --recreate --preview
-python src/test_configured_models.py --recreate
+# Preview container recreation, then rebuild, test, report, and stop each model.
+test_configured_models.py --recreate --preview
+test_configured_models.py --recreate
 
 # Test selected models by configured name or alias.
-python src/test_configured_models.py --models guard bge-m3-embedder
+test_configured_models.py --models guard bge-m3-embedder
 ```
 
-The checker requires `LITELLM_MASTER_KEY` for actual tests. It stops LiteLLM and
-all configured model backends before testing, starts the proxy and each selected
-model in turn, and stops them when finished. Use `--startup-timeout SECONDS` to
-set the startup deadline (default 1800) or `--max-tokens COUNT` to change the
+`test_configured_models.py --preview` previews tests without recreating
+containers; `test_configured_models.py --recreate --preview` also previews
+container recreation. Neither preview changes services. These flags belong to
+`test_configured_models.py`, not to `harinezumigel-llm-stack`.
+
+`test_configured_models.py` requires `LITELLM_MASTER_KEY` for actual tests.
+It stops LiteLLM and all configured model backends before testing, starts the
+proxy and each selected model in turn, and stops them when finished.
+Use `--startup-timeout SECONDS` to set the startup deadline (default 1800)
+or `--max-tokens COUNT` to change the
 maximum generated tokens (default 1024).
 
-The checker diagnoses the entire configuration, but checks images only for the
+The script diagnoses the entire configuration, but checks images only for the
 selected models. Configuration or image errors abort before services are stopped.
 The same diagnostics run in preview mode.
 
 Add `--recreate` to rebuild each selected model container
-before testing; the checker prompts for confirmation unless `--preview` is used.
+before testing; the script prompts for confirmation unless `--preview` is used.
 It reports each model's outcome, stops that model, and only then starts the next.
 Failed starts or API checks are reported and processing continues after cleanup;
-if a backend cannot be stopped, the checker aborts rather than overlapping models.
+if a backend cannot be stopped, the script aborts rather than overlapping models.
 Recreation deletes container-local data; it does not download or regenerate model
 weights and requires top-level `rebuild: true` for each model. The warning is shown
 in red on terminals that support color.
@@ -890,18 +963,24 @@ complete RAG workflow.
 
 ## Troubleshooting and safety
 
+Parameter, model, and configuration errors report the problem without appending
+usage or full help. Use `harinezumigel-llm-stack --help` when you want the guide.
+
 | Symptom | Check / action |
 |---|---|
 | CLI fails before showing help | Ensure `/opt/litellm`, `config/env`, and required env settings exist; use the installer. |
-| Command or imports not found | Check `~/.local/bin` is on `PATH` and its symlink points to `/opt/litellm/src/harinezumigel-llm-stack.py`, with the `hls_*.py` helpers alongside it. |
-| Model directory missing | Match `model_info.model_dir` exactly to a model directory under `MODEL_ROOT`; verify the `/models` mount. |
+| Command or imports not found | Check `~/.local/bin` is on `PATH` and both command symlinks point to their installed scripts under `$INSTALL_ROOT/src`, with the `hls_*.py` helpers alongside them. |
+| `INSTALL_ROOT` missing or does not match the located installation | Check `config/env` under the installed launcher's root. Set `INSTALL_ROOT` there to that root; do not point the command at the checkout or another installation. |
+| Unknown CLI model | Use the exact `model_name` or `model_info.alias`, shown by `--list` (Qwen4: `qwen4-35b-a3b-fp8` or `coder`). The `model_dir` directory name is not a CLI name; this error is separate from missing downloads. |
+| Model directory missing | Download the complete checkpoint from `model_info.upstream` into the subdirectory named by `model_info.model_dir` under `MODEL_ROOT`; verify the `/models` mount. Pulling the Docker image does not download model files. |
+| Docker image missing | Use `--check-config` and pull the exact configured shared image or per-model override after reviewing and accepting its license/access terms. No image is downloaded automatically. |
 | Backend/proxy port occupied | Inspect `ss -ltn` and container/process status. Fix conflicting ports/URLs; do not assume another service is reusable. |
 | Driver compatibility failure | Compare `nvidia-smi` with `VLLM_DOCKER_IMAGE` requirements. Choose a compatible image or upgrade the driver, then explicitly recreate affected containers. |
 | Insufficient VRAM / OOM | Stop the other workload first. Reduce context, concurrency, or memory budget only as appropriate; too small a budget cannot hold the weights/cache. Recreate to apply changes. |
 | Request authentication failure | Use `LITELLM_MASTER_KEY` for clients; verify `litellm_params.api_key` references `LOCAL_VLLM_API_KEY` for backends. Recreate/restart affected services after key changes. |
 | API model not found / invalid model | Use YAML `model_name` or a configured `router_settings.model_group_alias`, not a CLI-only alias. For BGE embeddings use `bge-m3-embedder` (or `bge-m3`), not `BAAI/bge-m3`. Keep `litellm_params.model` consistent with the backend's served name. |
 | Configuration changes ignored | Stop/start only LiteLLM for proxy routing or API-alias changes. Recreate affected vLLM containers only when their startup settings change. |
-| Reused proxy venv has conflicts | Run `/opt/litellm/venv/bin/pip check`; rerun the installer and choose reinstallation if needed. |
+| Proxy venv has dependency conflicts | Run `/opt/litellm/venv/bin/pip check`; if reinstallation is needed, follow the stop/backup/`DELETE` flow in [INSTALL.md](INSTALL.md#reinstall-or-update). Setup always creates a new venv. |
 
 For startup failures, inspect the relevant model's `--show-log --tail 100`
 and preview `--start --recreate --dry-run` before changing the deployment.
@@ -971,14 +1050,10 @@ Standard library discovery and pytest also work:
 `.venv/bin/python -m pytest tests/ -q`.
 The development `.venv` is separate from the proxy's `/opt/litellm/venv`.
 
-For local development, `python3 src/fix_settings.py` copies the checkout's
-Python source (excluding local fixup/deployment helpers), configuration examples,
-and requirement files into the installation. Existing active configurations are
-backed up privately before replacement. It then applies its site-specific env
-settings and enables Qwen4 remote code. It leaves the user command symlink
-unchanged; `setup.py` manages that link to the installed launcher.
-Review its settings before running it; this helper is not part of the installed
-runtime. It does not recreate the virtual environment or replace the installer.
+Run automated tests from the checkout; use an installed deployment for manual
+CLI checks. To install updated runtime code, follow
+[Reinstall or update](INSTALL.md#reinstall-or-update). Private, ignored local
+helpers are not distributed or required for installation.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contributions,
 [CHANGELOG.md](CHANGELOG.md) for changes, and
@@ -990,6 +1065,9 @@ for problems or questions.
 This repository is [MIT licensed](LICENSE). Referenced model weights have
 their **own upstream licenses, access conditions, and usage restrictions**;
 the repository license does not grant rights to those weights.
+Container images also have their own publisher terms. Review and accept the
+applicable licenses/access agreements before downloading or using images and
+checkpoints. Neither setup nor the launcher accepts them on your behalf.
 
 ## Credits
 

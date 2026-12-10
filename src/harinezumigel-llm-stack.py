@@ -116,7 +116,7 @@ import time
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, NoReturn, cast
 from urllib.parse import ParseResult, urlparse
 
 import yaml
@@ -946,7 +946,14 @@ class LLMStack:
             image_warning = checks.check_image_update()
         tag_warning = checks.check_newer_image_tags(include_digests=True)
         if tag_warning is None and report.image_notes is not None:
-            report.image_notes[image] = f"No newer matching tags found for {image!r}."
+            filters = (
+                f" (filters applied: {', '.join(checks.newer_tag_filters)})"
+                if checks.newer_tag_filters
+                else ""
+            )
+            report.image_notes[image] = (
+                f"No newer matching tags found for {image!r}{filters}."
+            )
         warnings = [
             warning
             for warning in (
@@ -2910,7 +2917,6 @@ Examples:
         resolved = self._resolve_model_name(target)
         if resolved is None:
             print(f"ERROR: Unknown model '{target}'")
-            print(self.generate_help())
             sys.exit(1)
         return self._find_all_vllm_containers(resolved)
 
@@ -4212,7 +4218,6 @@ Examples:
 
         if resolved is None:
             print(f"ERROR: Unknown model '{args.model}'")
-            print(self.generate_help())
             sys.exit(1)
 
         if not self._find_all_vllm_containers(resolved):
@@ -4256,7 +4261,6 @@ Examples:
 
         if resolved is None:
             print(f"ERROR: Unknown model '{args.model}'")
-            print(self.generate_help())
             sys.exit(1)
 
         self.show_container_status(resolved)
@@ -4286,7 +4290,6 @@ Examples:
 
         if resolved is None:
             print(f"ERROR: Unknown model '{args.model}'")
-            print(self.generate_help())
             sys.exit(1)
 
         self.stop_vllm(resolved, dry_run=args.dry_run)
@@ -4743,8 +4746,6 @@ Examples:
                 "(--start, --stop, --show-log, --stream-log, --show-log-path, "
                 "or --clean-log)"
             )
-            print()
-            print(_build_argument_parser().format_help())
             sys.exit(1)
 
         self.load_models()
@@ -4787,15 +4788,12 @@ Examples:
         # Model specified — require an action
         if not args.start and not args.show_log and not args.show_log_path:
             print(f"ERROR: Specify an action for model '{args.model}'")
-            print()
-            print(_build_argument_parser().format_help())
             sys.exit(1)
 
         resolved = self._resolve_model_name(args.model)
 
         if resolved is None:
             print(f"ERROR: Unknown model '{args.model}'")
-            print(self.generate_help())
             sys.exit(1)
 
         model = self.models[resolved]
@@ -4867,9 +4865,15 @@ def program_name() -> str:
     return Path(sys.argv[0]).name
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        print(f"ERROR: {self.prog}: {message}", file=sys.stderr)
+        self.exit(2)
+
+
 def _build_argument_parser() -> argparse.ArgumentParser:
     """Build the shared CLI parser for parsing and complete option help."""
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog=program_name(),
         add_help=False,
         formatter_class=argparse.RawTextHelpFormatter,

@@ -929,7 +929,6 @@ model_list:
       use_rust_frontend: true
       tensor_parallel_size: 1
       max_model_len: 1048576
-      engine_ready_timeout_s: 7200
       disable_flashinfer_autotune: true
       context_length: 1048576
       max_input_tokens: 786432

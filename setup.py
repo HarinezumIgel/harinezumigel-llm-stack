@@ -555,19 +555,26 @@ class Installer:
             setup_target.chmod(0o644)
         for name in ("harinezumigel-llm-stack.py", "test_configured_models.py"):
             (target_dir / name).chmod(0o755)
-        link = self.home / ".local" / "bin" / "harinezumigel-llm-stack"
-        link.parent.mkdir(parents=True, exist_ok=True)
-        if link.is_symlink():
-            link.unlink()
-        elif link.is_file():
-            if not self.ask(f"Delete regular file {link} and replace with a symlink?"):
-                raise InstallError(f"Aborted; {link} remains unchanged.")
-            link.unlink()
-        elif link.exists():
-            raise InstallError(f"Cannot replace non-file at {link}.")
-        link.symlink_to(target_dir / "harinezumigel-llm-stack.py")
-        print(f"Created launcher symlink {link}")
-        if str(link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for command, script in (
+            ("harinezumigel-llm-stack", "harinezumigel-llm-stack.py"),
+            ("test_configured_models.py", "test_configured_models.py"),
+        ):
+            link = bin_dir / command
+            if link.is_symlink():
+                link.unlink()
+            elif link.is_file():
+                if not self.ask(
+                    f"Delete regular file {link} and replace with a symlink?"
+                ):
+                    raise InstallError(f"Aborted; {link} remains unchanged.")
+                link.unlink()
+            elif link.exists():
+                raise InstallError(f"Cannot replace non-file at {link}.")
+            link.symlink_to(target_dir / script)
+            print(f"Created command symlink {link} -> {target_dir / script}")
+        if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
             print("WARNING: Add $HOME/.local/bin to your PATH.")
 
     def setup_venv(self) -> None:
@@ -1228,6 +1235,14 @@ def run_setup(install_dir: Path = INSTALL_DIR) -> None:
     import yaml
 
     validate_install_dir(install_dir)
+    env_path = install_dir / "config" / "env"
+    try:
+        values = _read_environment(
+            env_path.read_text(encoding="utf-8"), keys=("INSTALL_ROOT",)
+        )
+        validate_install_dir(Path(values["INSTALL_ROOT"]))
+    except ValueError as exc:
+        raise ValueError(f"Invalid INSTALL_ROOT in {env_path}: {exc}") from exc
     log_dir = install_dir / "logs"
     log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(

@@ -1,13 +1,73 @@
 # Install
 
+## Quick start
+
+1. Check the [requirements](#requirements). In the checkout's
+   `config/env.example`, keep `INSTALL_ROOT=/opt/litellm` or choose another
+   absolute path ending in `litellm`.
+2. From the repository root, run as your normal user and complete the wizard:
+   ```bash
+   python3 setup.py
+   ```
+   **Existing installation?** Stop services first. Typing `DELETE` authorizes
+   a fresh install, including a new venv; configuration is backed up and logs
+   are retained. See [reinstall or update](#reinstall-or-update).
+3. **Before starting, manually download the configured Docker image(s) and
+   the complete LLM checkpoint.** `VLLM_DOCKER_IMAGE` is the shared base image;
+   Qwen4 uses its `model_info.docker_image` override instead. Setup reports image
+   availability; `harinezumigel-llm-stack --check-config` reports missing images
+   with pull guidance. Start/dry-run checks report missing model directories.
+   Review and accept the upstream license terms and any required access
+   agreement before downloading. Nothing is downloaded automatically. Use the explicit
+   [Qwen4 download commands](#example-qwen4) below.
+4. Review the installed configuration and replace placeholder keys. For Qwen4,
+   review the checkpoint code and dependencies before enabling
+   `model_info.trust_remote_code`; the supplied checkpoint requires it.
+5. Preview, then start Qwen4 using its `coder` alias:
+   ```bash
+   harinezumigel-llm-stack coder --start --dry-run
+   harinezumigel-llm-stack coder --start
+   ```
+
+Use the installed command, not the checkout's launcher. No shell export of
+`INSTALL_ROOT` is needed. Detailed instructions follow.
+
 ## Requirements
 
 - Python 3.10+ and Linux glibc/musl on arm64 or amd64 for the pinned LiteLLM
   wheel.
 - Docker, NVIDIA Container Toolkit, and a compatible NVIDIA GPU and driver.
-- Downloaded model files; the launcher does not download models.
+- The configured Docker image(s) and complete model files must already be
+  downloaded before starting, including a start dry-run. The scripts indicate
+  missing items; they do not download images or models automatically.
 
-## Install
+## Installation details
+
+### Choose the installation directory
+
+Set `INSTALL_ROOT` in the checkout's `config/env.example` before installing.
+The default is `/opt/litellm`; the installer reads this value, not a shell
+export or a hardcoded setting in `setup.py`.
+
+```dotenv
+INSTALL_ROOT=/opt/litellm
+LITELLM_VENV_ACTIVATE=${INSTALL_ROOT}/venv/bin/activate
+LITELLM_BIN=${INSTALL_ROOT}/venv/bin/litellm
+```
+
+Use an absolute path ending in `litellm`, with at least two components below
+`/`, such as `/opt/litellm` or `/srv/services/litellm`. Relative paths, `..`,
+shallow paths such as `/` and `/opt`, and a different final directory name are
+rejected. Use a real directory, not a symlink.
+The installer checks that the two virtual-environment paths above resolve
+beneath the chosen root before making installation changes.
+
+All `/opt/litellm` paths below assume the default; substitute your chosen root
+if you change it. `MODEL_ROOT` is separate and controls where model files live.
+Set it through the setup wizard; its default is `/opt/models`. The installation
+root's depth and final-name restrictions do not apply to `MODEL_ROOT`.
+
+### Run setup
 
 From the repository root, run the combined installer and configuration wizard
 as your normal user:
@@ -16,30 +76,50 @@ as your normal user:
 python3 setup.py
 ```
 
-This single command prepares `/opt/litellm`, installs the launcher and
+This single command prepares `INSTALL_ROOT`, installs the launcher and
 dependencies, initializes configuration, and runs the interactive wizard.
 There is no separate `install.sh` or configuration command required for the
 initial installation. The installer may prompt for your sudo password in the
 terminal when creating the installation directory or installing system packages.
 
 The installer installs hash-verified LiteLLM **1.108.28 LTS**, Prisma
-**0.15.0**, and pip-installed PyYAML **6.0.3**, and creates the launcher
-symlink under `~/.local/bin`. Before installation it verifies that
-`LITELLM_VENV_ACTIVATE` and `LITELLM_BIN` in `config/env.example` match
-`INSTALL_DIR` in `setup.py`; mismatches abort before installation changes.
-The launcher resolves its own path (including the command symlink) to locate
-the installation, then loads `config/env` there into its process environment.
-`INSTALL_ROOT` must be nonempty and resolve to that same installation directory;
-a missing value or mismatch is an error, not a redirect to another installation.
-No shell export is required. The model configuration is `config/config.yaml`
-under that installation.
-Add `export PATH="$HOME/.local/bin:$PATH"` to
-your shell profile if the command is not found. The setup wizard asks about
-deployment settings and suggests defaults. At the end, you can separately open
+**0.15.0**, and pip-installed PyYAML **6.0.3**. It creates two command symlinks
+under `~/.local/bin`:
+
+- `harinezumigel-llm-stack` → `INSTALL_ROOT/src/harinezumigel-llm-stack.py`
+- `test_configured_models.py` → `INSTALL_ROOT/src/test_configured_models.py`
+
+Both point to installed scripts, not the checkout. Existing symlinks are
+replaced; replacing a regular file requires confirmation. Failure to create
+a link aborts installation with an error.
+
+Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile if the command
+is not found. The setup wizard asks about deployment settings and suggests
+defaults. At the end, you can separately open
 each configuration file in `$EDITOR` (or `nano`); editor sessions are not logged
-and may expose secrets on screen.
+and may expose secrets on screen. Setup does not start the services.
+
+### How the launcher finds configuration
+
+Run the installed `harinezumigel-llm-stack` command, not the launcher inside
+the checkout. It works independently of your current working directory:
+
+1. Resolve the launcher path, following the command symlink, to locate the
+   installation root above `src/`.
+2. Load that installation's `config/env` into the launcher's process
+   environment. File values override inherited variables.
+3. Require a nonempty `INSTALL_ROOT`, validate its path, and check that it
+   resolves to the located installation root. A mismatch is an error, not a
+   redirect to another installation.
+4. Use `config/config.yaml` under that same installation for model settings.
+
+No shell export or sourcing of `config/env` is needed. Merely changing
+`INSTALL_ROOT` in the installed environment file does not move an installation.
 
 ## Configure the deployment
+
+For configuration details, see
+[Configure the deployment in the README](README.md#configure-the-deployment).
 
 The wizard runs automatically during installation and updates
 `/opt/litellm/config/`, not the checkout's examples. Manually entered API keys
@@ -50,17 +130,30 @@ rerun just the wizard on an existing current installation:
 /opt/litellm/venv/bin/python /opt/litellm/src/setup.py --configure-only
 ```
 
+This does not reinstall dependencies or recreate the virtual environment.
+Before creating a setup log or asking questions, it checks `INSTALL_ROOT` in
+the installed `config/env`: the path must be absolute, have at least two
+directory components below `/`, and end in `litellm`, including after resolution.
+Invalid values stop setup with an error.
 It suggests existing settings that you can accept or override, lets you keep or
 enter your own API keys (regenerating the master key means updating every
 caller), and reports per-model settings declared in
 `model_info.required_settings`, such as Qwen4 remote code. Qwen4 requires this
 opt-in to run. Set `model_info.trust_remote_code` explicitly in `config.yaml`
 after reviewing the model code and assessing the risks, or use setup's per-model
-choice: keep current (default), enable, or disable. Starts never prompt and stop
-if the declared requirement is not met.
+choice: `1` = keep current (default), `2` = enable, `3` = disable.
+Starts never prompt and stop if the declared requirement is not met.
 These declarations are not an exhaustive safety audit. Changed files
 are backed up in `/opt/litellm/old_configs`; existing containers must be
 recreated to apply backend key or remote-code changes.
+
+`VLLM_DOCKER_IMAGE` is the shared image for models without a
+`model_info.docker_image` override. The wizard reports local availability for
+the suggested/selected shared image and per-model overrides.
+Model-specific guidance also shows the host model
+directory; this is not a Docker pull destination. If Docker cannot be queried,
+setup reports that availability could not be checked. It does not pull images
+or download model files.
 
 Review and complete deployment-specific changes as needed:
 
@@ -69,7 +162,8 @@ nano /opt/litellm/config/env
 nano /opt/litellm/config/config.yaml
 ```
 
-- `env` — Set `MODEL_ROOT`, choose a `VLLM_DOCKER_IMAGE` compatible with your
+- `env` — Keep `INSTALL_ROOT` consistent with the installed location. Set
+  `MODEL_ROOT`, choose a digest-pinned `VLLM_DOCKER_IMAGE` compatible with your
   NVIDIA driver, and set `LITELLM_BIND_HOST` to `127.0.0.1` or your trusted
   LAN IP. For local vLLM backends, keep `VLLM_HOST` and `VLLM_BIND_HOST` at
   `127.0.0.1` to keep backend ports private. See the [network architecture and
@@ -87,32 +181,116 @@ nano /opt/litellm/config/config.yaml
   aliases for the workloads you want. This tells the launcher what to start
   and LiteLLM where to route requests.
 
-The installer initializes missing files from `config/env.example` and
-`config/config.yaml.example`. If you choose to replace existing files with the
-examples, the originals are backed up in `/opt/litellm/old_configs`. Review
-the configuration before starting services; see the [README configuration
-guide](README.md#configure-the-deployment).
+Fresh installation and reinstallation initialize configuration from
+`config/env.example` and `config/config.yaml.example`. The configuration-only
+wizard edits the installed files and backs up each changed file in
+`/opt/litellm/old_configs`. Review the configuration before starting services;
+see the [README configuration guide](README.md#configure-the-deployment).
 
-## Quick try: supplied `rag` group
+## Example: Qwen4
 
-Download complete model files into subdirectories of `MODEL_ROOT` matching the
-`model_dir` values in `config.yaml`: `Qwen2.5-14B-Instruct`,
-`llama-guard3-8b`, `Qwen2.5-7B-Instruct`, `bge-m3`, and
-`bge-reranker-v2-m3`. Pull the driver-compatible image selected by
-`VLLM_DOCKER_IMAGE`; the launcher does not download models or images.
+The configured CLI name is `qwen4-35b-a3b-fp8`, with the shorter alias `coder`.
+Either works in commands. Its model directory is `Qwen4-35B-A3B-FP8`;
+the directory name is not a CLI model name.
 
-Preview, then start the supplied group:
+### Download the Docker image(s)
+
+Images and model weights are separate downloads. Before starting, pull the
+configured image for each model you intend to run:
+
+- `VLLM_DOCKER_IMAGE` in `config/env` is the shared base image.
+- `model_info.docker_image` in `config/config.yaml` overrides it for Qwen4.
+
+For the Qwen4 image pinned in the supplied configuration, run:
 
 ```bash
-harinezumigel-llm-stack --group rag --start --dry-run
-harinezumigel-llm-stack --group rag --start
+docker pull \
+  docker.io/vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
 ```
 
-The alternative `rag_old` group requires its own configured model files.
+If you changed `model_info.docker_image`, use that exact reference instead.
+Setup reports configured images and their local availability. After
+installation, check for missing images and pull guidance with:
+
+```bash
+harinezumigel-llm-stack --check-config
+```
+
+Run the download commands yourself, using the configured digest-pinned
+references. Confirm model and NVIDIA driver compatibility before selecting a
+different image. The check does not pull images or download model weights.
+When the check shows `docker pull` commands, it first reminds you to review
+and accept the image publisher's license terms and any required access agreement.
+Acceptance remains your responsibility; the check does not prompt or accept
+licenses on your behalf.
+
+### Download the model
+
+Find the model repository/download page in the corresponding entry's
+`model_info.upstream` in `config/config.yaml`. For Qwen4, the example points to
+[Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8).
+**Review and accept the upstream model's license terms before downloading or
+using it.** If the repository requires gated access, complete its license/access
+acceptance on Hugging Face and authenticate the CLI with `hf auth login`
+before downloading. The installer does not accept licenses on your behalf.
+
+Download the complete checkpoint, including weights, tokenizer, configuration,
+and any required model code.
+
+Store it under `MODEL_ROOT` using the entry's `model_info.model_dir`. With
+`MODEL_ROOT=/opt/models` and the Hugging Face `hf` CLI available:
+
+```bash
+hf download Qwen/Qwen4-35B-A3B-FP8 \
+  --local-dir /opt/models/Qwen4-35B-A3B-FP8
+```
+
+Adjust the repository and destination to match your installed configuration.
+`--check-config` reports configuration/image issues, not missing model files;
+start and start dry-run checks report missing model directories.
+
+### Review and start
+
+Review the checkpoint code and dependencies and assess the risks before setting
+Qwen4's `model_info.trust_remote_code: true`. You can enable it during setup
+or edit the installed configuration. Enabling it permits model-provided code to
+execute in the vLLM container; this is not an exhaustive safety audit.
+The example's full-context memory fit is unverified; review context and GPU
+memory settings for your hardware.
+
+With the configured image and checkpoint already downloaded, preview and start
+using `coder` (or substitute the full name `qwen4-35b-a3b-fp8`):
+
+```bash
+harinezumigel-llm-stack coder --start --dry-run
+harinezumigel-llm-stack coder --start
+```
+
+## test_configured_models.py
+
+The installer also provides `test_configured_models.py` on your `PATH` through
+its `~/.local/bin` symlink. It tests configured models sequentially through
+LiteLLM; preview without service changes:
+
+```bash
+test_configured_models.py --recreate --preview
+```
+
+Without `--preview`, actual tests stop configured services. Recreation requires
+confirmation and deletes container-local data. See the
+[test_configured_models.py guide](README.md#check-all-configured-models).
 
 ## Reinstall or update
 
-Rerun `python3 setup.py` after updating the repository. If the installation
+Stop client traffic and running services before reinstalling; setup does not
+stop them for you. To stop the configured services:
+
+```bash
+harinezumigel-llm-stack all --stop
+```
+
+Update the repository, review its examples and selected `INSTALL_ROOT`, then
+rerun `python3 setup.py` from that checkout. If the installation
 directory exists, setup explains what will be kept and requires typing `DELETE`
 to proceed. It backs up current and legacy configuration files in `old_configs/`,
 then removes everything except `logs/`, `install_logs/`, and `old_configs/`.
@@ -129,10 +307,17 @@ enforce a guard they do not contain. Every install creates a new virtual
 environment without a separate reuse/recreate prompt. Dependencies use the
 updated checkout's reviewed, hash-pinned versions, not an unreviewed latest
 release from the package registry.
-The installation directory must be an absolute path with at least two
-components; setup and the launcher reject paths such as `/` and `/opt`.
+
+## Logs and backups
+
+Paths under the chosen installation root:
+
+- `old_configs/` — private backups of replaced configuration files.
+- `install_logs/` — retained copies of installer logs, when copying succeeds.
+- `logs/` — private `setup_*.log` files and LiteLLM proxy logs.
 
 Installer logs are written to `install_logs/` in the checkout and copied to
 `/opt/litellm/install_logs/` when possible. Setup writes a private
 `setup_*.log` under `/opt/litellm/logs/`; answers and secrets are not logged.
-LiteLLM proxy logs are also under `/opt/litellm/logs/`.
+Keep configuration backups and service logs private; they can contain sensitive
+data.

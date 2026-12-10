@@ -133,6 +133,58 @@ class TestSetup(unittest.TestCase):
             self.assertEqual(setup._masked_secret("Key: "), "secret")
         getpass.assert_called_once_with("Key: ")
 
+    def test_setup_prechecks_installed_install_root_before_logs_or_prompts(
+        self,
+    ) -> None:
+        original = self.env.read_text(encoding="utf-8")
+        old_yaml = self.yaml.read_bytes()
+        for root in (
+            "/",
+            "/opt",
+            "/litellm",
+            "/opt/xx",
+            "relative/litellm",
+            "/opt/../litellm",
+            "",
+        ):
+            with self.subTest(root=root):
+                self.env.write_text(
+                    setup._update_environment(original, {"INSTALL_ROOT": root}),
+                    encoding="utf-8",
+                )
+                old_env = self.env.read_bytes()
+                with (
+                    patch("builtins.input") as prompt,
+                    self.assertRaisesRegex(ValueError, "Invalid INSTALL_ROOT"),
+                ):
+                    setup.run_setup(self.root)
+                prompt.assert_not_called()
+                self.assertFalse((self.root / "logs").exists())
+                self.assertFalse((self.root / "old_configs").exists())
+                self.assertEqual(self.env.read_bytes(), old_env)
+                self.assertEqual(self.yaml.read_bytes(), old_yaml)
+
+    def test_configure_only_reports_invalid_installed_install_root(self) -> None:
+        self.env.write_text(
+            setup._update_environment(self.env.read_text(), {"INSTALL_ROOT": "/"}),
+            encoding="utf-8",
+        )
+        (self.root / setup.INSTALL_FORMAT_FILE).write_text(
+            setup.INSTALL_FORMAT_VERSION, encoding="ascii"
+        )
+        error = io.StringIO()
+        with (
+            patch.object(setup, "INSTALL_DIR", self.root),
+            patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+            patch("builtins.input") as prompt,
+            redirect_stderr(error),
+        ):
+            self.assertEqual(setup.main(), 1)
+        self.assertIn("Invalid INSTALL_ROOT", error.getvalue())
+        self.assertIn(str(self.env), error.getvalue())
+        prompt.assert_not_called()
+        self.assertFalse((self.root / "logs").exists())
+
     def test_defaults_generate_private_secrets_and_decline_remote_code(self) -> None:
         old_env = self.env.read_bytes()
         old_yaml = self.yaml.read_bytes()
@@ -659,11 +711,35 @@ class TestInstaller(unittest.TestCase):
             setup._configured_install_root(repository), Path("/srv/services/litellm")
         )
 
-        example.write_text("INSTALL_ROOT=/srv/services/llm-stack\n")
-        with self.assertRaisesRegex(
-            setup.InstallationPathError, "must end with 'litellm'"
+        for root in (
+            "/",
+            "/opt",
+            "/litellm",
+            "relative/litellm",
+            "/opt/../litellm",
+            "/opt/xx",
+            "/srv/services/llm-stack",
         ):
-            setup._configured_install_root(repository)
+            with self.subTest(root=root):
+                example.write_text(f"INSTALL_ROOT={root}\n")
+                with self.assertRaises(setup.InstallationPathError):
+                    setup._configured_install_root(repository)
+
+    def test_configured_install_root_checks_resolved_path(self) -> None:
+        repository = self.root / "repository"
+        config = repository / "config"
+        config.mkdir(parents=True)
+        example = config / "env.example"
+        link = repository / "litellm"
+        for target in (Path("/"), Path("/opt"), self.root / "other"):
+            with self.subTest(target=target):
+                link.symlink_to(target, target_is_directory=True)
+                try:
+                    example.write_text(f"INSTALL_ROOT={link}\n")
+                    with self.assertRaises(setup.InstallationPathError):
+                        setup._configured_install_root(repository)
+                finally:
+                    link.unlink()
 
     def test_fix_settings_uses_install_root_and_rejects_other_names(self) -> None:
         install_root = self.root / "litellm"
@@ -1074,6 +1150,44 @@ class TestInstaller(unittest.TestCase):
         with self.assertRaisesRegex(setup.InstallError, "non-file"):
             self.installer.install_launcher()
         self.assertTrue(marker.exists())
+
+    def test_installer_links_both_commands_and_retargets_test_script(self) -> None:
+        bin_dir = self.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        test_command = bin_dir / "test_configured_models.py"
+        test_command.symlink_to(self.root / "missing-script")
+        self.installer.install_launcher()
+        self.assertEqual(
+            (bin_dir / "harinezumigel-llm-stack").resolve(),
+            self.install / "src/harinezumigel-llm-stack.py",
+        )
+        self.assertEqual(
+            test_command.resolve(), self.install / "src/test_configured_models.py"
+        )
+        result = subprocess.run(
+            [sys.executable, str(test_command), "--help"],
+            cwd=self.root,
+            env={**os.environ, "PYTHONPATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--preview", result.stdout)
+        self.assertIn("--recreate", result.stdout)
+
+    def test_test_script_link_preserves_regular_file_until_confirmed(self) -> None:
+        link = self.home / ".local/bin/test_configured_models.py"
+        link.parent.mkdir(parents=True)
+        link.write_text("keep this file")
+        with patch.object(self.installer, "ask", return_value=False):
+            with self.assertRaisesRegex(setup.InstallError, "remains unchanged"):
+                self.installer.install_launcher()
+        self.assertEqual(link.read_text(), "keep this file")
+        with patch.object(self.installer, "ask", return_value=True):
+            self.installer.install_launcher()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), self.install / "src/test_configured_models.py")
 
     def test_local_helper_copies_then_fixes_installed_files(self) -> None:
         config = self.install / "config"

@@ -27,15 +27,19 @@ Thank you for your interest in contributing! This document provides guidelines f
 git clone https://github.com/Harinezumigel/harinezumigel-llm-stack.git
 cd harinezumigel-llm-stack
 
-# Install dependencies
-pip install pyyaml pylint
+# Create an isolated development environment
+python3 -m venv .venv
+.venv/bin/pip install pyyaml pylint
 
-# Set up test environment
-mkdir -p /opt/litellm/config
-cp config/env.example /opt/litellm/config/env
-cp config/config.yaml.example /opt/litellm/config/config.yaml
-# Edit files with your local paths
+# Tests use examples and temporary fixtures, not a live installation
+PYTHON=.venv/bin/python ./run_tests.sh
 ```
+
+For manual CLI testing, follow [INSTALL.md](INSTALL.md) to create a deployment
+and use its installed command. Do not create live configuration files just to
+run automated tests or point the command symlink into the checkout. The launcher
+locates the installation from its resolved path, loads `config/env`, and checks
+that `INSTALL_ROOT` matches that location.
 
 ## Code Style
 
