@@ -10,8 +10,8 @@ DISCLAIMER: This project is not affiliated with LLMStack (llmstack.ai / Promptly
 ## Overview
 
 The script reads configuration from two sources:
-- Deployment settings: /opt/litellm/config/env
-- Model runtime settings: /opt/litellm/config/config.yaml
+- Deployment settings: $INSTALL_ROOT/config/env
+- Model runtime settings: $INSTALL_ROOT/config/config.yaml
 
 It manages:
 1. LiteLLM proxy server (native Python process)
@@ -104,14 +104,16 @@ import copy
 import datetime
 import errno
 import json
+import math
 import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -132,10 +134,28 @@ from hls_startup import (
 from hls_selection import load_groups, select_models
 from hls_preflight import PreflightChecks
 from hls_request_logging import RequestLogging
-from hls_litellm_security import LiteLLMSecurityError, check_litellm_environment
-from hls_terminal import terminal_style, terminal_print as print
+from hls_safe_logs import DOCKER_LOG_ROOT, open_directory_no_symlinks
+from hls_litellm_security import (
+    InstallationPathError,
+    LiteLLMSecurityError,
+    check_litellm_environment,
+    validate_install_dir,
+)
+from hls_model_validation import (
+    is_json_object as _is_json_object,
+    is_nonempty_string as _is_nonempty_string,
+    is_positive_integer as _is_positive_integer,
+    model_info_errors,
+    required_setting_errors,
+)
+from hls_terminal import (
+    RISK_RECREATE_WARNING,
+    RISK_WARNING,
+    terminal_style,
+    terminal_print as print,
+)
 
-__version__ = "1.5.6/125 11/18/2026"
+__version__ = "1.6.0/141 12/07/2026"
 
 
 def style_help(text: str, program: str) -> str:
@@ -163,14 +183,27 @@ def style_help(text: str, program: str) -> str:
 
 LITELLM_TARGETS = ("litellm", "llm-lite", "lite-llm")
 VLLM_CONTAINER_PREFIX = "vllm-"
-DOCKER_LOG_ROOT = Path("/var/lib/docker")
-INSTALLED_BASE = Path("/opt/litellm")
-
-if not INSTALLED_BASE.is_absolute():
-    print(f"ERROR: INSTALLED_BASE must be an absolute path: {INSTALLED_BASE}")
+try:
+    INSTALLED_BASE = Path(__file__).resolve().parent.parent
+except (OSError, RuntimeError) as exc:
+    print(f"ERROR: Cannot locate the installation directory: {exc}")
     sys.exit(1)
 
-if not INSTALLED_BASE.is_dir():
+DIAGNOSTIC_MODE = __name__ == "__main__" and sys.argv[1:] in (
+    ["--check-config"],
+    ["--status"],
+)
+
+try:
+    validate_install_dir(INSTALLED_BASE)
+except (InstallationPathError, OSError) as exc:
+    if not INSTALLED_BASE.is_absolute():
+        print(f"ERROR: INSTALLED_BASE must be an absolute path: {INSTALLED_BASE}")
+    else:
+        print(f"ERROR: {exc}")
+    sys.exit(1)
+
+if not INSTALLED_BASE.is_dir() and not DIAGNOSTIC_MODE:
     print(f"ERROR: LiteLLM deployment directory does not exist: {INSTALLED_BASE}")
     sys.exit(1)
 
@@ -214,7 +247,7 @@ def load_env_file(path: str) -> None:
       KEY=value # inline comment (outside quotes)
 
     Values from the env file override already-set process variables. This keeps
-    /opt/litellm/config/env authoritative for this launcher.
+    $INSTALL_ROOT/config/env authoritative for this launcher.
 
     Safety: This function only reads files and sets environment variables.
     It does not execute shell commands or modify files.
@@ -297,7 +330,28 @@ def env_int(name: str, default: str | None = None, *, required: bool = False) ->
 
 
 # Load environment variables early (before AppConfig initialization)
-load_env_file(str(INSTALLED_BASE / "config" / "env"))
+try:
+    load_env_file(str(INSTALLED_BASE / "config" / "env"))
+except (OSError, UnicodeError):
+    if not DIAGNOSTIC_MODE:
+        raise
+
+_configured_install_root = os.environ.get("INSTALL_ROOT")
+if not _configured_install_root:
+    print(f"ERROR: INSTALL_ROOT must be set in {INSTALLED_BASE / 'config' / 'env'}.")
+    sys.exit(1)
+configured_install_root = Path(_configured_install_root)
+try:
+    validate_install_dir(configured_install_root)
+    if configured_install_root.resolve() != INSTALLED_BASE:
+        print(
+            f"ERROR: INSTALL_ROOT {configured_install_root} does not match "
+            f"the located installation directory {INSTALLED_BASE}."
+        )
+        sys.exit(1)
+except (InstallationPathError, OSError) as exc:
+    print(f"ERROR: Invalid INSTALL_ROOT: {exc}")
+    sys.exit(1)
 
 
 @dataclass(frozen=True)
@@ -324,27 +378,38 @@ class AppConfig:  # pylint: disable=too-many-instance-attributes
     vllm_cache_volume: str
 
     @classmethod
-    def from_env(cls) -> "AppConfig":
+    def from_env(cls, *, diagnostic: bool = False) -> "AppConfig":
         """Build AppConfig from environment variables."""
+
+        def _integer(name: str) -> int:
+            if diagnostic:
+                try:
+                    return int(os.environ.get(name, ""))
+                except ValueError:
+                    return 0
+            return env_int(name, required=True)
+
         return cls(
             env_file=str(INSTALLED_BASE / "config" / "env"),
             litellm_config=str(INSTALLED_BASE / "config" / "config.yaml"),
-            model_root=env_string("MODEL_ROOT", required=True),
-            litellm_venv_activate=env_string("LITELLM_VENV_ACTIVATE", required=True),
-            litellm_bin=env_string("LITELLM_BIN", required=True),
-            litellm_bind_host=env_string("LITELLM_BIND_HOST", required=True),
-            litellm_port=env_int("LITELLM_PORT", required=True),
-            vllm_host=env_string("VLLM_HOST", required=True),
-            vllm_bind_host=env_string("VLLM_BIND_HOST", required=True),
-            vllm_container_port=env_int("VLLM_CONTAINER_PORT", required=True),
-            vllm_docker_image=env_string("VLLM_DOCKER_IMAGE", required=True),
-            vllm_model_volume=env_string("VLLM_MODEL_VOLUME", required=True),
-            vllm_cache_volume=env_string("VLLM_CACHE_VOLUME", required=True),
+            model_root=env_string("MODEL_ROOT", required=not diagnostic),
+            litellm_venv_activate=env_string(
+                "LITELLM_VENV_ACTIVATE", required=not diagnostic
+            ),
+            litellm_bin=env_string("LITELLM_BIN", required=not diagnostic),
+            litellm_bind_host=env_string("LITELLM_BIND_HOST", required=not diagnostic),
+            litellm_port=_integer("LITELLM_PORT"),
+            vllm_host=env_string("VLLM_HOST", required=not diagnostic),
+            vllm_bind_host=env_string("VLLM_BIND_HOST", required=not diagnostic),
+            vllm_container_port=_integer("VLLM_CONTAINER_PORT"),
+            vllm_docker_image=env_string("VLLM_DOCKER_IMAGE", required=not diagnostic),
+            vllm_model_volume=env_string("VLLM_MODEL_VOLUME", required=not diagnostic),
+            vllm_cache_volume=env_string("VLLM_CACHE_VOLUME", required=not diagnostic),
         )
 
 
 # Global application configuration (initialized from environment)
-APP = AppConfig.from_env()
+APP = AppConfig.from_env(diagnostic=DIAGNOSTIC_MODE)
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +751,24 @@ def require_model_float(model_name: str, model_info: dict[str, Any], key: str) -
     return value
 
 
+def validate_model_info(
+    model_name: str, model_info: dict[str, Any], *, require_fields: bool = False
+) -> None:
+    """Reject invalid model metadata before lifecycle operations."""
+    errors = model_info_errors(model_name, model_info, require_fields=require_fields)
+    if errors:
+        print(f"ERROR: {errors[0]}")
+        sys.exit(1)
+
+
+def validate_model_requirements(model_name: str, model_info: dict[str, Any]) -> None:
+    """Reject unmet model-declared settings before starting the selected model."""
+    errors = required_setting_errors(model_name, model_info)
+    if errors:
+        print(f"ERROR: {errors[0]}")
+        sys.exit(1)
+
+
 # ---------------------------------------------------------------------------
 # Data models
 # ---------------------------------------------------------------------------
@@ -791,6 +874,30 @@ class StartOptions:
     enable_log_requests: bool = False
 
 
+@dataclass
+class ConfigImageGroup:
+    """Image diagnostics and associated models for check-config output."""
+
+    image: str
+    image_id: str | None
+    models: list[str]
+    errors: range
+    warnings: range
+    note: str | None
+
+
+@dataclass
+class ConfigCheck:
+    """Read-only configuration diagnostics and names available for status."""
+
+    errors: list[str]
+    warnings: list[str]
+    model_names: list[str]
+    image_ids: dict[str, str] | None = None
+    image_notes: dict[str, str] | None = None
+    image_groups: list[ConfigImageGroup] = field(default_factory=list[ConfigImageGroup])
+
+
 # ---------------------------------------------------------------------------
 # LLMStack
 # ---------------------------------------------------------------------------
@@ -812,6 +919,7 @@ class LLMStack:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.preflight_checks = PreflightChecks(config.vllm_docker_image, run_command)
+        self._startup_image_updates_checked: set[str] = set()
         self.request_logging = RequestLogging(run_command)
         self.models: dict[str, ModelDeployment] = {}
         self.model_groups: dict[str, list[str]] = {}
@@ -822,6 +930,398 @@ class LLMStack:
     # ------------------------------------------------------------------
     # Configuration loading
     # ------------------------------------------------------------------
+
+    def _check_config_image(self, image: str, report: ConfigCheck) -> None:
+        checks = PreflightChecks(image, run_command)
+        try:
+            image_id = checks.check_image_available(
+                include_id=report.image_ids is not None
+            )
+        except RuntimeError as exc:
+            report.errors.append(str(exc))
+            image_warning = None
+        else:
+            if report.image_ids is not None and image_id is not None:
+                report.image_ids[image] = image_id
+            image_warning = checks.check_image_update()
+        tag_warning = checks.check_newer_image_tags(include_digests=True)
+        if tag_warning is None and report.image_notes is not None:
+            report.image_notes[image] = f"No newer matching tags found for {image!r}."
+        warnings = [
+            warning
+            for warning in (
+                image_warning,
+                tag_warning,
+            )
+            if warning
+        ]
+        if warnings:
+            report.warnings.append("\nWARNING: ".join(warnings))
+
+    def check_config(
+        self,
+        *,
+        image_models: set[str] | None = None,
+        include_image_details: bool = False,
+    ) -> ConfigCheck:
+        """Inspect the configured YAML and environment without starting services."""
+        report = ConfigCheck(
+            [],
+            [],
+            [],
+            image_ids={} if include_image_details else None,
+            image_notes={} if include_image_details else None,
+        )
+        environment = dict(os.environ)
+        definitions: dict[str, str] = {}
+        env_pattern = re.compile(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)"
+        )
+        try:
+            with Path(self.config.env_file).open("r", encoding="utf-8") as env_file:
+                for raw_line in env_file:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export ") :].strip()
+                    if "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = _strip_env_comment(value.strip()).strip()
+                    if (
+                        len(value) >= 2
+                        and value[0] in ("'", '"')
+                        and value[-1] == value[0]
+                    ):
+                        value = value[1:-1]
+
+                    def _expand(match: re.Match[str]) -> str:
+                        name = match.group(1) or match.group(2)
+                        if not environment.get(name):
+                            report.errors.append(
+                                f"Environment variable {name} referenced by {key} is missing or empty."
+                            )
+                        return environment.get(name, "")
+
+                    value = env_pattern.sub(_expand, value)
+                    definitions[key] = value
+                    environment[key] = value
+        except OSError as exc:
+            report.errors.append(
+                f"Cannot read environment file: {exc.strerror or exc}."
+            )
+        except UnicodeError:
+            report.errors.append("Environment file is not valid UTF-8.")
+
+        for name in (
+            "MODEL_ROOT",
+            "LITELLM_VENV_ACTIVATE",
+            "LITELLM_BIN",
+            "LITELLM_BIND_HOST",
+            "LITELLM_PORT",
+            "VLLM_HOST",
+            "VLLM_BIND_HOST",
+            "VLLM_CONTAINER_PORT",
+            "VLLM_DOCKER_IMAGE",
+            "VLLM_MODEL_VOLUME",
+            "VLLM_CACHE_VOLUME",
+        ):
+            value = environment.get(name, "")
+            if not value:
+                report.errors.append(
+                    f"Required environment variable {name} is missing or empty."
+                )
+            elif name in ("LITELLM_PORT", "VLLM_CONTAINER_PORT"):
+                try:
+                    valid_port = 1 <= int(value) <= 65535
+                except ValueError:
+                    valid_port = False
+                if not valid_port:
+                    report.errors.append(
+                        f"Environment variable {name} must be a valid port."
+                    )
+
+        try:
+            with Path(self.config.litellm_config).open("r", encoding="utf-8") as file:
+                raw_config: Any = yaml.safe_load(file)
+        except OSError as exc:
+            report.errors.append(f"Cannot read LiteLLM config: {exc.strerror or exc}.")
+            return report
+        except UnicodeError:
+            report.errors.append("LiteLLM config is not valid UTF-8.")
+            return report
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            location = f" at line {mark.line + 1}" if mark is not None else ""
+            report.errors.append(f"Invalid LiteLLM YAML{location}.")
+            return report
+        if not isinstance(raw_config, dict):
+            report.errors.append("LiteLLM config must be a mapping.")
+            return report
+        config = cast(dict[str, Any], raw_config)
+        settings = config.get("litellm_settings")
+        if settings is not None:
+            if not isinstance(settings, dict):
+                report.errors.append("litellm_settings must be a mapping.")
+            else:
+                keep_alive = cast(dict[str, Any], settings).get("keep_alive")
+                if keep_alive is not None:
+                    seconds = as_float(keep_alive)
+                    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+                        report.errors.append(
+                            "litellm_settings.keep_alive must be a finite positive number."
+                        )
+
+        def _check_references(value: Any, seen: set[int]) -> None:
+            if isinstance(value, str):
+                refs = [
+                    match.group(1) or match.group(2)
+                    for match in env_pattern.finditer(value)
+                ]
+                if value.startswith("os.environ/"):
+                    refs.append(value[len("os.environ/") :])
+                for name in refs:
+                    if not environment.get(name):
+                        report.errors.append(
+                            f"Referenced environment variable {name} is missing or empty."
+                        )
+            elif isinstance(value, (dict, list)):
+                identity = id(cast(object, value))
+                if identity in seen:
+                    return
+                seen.add(identity)
+                items = (
+                    cast(dict[object, Any], value).values()
+                    if isinstance(value, dict)
+                    else cast(list[Any], value)
+                )
+                for item in items:
+                    _check_references(item, seen)
+
+        _check_references(config, set())
+        raw_models = config.get("model_list")
+        if not isinstance(raw_models, list):
+            report.errors.append("model_list must be a list.")
+            return report
+        models = cast(list[Any], raw_models)
+        ports: dict[int, str] = {}
+        aliases: dict[str, str | None] = {}
+        seen_aliases: set[str] = set()
+        images: dict[str, list[tuple[str, str]]] = {}
+        for index, raw_entry in enumerate(models, 1):
+            if not isinstance(raw_entry, dict):
+                report.errors.append(f"model_list entry {index} must be a mapping.")
+                continue
+            entry = cast(dict[str, Any], raw_entry)
+            raw_info = entry.get("model_info")
+            name = entry.get("model_name")
+            if not isinstance(name, str) or not name.strip():
+                report.errors.append(f"model_list entry {index} requires a model_name.")
+                continue
+            if isinstance(raw_info, dict):
+                image_info = cast(dict[str, Any], raw_info)
+                image_alias = image_info.get("alias")
+                if (
+                    image_models is None
+                    or name in image_models
+                    or (isinstance(image_alias, str) and image_alias in image_models)
+                ):
+                    image = image_info.get(
+                        "docker_image", environment.get("VLLM_DOCKER_IMAGE")
+                    )
+                    if isinstance(image, str) and image.strip():
+                        image_source = (
+                            "custom image override"
+                            if "docker_image" in image_info
+                            else "shared VLLM_DOCKER_IMAGE"
+                        )
+                        images.setdefault(image, []).append((name, image_source))
+            if name in aliases:
+                report.errors.append(f"Duplicate model name '{name}'.")
+            else:
+                report.model_names.append(name)
+            info: dict[str, Any] = {}
+            if not isinstance(raw_info, dict):
+                report.errors.append(f"Model '{name}': model_info must be a mapping.")
+            else:
+                info = cast(dict[str, Any], raw_info)
+                report.errors.extend(model_info_errors(name, info, require_fields=True))
+                if not _is_nonempty_string(info.get("model_dir")):
+                    report.errors.append(
+                        f"Model '{name}': model_info.model_dir is required."
+                    )
+                counts = [
+                    info.get(key)
+                    for key in (
+                        "context_length",
+                        "max_input_tokens",
+                        "max_output_tokens",
+                    )
+                ]
+                if all(_is_positive_integer(count) for count in counts):
+                    lengths = cast(list[int], counts)
+                    if lengths[1] + lengths[2] > lengths[0]:
+                        report.errors.append(
+                            f"Model '{name}': input and output tokens exceed context_length."
+                        )
+            alias = info.get("alias")
+            if isinstance(alias, str) and alias.strip():
+                if alias in seen_aliases:
+                    report.errors.append(f"Duplicate alias '{alias}'.")
+                seen_aliases.add(alias)
+                aliases[name] = alias
+            else:
+                aliases[name] = None
+            raw_params = entry.get("litellm_params")
+            if not isinstance(raw_params, dict):
+                report.errors.append(
+                    f"Model '{name}': litellm_params must be a mapping."
+                )
+                continue
+            params = cast(dict[str, Any], raw_params)
+            backend = params.get("model")
+            if not isinstance(backend, str) or not backend.strip():
+                report.errors.append(
+                    f"Model '{name}': litellm_params.model is required."
+                )
+            overrides = info.get("override_generation_config")
+            if isinstance(overrides, dict):
+                duplicate = set(cast(dict[str, Any], overrides)).intersection(params)
+                if duplicate:
+                    report.errors.append(
+                        f"Model '{name}': generation defaults duplicate litellm_params: {', '.join(sorted(duplicate))}."
+                    )
+            reasoning = info.get("reasoning_config")
+            if isinstance(reasoning, str) and _is_json_object(reasoning):
+                reasoning = json.loads(reasoning)
+            if isinstance(reasoning, dict):
+                reasoning_config = cast(dict[str, Any], reasoning)
+                if (
+                    "enable_reasoning" in reasoning_config
+                    or "enable_thinking" in reasoning_config
+                ):
+                    report.errors.append(
+                        f"Model '{name}': model_info.reasoning_config contains legacy reasoning flags."
+                    )
+                nested_parser = reasoning_config.get("reasoning_parser")
+                parser = info.get("reasoning_parser")
+                if nested_parser and parser and nested_parser != parser:
+                    report.errors.append(
+                        f"Model '{name}': conflicting reasoning parsers."
+                    )
+            api_base = params.get("api_base")
+            if not isinstance(api_base, str) or not api_base.strip():
+                report.errors.append(
+                    f"Model '{name}': litellm_params.api_base is required."
+                )
+                continue
+            if api_base.startswith("os.environ/"):
+                api_base = environment.get(api_base[len("os.environ/") :], "")
+            else:
+                api_base = env_pattern.sub(
+                    lambda match: environment.get(match.group(1) or match.group(2), ""),
+                    api_base,
+                )
+            try:
+                parsed = urlparse(api_base)
+                port = parsed.port
+                if port is None:
+                    port = 443 if parsed.scheme == "https" else 80
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or not parsed.hostname
+                    or not 1 <= port <= 65535
+                ):
+                    raise ValueError
+            except ValueError:
+                report.errors.append(
+                    f"Model '{name}': litellm_params.api_base is not a valid HTTP(S) URL."
+                )
+                continue
+            if port in ports:
+                report.warnings.append(
+                    f"Models '{ports[port]}' and '{name}' use port {port}."
+                )
+            else:
+                ports[port] = name
+
+        model_width = max(
+            (len(name) for names in images.values() for name, _ in names),
+            default=len("Model"),
+        )
+        model_width = max(model_width, len("Model"))
+        for image, names in images.items():
+            previous_errors = len(report.errors)
+            previous_warnings = len(report.warnings)
+            self._check_config_image(image, report)
+            if len(report.errors) > previous_errors:
+                report.errors[-1] += "\nConfigured for model(s): " + ", ".join(
+                    name for name, _ in names
+                )
+            if len(report.warnings) > previous_warnings:
+                affected_models = ["Affected models:"]
+                source_groups = [
+                    ("custom image override", "  Custom model image override:"),
+                    ("shared VLLM_DOCKER_IMAGE", "  Shared VLLM_DOCKER_IMAGE:"),
+                ]
+                for source, label in source_groups:
+                    source_models = [
+                        name for name, image_source in names if image_source == source
+                    ]
+                    if source_models:
+                        affected_models.append(label)
+                        affected_models.append(f"    {'Model':<{model_width}}  Alias")
+                        for name in source_models:
+                            alias = aliases.get(name) or "(none)"
+                            affected_models.append(
+                                f"    {name:<{model_width}}  {alias}"
+                            )
+                report.warnings[-1] += "\n" + "\n".join(affected_models)
+            if report.image_ids is not None and report.image_notes is not None:
+                report.image_groups.append(
+                    ConfigImageGroup(
+                        image=image,
+                        image_id=report.image_ids.get(image),
+                        models=[name for name, _ in names],
+                        errors=range(previous_errors, len(report.errors)),
+                        warnings=range(previous_warnings, len(report.warnings)),
+                        note=report.image_notes.get(image),
+                    )
+                )
+
+        try:
+            load_groups(
+                config.get("model_groups", {}),
+                aliases,
+                (*LITELLM_TARGETS, "all"),
+                LITELLM_TARGETS,
+            )
+        except ValueError as exc:
+            report.errors.append(str(exc))
+        for name, value in definitions.items():
+            if not name.endswith("_PORT") or name in (
+                "LITELLM_PORT",
+                "VLLM_CONTAINER_PORT",
+            ):
+                continue
+            try:
+                port = int(value)
+            except ValueError:
+                report.errors.append(
+                    f"Environment variable {name} must be a valid port."
+                )
+                continue
+            if not 1 <= port <= 65535:
+                report.errors.append(
+                    f"Environment variable {name} must be a valid port."
+                )
+            elif port not in ports:
+                report.warnings.append(
+                    f"Environment variable {name} defines port {port} with no configured model."
+                )
+        return report
 
     def _parse_api_base(self, api_base: str) -> tuple[str, int]:
         """Extract host and port from an api_base URL."""
@@ -923,10 +1423,16 @@ class LLMStack:
         for entry in cfg.get("model_list", []):
             model_name = entry.get("model_name")
             params = entry.get("litellm_params", {})
-            model_info = entry.get("model_info", {})
+            raw_model_info = entry.get("model_info", {})
 
             if not model_name:
                 continue
+
+            if not isinstance(raw_model_info, dict):
+                print(f"ERROR: Model '{model_name}': model_info must be a mapping.")
+                sys.exit(1)
+            model_info = cast(dict[str, Any], raw_model_info)
+            validate_model_info(model_name, model_info, require_fields=True)
 
             api_base = resolve_env_value(params.get("api_base", ""))
             api_key = resolve_env_value(params.get("api_key", ""))
@@ -1065,6 +1571,356 @@ class LLMStack:
             return None
 
         return result.stdout.strip() or None
+
+    def _docker_security_settings(self, name: str) -> tuple[bool, bool]:
+        """Read security settings from a reusable launcher-managed container."""
+        result = run_command(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                "{{json .HostConfig.Privileged}} {{json .Config.Cmd}}",
+                name,
+            ],
+            capture=True,
+        )
+        if result.returncode:
+            raise RuntimeError(
+                f"Docker inspect failed for {name}: {result.stderr.strip()}"
+            )
+        try:
+            privileged_text, command_text = result.stdout.strip().split(" ", 1)
+            privileged = json.loads(privileged_text)
+            command = json.loads(command_text)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Invalid Docker inspection output for {name}") from exc
+        if not isinstance(privileged, bool) or not isinstance(command, list):
+            raise RuntimeError(f"Cannot determine security settings for {name}")
+        command_items = cast(list[object], command)
+        if not all(isinstance(arg, str) for arg in command_items) or (
+            "hls-request-logging" not in command_items
+        ):
+            raise RuntimeError(f"Cannot determine security settings for {name}")
+        return privileged, "--trust-remote-code" in command_items
+
+    def _warn_model_security_settings(
+        self, model: ModelDeployment, container_name: str, *, reuse: bool
+    ) -> None:
+        if reuse:
+            try:
+                privileged, trust_remote_code = self._docker_security_settings(
+                    container_name
+                )
+            except RuntimeError as exc:
+                print(
+                    terminal_style(
+                        f"WARNING: Cannot determine security settings for reused "
+                        f"container {container_name}: {exc}.",
+                        code="33",
+                    )
+                )
+                return
+        else:
+            privileged = as_bool(model.model_info.get("privileged", False))
+            trust_remote_code = as_bool(
+                model.model_info.get("trust_remote_code", False)
+            )
+        if privileged:
+            print(
+                terminal_style(
+                    f"WARNING: Model '{model.name}' uses Docker --privileged, "
+                    "granting broad host access.",
+                    code="33",
+                )
+            )
+            print(terminal_style(RISK_WARNING, code="0;91"))
+        if trust_remote_code:
+            print(
+                terminal_style(
+                    f"WARNING: Model '{model.name}' enables trust_remote_code, "
+                    "allowing model-provided code to execute.",
+                    code="33",
+                )
+            )
+            print(terminal_style(RISK_WARNING, code="0;91"))
+
+    def _compare_reused_model_settings(
+        self, model: ModelDeployment, container_name: str
+    ) -> None:
+        """Compare model settings with Docker's stored container configuration."""
+        requirements = cast(
+            dict[str, Any], model.model_info.get("required_settings", {})
+        )
+        critical = set(requirements)
+        if "trust_remote_code" in model.model_info:
+            critical.add("trust_remote_code")
+        result = run_command(
+            ["docker", "inspect", "-f", "{{json .}}", container_name], capture=True
+        )
+        try:
+            if result.returncode:
+                raise ValueError(f"Docker inspect failed: {result.stderr.strip()}")
+            inspected: object = json.loads(result.stdout)
+            if not isinstance(inspected, dict):
+                raise ValueError("invalid Docker inspection output")
+            data = cast(dict[str, Any], inspected)
+            config = data.get("Config")
+            host = data.get("HostConfig")
+            if not isinstance(config, dict) or not isinstance(host, dict):
+                raise ValueError("missing Docker container configuration")
+            docker_config = cast(dict[str, Any], config)
+            docker_host = cast(dict[str, Any], host)
+            raw_command: object = docker_config.get("Cmd")
+            if not isinstance(raw_command, list):
+                raise ValueError("missing container command")
+            command_items = cast(list[object], raw_command)
+            if not all(isinstance(item, str) for item in command_items):
+                raise ValueError("invalid container command")
+            command = [item for item in command_items if isinstance(item, str)]
+            if "hls-request-logging" not in command:
+                raise ValueError("unrecognized container command")
+        except (ValueError, json.JSONDecodeError) as exc:
+            if critical:
+                raise RuntimeError(
+                    f"Cannot verify critical container settings for {container_name}: "
+                    f"{exc}. Reuse is blocked."
+                ) from exc
+            print(
+                terminal_style(
+                    f"WARNING: Cannot compare model settings for {container_name}: {exc}.",
+                    code="33",
+                )
+            )
+            return
+
+        flags = {
+            "tensor_parallel_size": "--tensor-parallel-size",
+            "max_model_len": "--max-model-len",
+            "max_num_batched_tokens": "--max-num-batched-tokens",
+            "max_num_seqs": "--max-num-seqs",
+            "gpu_memory_utilization": "--gpu-memory-utilization",
+            "dtype": "--dtype",
+            "attention_backend": "--attention-backend",
+            "attention_config": "--attention-config",
+            "compilation_config": "--compilation-config",
+            "structured_outputs_config": "--structured-outputs-config",
+            "generation_config": "--generation-config",
+            "override_generation_config": "--override-generation-config",
+            "quantization": "--quantization",
+            "load_format": "--load-format",
+            "kv_cache_dtype": "--kv-cache-dtype",
+            "tool_call_parser": "--tool-call-parser",
+            "reasoning_parser": "--reasoning-parser",
+            "reasoning_config": "--reasoning-config",
+            "speculative_config": "--speculative-config",
+        }
+        switches = {
+            "disable_flashinfer_autotune": "--disable-flashinfer-autotune",
+            "enforce_eager": "--enforce-eager",
+            "trust_remote_code": "--trust-remote-code",
+            "enable_prefix_caching": "--enable-prefix-caching",
+            "enable_auto_tool_choice": "--enable-auto-tool-choice",
+        }
+        json_fields = {
+            "attention_config",
+            "compilation_config",
+            "structured_outputs_config",
+            "override_generation_config",
+            "reasoning_config",
+            "speculative_config",
+        }
+
+        def _argument(flag: str) -> tuple[bool, str | None]:
+            positions = [index for index, value in enumerate(command) if value == flag]
+            if not positions:
+                return True, None
+            if len(positions) != 1 or positions[0] + 1 >= len(command):
+                return False, None
+            return True, command[positions[0] + 1]
+
+        def _display_value(key: str, value: object) -> str:
+            if value is None:
+                return "not passed"
+            if key in json_fields:
+                if key == "speculative_config" and isinstance(value, dict):
+                    speculative = cast(dict[str, Any], value)
+                    numeric_keys = {
+                        "num_speculative_tokens",
+                        "prompt_lookup_min",
+                        "prompt_lookup_max",
+                    }
+                    if all(
+                        (name == "method" and item in ("ngram", "mtp", "dflash"))
+                        or (name in numeric_keys and _is_positive_integer(item))
+                        for name, item in speculative.items()
+                    ):
+                        return json.dumps(speculative, separators=(",", ":"))
+                return "<not displayed>"
+            return str(value).replace("\n", "\\n").replace("\r", "\\r")
+
+        mismatches: list[tuple[str, str, str]] = []
+        unknown: list[str] = []
+        settings = dict(model.model_info)
+        if "trust_remote_code" in critical:
+            settings.setdefault("trust_remote_code", False)
+        for key, configured in settings.items():
+            comparable = True
+            known = True
+            actual: object = None
+            expected: object = configured
+            if key == "privileged":
+                actual = docker_host.get("Privileged")
+                known = isinstance(actual, bool)
+                expected = as_bool(configured)
+            elif key == "docker_image":
+                actual = docker_config.get("Image")
+                known = isinstance(actual, str)
+            elif key == "ipc":
+                actual = docker_host.get("IpcMode")
+                ipc_arg = docker_ipc_arg(configured)
+                expected = ipc_arg.split("=", 1)[1] if ipc_arg else None
+                known = isinstance(actual, str)
+            elif key == "engine_ready_timeout_s":
+                raw_env: object = docker_config.get("Env")
+                if isinstance(raw_env, list):
+                    env_items = cast(list[object], raw_env)
+                    values = [
+                        item.split("=", 1)[1]
+                        for item in env_items
+                        if isinstance(item, str)
+                        and item.startswith("VLLM_ENGINE_READY_TIMEOUT_S=")
+                    ]
+                    known = len(values) <= 1
+                    actual = values[0] if values else None
+                    expected = str(configured) if configured is not None else None
+                else:
+                    known = False
+            elif key == "use_rust_frontend":
+                rust = "vllm" in command and "serve" in command
+                python = "vllm.entrypoints.openai.api_server" in command
+                known = rust != python
+                actual = rust
+                expected = as_bool(configured)
+            elif key == "model_dir":
+                known, actual = _argument("--model")
+                if actual is None and "serve" in command:
+                    known, actual = _argument("serve")
+                if isinstance(actual, str):
+                    actual = Path(actual).name
+                expected = Path(str(configured)).name
+            elif key in switches:
+                flag = switches[key]
+                known = command.count(flag) <= 1
+                actual = flag in command
+                expected = as_bool(configured)
+            elif key == "enable_chunked_prefill":
+                enabled = "--enable-chunked-prefill" in command
+                disabled = "--no-enable-chunked-prefill" in command
+                known = not (enabled and disabled)
+                actual = True if enabled else False if disabled else None
+                expected = as_bool(configured) if configured is not None else None
+            elif key in flags or (
+                key == "context_length" and not model.model_info.get("max_model_len")
+            ):
+                flag = flags.get(key, "--max-model-len")
+                known, actual = _argument(flag)
+                if key in json_fields:
+                    try:
+                        expected = (
+                            json.loads(configured)
+                            if isinstance(configured, str)
+                            else configured
+                        )
+                        actual = json.loads(actual) if isinstance(actual, str) else None
+                        if key == "reasoning_config" and isinstance(expected, dict):
+                            expected = dict(cast(dict[str, Any], expected))
+                            nested = expected.pop("reasoning_parser", None)
+                            parser_known, parser = _argument("--reasoning-parser")
+                            known = known and parser_known
+                            if not expected:
+                                expected = None
+                            if nested is not None:
+                                expected = (expected, nested)
+                                actual = (actual, parser)
+                        elif expected == {} and key != "override_generation_config":
+                            expected = None
+                    except (ValueError, TypeError):
+                        known = False
+                else:
+                    expected = str(configured) if configured is not None else None
+                    if key == "gpu_memory_utilization" and actual is not None:
+                        try:
+                            expected, actual = float(str(expected)), float(str(actual))
+                        except ValueError:
+                            known = False
+            else:
+                comparable = False
+
+            if comparable and not known:
+                unknown.append(key)
+            elif comparable and actual != expected:
+                mismatches.append(
+                    (
+                        key,
+                        _display_value(
+                            key,
+                            (
+                                configured
+                                if key not in json_fields
+                                else (
+                                    json.loads(configured)
+                                    if isinstance(configured, str)
+                                    else configured
+                                )
+                            ),
+                        ),
+                        _display_value(key, actual),
+                    )
+                )
+
+        if mismatches:
+            key_width = max(len("Setting"), *(len(row[0]) for row in mismatches))
+            config_width = max(len("Config"), *(len(row[1]) for row in mismatches))
+            print("Model settings differ (Docker configuration, not running process):")
+            print(f"  {'Setting':<{key_width}}  {'Config':<{config_width}}  Container")
+            for key, configured, actual in mismatches:
+                print(f"  {key:<{key_width}}  {configured:<{config_width}}  {actual}")
+            print(
+                terminal_style(
+                    f"WARNING: Container settings differ from config: "
+                    f"{', '.join(row[0] for row in mismatches)}.",
+                    code="33",
+                )
+            )
+            if not model.allow_rebuild:
+                print(
+                    "First set rebuild: true at the model entry level in config.yaml."
+                )
+            print(
+                "Recreate to apply settings: harinezumigel-llm-stack "
+                f"{shlex.quote(model.name)} --start --recreate"
+            )
+        if unknown:
+            print(
+                terminal_style(
+                    f"WARNING: Cannot compare container settings: {', '.join(unknown)}.",
+                    code="33",
+                )
+            )
+        blocked = critical.intersection({row[0] for row in mismatches}.union(unknown))
+        if blocked:
+            raise RuntimeError(
+                "Cannot reuse container: critical settings differ from config or "
+                f"could not be verified: {', '.join(sorted(blocked))}."
+            )
+        if not unknown and not mismatches:
+            print(
+                terminal_style(
+                    "No differences detected between configured settings and "
+                    "Docker container configuration.",
+                    code="32",
+                )
+            )
 
     def _docker_port_in_use(self, port: int) -> bool:
         """Return True if a Docker container already publishes the port."""
@@ -1381,7 +2237,7 @@ class LLMStack:
             return "starting"
         return "ready"
 
-    def show_status(self) -> None:
+    def show_status(self, model_names: list[str] | None = None) -> None:
         """Show container and proxy state and current-run startup readiness."""
         result = run_command(
             ["docker", "ps", "-a", "--format", "{{json .}}"], capture=True
@@ -1426,7 +2282,7 @@ class LLMStack:
                 "PORTS",
             )
         ]
-        for model_name in sorted(self.models):
+        for model_name in sorted(self.models if model_names is None else model_names):
             matches = [
                 container
                 for container in containers
@@ -1483,7 +2339,8 @@ class LLMStack:
                 )
             elif row[1] == "restarting":
                 line = terminal_style(line, code="36")
-            print(line)
+            # Table data may contain colons; do not restyle it as a label.
+            builtins.print(line)
 
         print("\nReadiness reflects startup logs, not current API health.")
         print("\n=== LiteLLM Status ===\n")
@@ -1499,7 +2356,13 @@ class LLMStack:
         if pids:
             print(f"  PID(s): {', '.join(pids)}")
         print(f"  Config: {self.config.litellm_config}")
-        print(f"  Bind: {self.config.litellm_bind_host}:{self.config.litellm_port}")
+        bind_host = self.config.litellm_bind_host or "(not configured)"
+        bind_port = (
+            str(self.config.litellm_port)
+            if self.config.litellm_port
+            else "(not configured)"
+        )
+        print(f"  Bind: {bind_host}:{bind_port}")
 
     def _print_container_reuse_notice(
         self, container_name: str, model_name: str, port: int
@@ -1583,8 +2446,16 @@ class LLMStack:
 
         interesting_keys = [
             "model_dir",
+            "docker_image",
+            "privileged",
+            "use_rust_frontend",
             "ipc",
+            "tensor_parallel_size",
+            "engine_ready_timeout_s",
+            "max_model_len",
+            "disable_flashinfer_autotune",
             "quantization",
+            "load_format",
             "kv_cache_dtype",
             "override_generation_config",
             "max_num_batched_tokens",
@@ -1876,20 +2747,6 @@ Examples:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         return self._litellm_logs_dir(create=create) / f"litellm_{stamp}.log"
 
-    def _is_safe_litellm_log_path(self, log_path: Path) -> bool:
-        """Return True only for safe LiteLLM log paths.
-
-        Safety policy:
-            - Must be an absolute path
-            - Must end with .log
-            - Must stay under /opt/litellm/logs
-        """
-        return self._is_safe_log_path(log_path, allowed_root=INSTALLED_BASE / "logs")
-
-    def _is_safe_litellm_logs_dir(self, logs_dir: Path) -> bool:
-        """Return True only for safe LiteLLM logs directories."""
-        return logs_dir == INSTALLED_BASE / "logs" and not logs_dir.is_symlink()
-
     def _tail_file_logs(
         self,
         log_path: Path,
@@ -1976,51 +2833,60 @@ Examples:
         print("litellm")
         print(f"  Logs dir: {logs_dir}")
 
-        if not logs_dir.is_dir():
+        try:
+            directory = open_directory_no_symlinks(logs_dir)
+        except FileNotFoundError:
             print("  Status:   Skipped - logs directory does not exist")
             print()
             return
-
-        if not self._is_safe_litellm_logs_dir(logs_dir):
-            print(f"  Status:   ✗ Skipped — unexpected logs directory: {logs_dir}")
-            print(f"            Allowed root: {INSTALLED_BASE / 'logs'}")
+        except (OSError, ValueError) as exc:
+            print(f"  Status:   ✗ Refused unsafe logs directory: {exc}")
             print()
-            return
-
-        safe_paths = [
-            path
-            for path in sorted(logs_dir.glob("*.log"))
-            if path.is_file()
-            and not path.is_symlink()
-            and self._is_safe_litellm_log_path(path)
-        ]
-
-        if dry_run:
-            print(f"  Action:   Would remove {len(safe_paths)} file(s) (dry run)")
-            print()
-            return
-
-        if not safe_paths:
-            print("  Status:   ✓ Cleaned")
-            print()
-            return
+            sys.exit(1)
 
         removed = 0
         failures: list[str] = []
-
-        for path in safe_paths:
-            try:
-                path.unlink()
-                removed += 1
-            except OSError as exc:
-                failures.append(f"{path}: {exc}")
+        try:
+            names = sorted(
+                name for name in os.listdir(directory) if name.endswith(".log")
+            )
+            safe_names: list[str] = []
+            for name in names:
+                try:
+                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode):
+                        print(
+                            f"  Status:   ✗ Symbolic link rejected: {logs_dir / name}"
+                        )
+                        sys.exit(1)
+                    elif stat.S_ISREG(info.st_mode):
+                        safe_names.append(name)
+                except OSError as exc:
+                    print(f"  Status:   ✗ Failed to inspect {logs_dir / name}: {exc}")
+                    sys.exit(1)
+            if dry_run:
+                print(f"  Action:   Would remove {len(safe_names)} file(s) (dry run)")
+            else:
+                for name in safe_names:
+                    try:
+                        # unlinkat removes the entry itself, never a symlink target.
+                        os.unlink(name, dir_fd=directory)
+                        removed += 1
+                    except OSError as exc:
+                        failures.append(f"{logs_dir / name}: {exc}")
+        finally:
+            os.close(directory)
 
         if failures:
-            print(f"  Status:   ✗ Removed {removed}, failed {len(failures)}")
+            action = "Would remove" if dry_run else "Removed"
+            print(f"  Status:   ✗ {action} {removed}, failed {len(failures)}")
             for failure in failures:
                 print(f"            {failure}")
-        else:
-            print(f"  Status:   ✓ Removed {removed} file(s)")
+        elif not dry_run:
+            if removed:
+                print(f"  Status:   ✓ Removed {removed} file(s)")
+            else:
+                print("  Status:   ✓ Cleaned")
 
         print()
 
@@ -2034,6 +2900,20 @@ Examples:
         self.clean_vllm_logs("all", dry_run=dry_run)
         self.clean_litellm_logs(dry_run=dry_run)
 
+    def _vllm_log_containers(self, target: str) -> list[str]:
+        if target == "all":
+            containers: list[str] = []
+            for model_name in self.models:
+                containers.extend(self._find_all_vllm_containers(model_name))
+            return sorted(set(containers))
+
+        resolved = self._resolve_model_name(target)
+        if resolved is None:
+            print(f"ERROR: Unknown model '{target}'")
+            print(self.generate_help())
+            sys.exit(1)
+        return self._find_all_vllm_containers(resolved)
+
     def show_vllm_logs(
         self,
         target: str,
@@ -2043,22 +2923,7 @@ Examples:
         show_log_path: bool,
     ) -> None:
         """Show logs for one model or all models."""
-        if target == "all":
-            containers: list[str] = []
-
-            for model_name in self.models:
-                containers.extend(self._find_all_vllm_containers(model_name))
-
-            containers = sorted(set(containers))
-        else:
-            resolved = self._resolve_model_name(target)
-
-            if resolved is None:
-                print(f"ERROR: Unknown model '{target}'")
-                print(self.generate_help())
-                sys.exit(1)
-
-            containers = self._find_all_vllm_containers(resolved)
+        containers = self._vllm_log_containers(target)
 
         if not containers:
             print("No vLLM containers found.")
@@ -2084,22 +2949,7 @@ Examples:
 
     def show_vllm_log_paths(self, target: str) -> None:
         """Show Docker log file paths."""
-        if target == "all":
-            containers: list[str] = []
-
-            for model_name in self.models:
-                containers.extend(self._find_all_vllm_containers(model_name))
-
-            containers = sorted(set(containers))
-        else:
-            resolved = self._resolve_model_name(target)
-
-            if resolved is None:
-                print(f"ERROR: Unknown model '{target}'")
-                print(self.generate_help())
-                sys.exit(1)
-
-            containers = self._find_all_vllm_containers(resolved)
+        containers = self._vllm_log_containers(target)
 
         if not containers:
             print("No vLLM containers found.")
@@ -2125,22 +2975,7 @@ Examples:
             - Only affects containers for models in configuration
             - Respects dry_run flag
         """
-        if target == "all":
-            containers: list[str] = []
-
-            for model_name in self.models:
-                containers.extend(self._find_all_vllm_containers(model_name))
-
-            containers = sorted(set(containers))
-        else:
-            resolved = self._resolve_model_name(target)
-
-            if resolved is None:
-                print(f"ERROR: Unknown model '{target}'")
-                print(self.generate_help())
-                sys.exit(1)
-
-            containers = self._find_all_vllm_containers(resolved)
+        containers = self._vllm_log_containers(target)
 
         if not containers:
             print("No vLLM containers found.")
@@ -2159,42 +2994,66 @@ Examples:
             print(f"{container}")
             print(f"  Log path: {log_path}")
 
-            if dry_run:
-                print("  Action:   Would truncate (dry run)")
-            else:
-                # Validate path is a Docker-managed log file before running sudo truncate
-                if not self._is_safe_docker_log_path(log_path):
-                    print(f"  Status:   ✗ Skipped — unexpected log path: {log_path}")
-                    print(f"            Allowed root: {DOCKER_LOG_ROOT}")
-                    continue
-
-                result = run_command(
-                    ["sudo", "truncate", "-s", "0", log_path], capture=True
+            if not self._is_safe_docker_log_path(log_path):
+                print(f"  Status:   ✗ Skipped — unexpected log path: {log_path}")
+                print(f"            Allowed root: {DOCKER_LOG_ROOT}")
+                sys.exit(1)
+            result = run_command(
+                [
+                    "sudo",
+                    "-A",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-S",
+                    str(Path(__file__).resolve().with_name("hls_safe_logs.py")),
+                    "--dry-run" if dry_run else "--clean",
+                    log_path,
+                ],
+                capture=True,
+            )
+            status = result.stdout.strip()
+            if result.returncode != 0:
+                detail = (
+                    result.stderr.strip() or f"helper exited with {result.returncode}"
                 )
-
-                if result.returncode == 0:
-                    state = self._docker_container_state(container)
-                    print("  Status:   ✓ Cleaned")
-                    if state == "running":
-                        # docker logs caches the old EOF offset; restart resets the reader
-                        print(
-                            "  Warning:  'docker logs' won't show new entries "
-                            "until the container is restarted."
+                print(f"  Status:   ✗ Failed to clean Docker log - {detail}")
+                sys.exit(1)
+            elif status == "preview" and dry_run:
+                print("  Action:   Would truncate (dry run)")
+            elif status == "empty" and not dry_run:
+                print("  Status:   ✓ Already empty")
+            elif status == "cleaned" and not dry_run:
+                state = self._docker_container_state(container)
+                print("  Status:   ✓ Cleaned")
+                if state == "running":
+                    # docker logs caches the old EOF offset; restart resets the reader
+                    print(
+                        "  Warning:  'docker logs' won't show new entries "
+                        "until the container is restarted."
+                    )
+                    print(
+                        terminal_style(
+                            f"            Run: docker restart {container}",
+                            code="33",
                         )
-                        print(
-                            terminal_style(
-                                f"            Run: docker restart {container}",
-                                code="1;33",
-                            )
-                        )
-                else:
-                    print(f"  Status:   ✗ Failed - {result.stderr.strip()}")
+                    )
+            else:
+                print(f"  Status:   ✗ Unexpected cleanup helper response: {status!r}")
+                sys.exit(1)
 
             print()
 
     # ------------------------------------------------------------------
     # vLLM lifecycle
     # ------------------------------------------------------------------
+
+    def _model_preflight_checks(self, model: ModelDeployment) -> PreflightChecks:
+        image = model.model_info.get("docker_image")
+        return (
+            PreflightChecks(image, run_command)
+            if image is not None
+            else self.preflight_checks
+        )
 
     def _build_vllm_command(
         self,
@@ -2207,12 +3066,14 @@ Examples:
     ) -> list[str]:
         """Build the Docker command for a vLLM backend."""
         raw_info = model.model_info
+        validate_model_info(model.name, raw_info)
         ipc_arg = docker_ipc_arg(raw_info.get("ipc"))
 
         command = [
             "docker",
             "run",
             "-d",
+            "--pull=never",
             "--name",
             f"vllm-{docker_safe_name(model.name)}-{port}",
             "--runtime=nvidia",
@@ -2222,6 +3083,20 @@ Examples:
         if ipc_arg:
             command.append(ipc_arg)
 
+        if as_bool(raw_info.get("privileged", False)):
+            command.append("--privileged")
+
+        rust_frontend = as_bool(raw_info.get("use_rust_frontend", False))
+        if rust_frontend:
+            command.extend(["-e", "VLLM_USE_RUST_FRONTEND=1", "--entrypoint", "sh"])
+
+        engine_ready_timeout = raw_info.get("engine_ready_timeout_s")
+        if engine_ready_timeout is not None:
+            command.extend(
+                ["-e", f"VLLM_ENGINE_READY_TIMEOUT_S={engine_ready_timeout}"]
+            )
+
+        image = raw_info.get("docker_image", self.config.vllm_docker_image)
         command.extend(
             [
                 "-p",
@@ -2238,8 +3113,8 @@ Examples:
                 "VLLM_CONFIGURE_LOGGING=1",
                 "--label",
                 f"{RequestLogging.LABEL}=1",
-                self.config.vllm_docker_image,
-                "sh",
+                image,
+                *([] if rust_frontend else ["sh"]),
                 "-c",
                 RequestLogging.STARTUP,
                 "hls-request-logging",
@@ -2253,24 +3128,38 @@ Examples:
                 "VLLM_FLASH_ATTN_SRC_DIR",
                 "-u",
                 "VLLM_LOG_LEVEL",
-                "python3",
-                "-u",
-                "-m",
-                "vllm.entrypoints.openai.api_server",
-                "--model",
-                f"/models/{model_dir.name}",
+                *(
+                    ["vllm", "serve", f"/models/{model_dir.name}"]
+                    if rust_frontend
+                    else [
+                        "python3",
+                        "-u",
+                        "-m",
+                        "vllm.entrypoints.openai.api_server",
+                        "--model",
+                        f"/models/{model_dir.name}",
+                    ]
+                ),
                 "--served-model-name",
                 model.name,
                 "--dtype",
                 str(runtime.get("dtype", "auto")),
                 "--max-model-len",
-                str(runtime["context_length"]),
+                str(raw_info.get("max_model_len") or runtime["context_length"]),
                 "--gpu-memory-utilization",
                 str(runtime["gpu_memory_utilization"]),
                 "--host",
                 "0.0.0.0",
             ]
         )
+
+        if raw_info.get("tensor_parallel_size") is not None:
+            command.extend(
+                ["--tensor-parallel-size", str(raw_info["tensor_parallel_size"])]
+            )
+
+        if as_bool(raw_info.get("disable_flashinfer_autotune", False)):
+            command.append("--disable-flashinfer-autotune")
 
         max_num_batched_tokens = raw_info.get("max_num_batched_tokens")
 
@@ -2321,6 +3210,9 @@ Examples:
             command.extend(["--override-generation-config", generation_overrides_arg])
         if raw_info.get("quantization"):
             command.extend(["--quantization", str(raw_info["quantization"])])
+
+        if raw_info.get("load_format"):
+            command.extend(["--load-format", str(raw_info["load_format"])])
 
         if raw_info.get("kv_cache_dtype"):
             command.extend(["--kv-cache-dtype", str(raw_info["kv_cache_dtype"])])
@@ -2412,12 +3304,66 @@ Examples:
         """Print a readable vLLM startup summary."""
         raw_info = model.model_info
         ipc_arg = docker_ipc_arg(raw_info.get("ipc"))
-        ipc_mode = ipc_arg.split("=", 1)[1] if ipc_arg else "(default)"
+        ipc_mode = (
+            f"{ipc_arg.split('=', 1)[1]} (configured)"
+            if ipc_arg
+            else "not set (Docker default)"
+        )
+
+        def _option(key: str, *flags: str) -> str:
+            value = raw_info.get(key)
+            if value is None:
+                if key == "trust_remote_code":
+                    return "False (vLLM default; --trust-remote-code not passed)"
+                return "not set (vLLM default)"
+            if key in (
+                "enforce_eager",
+                "trust_remote_code",
+                "enable_prefix_caching",
+                "disable_flashinfer_autotune",
+                "enable_chunked_prefill",
+                "enable_auto_tool_choice",
+            ):
+                value = as_bool(value)
+            if not any(flag in command for flag in flags):
+                return f"{value} (configured; flag not passed, vLLM default applies)"
+            return f"{value} (configured)"
+
+        def _launcher_option(key: str, value: object) -> str:
+            source = (
+                "configured" if raw_info.get(key) is not None else "launcher default"
+            )
+            return f"{value} ({source})"
+
+        privileged = raw_info.get("privileged")
+        if privileged is None:
+            privileged_display = "False (Docker default; --privileged not passed)"
+        elif as_bool(privileged):
+            privileged_display = "True (configured)"
+        else:
+            privileged_display = "False (configured; --privileged not passed)"
 
         print(f"=== Starting vLLM model: {model.name} ===")
-        print(f"Docker image:             {self.config.vllm_docker_image}")
+        print(
+            terminal_style(
+                "WARNING: Existing containers retain their original settings; "
+                "configuration changes require --start --recreate.",
+                code="33",
+            )
+        )
+        print(
+            f"Docker image:             {raw_info.get('docker_image', self.config.vllm_docker_image)} "
+            f"({'model override' if raw_info.get('docker_image') is not None else 'shared setting'})"
+        )
         print(f"Container:                vllm-{docker_safe_name(model.name)}-{port}")
         print(f"Docker IPC mode:          {ipc_mode}")
+        privileged_line = f"Docker privileged:         {privileged_display}"
+        if as_bool(privileged):
+            privileged_line = terminal_style(privileged_line, code="33")
+        print(privileged_line)
+        print(
+            f"Rust frontend:             {_launcher_option('use_rust_frontend', as_bool(raw_info.get('use_rust_frontend', False)))}"
+        )
         print(f"Model directory:           {model_dir}")
         print(f"Directory basename:        {model_dir.name}")
         print(f"Served model name:         {model.name}")
@@ -2429,43 +3375,64 @@ Examples:
             f"container:{self.config.vllm_container_port}"
         )
         print(f"Context length:            {runtime['context_length']}")
+        print(
+            f"vLLM max model length:     {_launcher_option('max_model_len', raw_info.get('max_model_len') or runtime['context_length'])}"
+        )
         print(f"Max input tokens:          {runtime['max_input_tokens']}")
         print(f"Max output tokens:         {runtime['max_output_tokens']}")
         print(f"GPU memory utilization:    {runtime['gpu_memory_utilization']}")
+        timeout = raw_info.get("engine_ready_timeout_s")
         print(
-            f"Max num batched tokens:    {raw_info.get('max_num_batched_tokens', '(vLLM default)')}"
+            "Engine ready timeout:      "
+            + (
+                f"{timeout} seconds (configured)"
+                if timeout is not None
+                else "not set (vLLM default)"
+            )
         )
         print(
-            f"Max num seqs:              {runtime.get('max_num_seqs', '(vLLM default)')}"
-        )
-        print(f"Data type:                 {runtime.get('dtype', 'auto')}")
-        print(
-            f"Enforce eager:             {as_bool(raw_info.get('enforce_eager', False))}"
+            f"Tensor parallel size:      {_option('tensor_parallel_size', '--tensor-parallel-size')}"
         )
         print(
-            f"Trust remote code:         {as_bool(raw_info.get('trust_remote_code', False))}"
+            f"Max num batched tokens:    {_option('max_num_batched_tokens', '--max-num-batched-tokens')}"
+        )
+        print(f"Max num seqs:              {_option('max_num_seqs', '--max-num-seqs')}")
+        print(
+            f"Data type:                 {_launcher_option('dtype', runtime['dtype'])}"
         )
         print(
-            f"Enable prefix caching:     {as_bool(raw_info.get('enable_prefix_caching', False))}"
+            f"Enforce eager:             {_option('enforce_eager', '--enforce-eager')}"
+        )
+        remote_code_line = f"Trust remote code:         {_option('trust_remote_code', '--trust-remote-code')}"
+        if as_bool(raw_info.get("trust_remote_code", False)):
+            remote_code_line = terminal_style(remote_code_line, code="33")
+        print(remote_code_line)
+        print(
+            f"Enable prefix caching:     {_option('enable_prefix_caching', '--enable-prefix-caching')}"
+        )
+        print(
+            f"Disable FlashInfer autotune: {_option('disable_flashinfer_autotune', '--disable-flashinfer-autotune')}"
         )
         print(
             "Chunked prefill:           "
-            f"{raw_info.get('enable_chunked_prefill', '(vLLM default)')}"
+            f"{_option('enable_chunked_prefill', '--enable-chunked-prefill', '--no-enable-chunked-prefill')}"
         )
         print(
-            f"Attention backend:         {raw_info.get('attention_backend', '(default)')}"
+            f"Attention backend:         {_option('attention_backend', '--attention-backend')}"
         )
         print(
-            f"Attention config:          {raw_info.get('attention_config', '(none)')}"
+            f"Attention config:          {_option('attention_config', '--attention-config')}"
         )
         print(
-            f"Compilation config:        {raw_info.get('compilation_config', '(none)')}"
+            f"Compilation config:        {_option('compilation_config', '--compilation-config')}"
         )
         print(
-            f"Structured outputs config: {raw_info.get('structured_outputs_config', '(none)')}"
+            f"Structured outputs config: {_option('structured_outputs_config', '--structured-outputs-config')}"
         )
         generation_config, _ = model.generation_settings()
-        print(f"Generation config:         {generation_config}")
+        print(
+            f"Generation config:         {_launcher_option('generation_config', generation_config)}"
+        )
 
         # Show sampling parameters
         override_gen_config = cast(
@@ -2478,22 +3445,29 @@ Examples:
             print(f"Sampling parameters:       {', '.join(sampling_info)}")
 
         print(
-            f"Auto tool choice:          {as_bool(raw_info.get('enable_auto_tool_choice', False))}"
+            f"Auto tool choice:          {_option('enable_auto_tool_choice', '--enable-auto-tool-choice')}"
         )
         print(
-            f"Reasoning config:          {raw_info.get('reasoning_config', '(none)')}"
+            f"Reasoning config:          {_option('reasoning_config', '--reasoning-config')}"
         )
         print(
-            f"Tool call parser:          {raw_info.get('tool_call_parser', '(none)')}"
+            f"Tool call parser:          {_option('tool_call_parser', '--tool-call-parser')}"
         )
+        reasoning_parser = raw_info.get("reasoning_parser")
+        if reasoning_parser is None and "--reasoning-parser" in command:
+            parser = command[command.index("--reasoning-parser") + 1]
+            reasoning_display = f"{parser} (configured in reasoning_config)"
+        else:
+            reasoning_display = _option("reasoning_parser", "--reasoning-parser")
+        print(f"Reasoning parser:          {reasoning_display}")
         print(
-            f"Reasoning parser:          {raw_info.get('reasoning_parser', '(none)')}"
+            f"Speculative config:        {_option('speculative_config', '--speculative-config')}"
         )
+        print(f"Quantization:              {_option('quantization', '--quantization')}")
+        print(f"Load format:               {_option('load_format', '--load-format')}")
         print(
-            f"Speculative config:        {raw_info.get('speculative_config', '(none)')}"
+            f"KV cache dtype:            {_option('kv_cache_dtype', '--kv-cache-dtype')}"
         )
-        print(f"Quantization:              {raw_info.get('quantization', '(none)')}")
-        print(f"KV cache dtype:            {raw_info.get('kv_cache_dtype', '(auto)')}")
         print()
         print("Docker run command:")
         print("  " + shlex.join(redact_command(command)))
@@ -2512,6 +3486,7 @@ Examples:
         - Validates port availability before binding
         - Respects dry_run flag throughout
         """
+        validate_model_info(model.name, model.model_info)
         if options.recreate and not model.allow_rebuild:
             if not model.rebuild_key_present:
                 print(
@@ -2545,6 +3520,55 @@ Examples:
             and options.reuse_existing
             and not options.recreate
         )
+        self._warn_model_security_settings(
+            model,
+            container_name,
+            reuse=existing_state is not None and not options.recreate,
+        )
+        if existing_state is not None and not options.recreate:
+            try:
+                self._compare_reused_model_settings(model, container_name)
+            except RuntimeError as exc:
+                print(f"ERROR: {exc}")
+                print(terminal_style("Review the configuration.", code="0;91"))
+                print(terminal_style(RISK_RECREATE_WARNING, code="0;91"))
+                sys.exit(1)
+
+        validate_model_requirements(model.name, model.model_info)
+
+        checks = self._model_preflight_checks(model)
+        if existing_state != "running" or options.recreate:
+            try:
+                checks.check_image_available()
+            except RuntimeError as exc:
+                print(f"ERROR: {exc}")
+                sys.exit(1)
+            if checks.image not in self._startup_image_updates_checked:
+                image_warning = checks.check_image_update()
+                tag_warning = checks.check_newer_image_tags()
+                self._startup_image_updates_checked.add(checks.image)
+                if image_warning or tag_warning:
+                    available = (
+                        image_warning is not None
+                        and "differs from the local image" in image_warning
+                    ) or (tag_warning is not None and "Newer tags for " in tag_warning)
+                    incomplete = (
+                        image_warning is not None
+                        and "differs from the local image" not in image_warning
+                    ) or (
+                        tag_warning is not None and "Newer tags for " not in tag_warning
+                    )
+                    message = (
+                        "Newer images are available; compatibility is not verified."
+                        if available
+                        else "The image update check could not be completed."
+                    )
+                    if available and incomplete:
+                        message += " Some update checks could not be completed."
+                    print(
+                        f"WARNING: Image update: {message} "
+                        f"Run {program_name()} --check-config for details."
+                    )
 
         if existing_state is not None:
             print()
@@ -2613,7 +3637,7 @@ Examples:
             self.preflight_checks.check_gpu_memory(
                 [model.name], gpu_memory_utilization, dry_run=options.dry_run
             )
-        self.preflight_checks.check_nvidia_driver(dry_run=options.dry_run)
+        checks.check_nvidia_driver(dry_run=options.dry_run)
         if reuse_stopped_container:
             try:
                 self.request_logging.set_mode(
@@ -2877,6 +3901,10 @@ Examples:
                 f"{alias_str:<{alias_width}}{sampling_str}".rstrip()
             )
 
+        print(
+            "Unset sampling parameters: not set in the proxy or backend configuration; "
+            "LiteLLM, vLLM or model defaults may apply."
+        )
         print()
         print("LiteLLM command:", command)
 
@@ -3322,6 +4350,8 @@ Examples:
             )
             container = f"vllm-{docker_safe_name(model.name)}-{port}"
             state = self._docker_container_state(container)
+            if state != "running" or args.recreate:
+                self._model_preflight_checks(model).check_image_available()
             if state is not None and not args.recreate:
                 self.request_logging.validate(container, state, enable_log_requests)
             if (
@@ -3434,6 +4464,11 @@ Examples:
                 raise ValueError(
                     "--quiet, --startup-logs and --startup-timeout require --start"
                 )
+            if args.start:
+                for model in selected_models:
+                    errors = required_setting_errors(model.name, model.model_info)
+                    if errors:
+                        raise ValueError(errors[0])
             plan = self._batch_start_plan(args, selected_models) if args.start else []
         except (ValueError, RuntimeError) as exc:
             print(f"ERROR: {exc}")
@@ -3562,9 +4597,96 @@ Examples:
         Safety: All destructive operations require explicit flags and respect
         dry-run mode. Default behavior is conservative (reuse, don't recreate).
         """
+        self._startup_image_updates_checked.clear()
         if getattr(args, "status", False):
-            self.load_models()
-            self.show_status()
+            report = self.check_config()
+            if report.errors or report.warnings:
+                print(
+                    terminal_style(
+                        f"WARNING: Configuration issues detected; run {program_name()} --check-config for details.",
+                        code="1;31",
+                    )
+                )
+            self.show_status(report.model_names)
+            return
+
+        if getattr(args, "check_config", False):
+            report = self.check_config(include_image_details=True)
+            image_error_indexes: set[int] = set()
+            image_warning_indexes: set[int] = set()
+            if report.image_groups:
+                print("Configured Docker images:\n")
+                for index, group in enumerate(report.image_groups):
+                    if index:
+                        print("\n__________________\n")
+                    widths = [
+                        max((len(name) for name in group.models[column::3]), default=0)
+                        for column in range(2)
+                    ]
+                    for offset in range(0, len(group.models), 3):
+                        row = group.models[offset : offset + 3]
+                        cells = [
+                            (
+                                f"{name},".ljust(widths[column] + 1)
+                                if column < len(row) - 1
+                                else name
+                            )
+                            for column, name in enumerate(row)
+                        ]
+                        suffix = "," if offset + 3 < len(group.models) else ""
+                        prefix = "Models: " if offset == 0 else "        "
+                        print(f"{prefix}{' '.join(cells)}{suffix}")
+                    print(f"Image:  {group.image}")
+                    if group.image_id is not None:
+                        print(f"ID:     {group.image_id}")
+                    for error_index in group.errors:
+                        print(f"ERROR: {report.errors[error_index]}")
+                        image_error_indexes.add(error_index)
+                    for warning_index in group.warnings:
+                        print(f"WARNING: {report.warnings[warning_index]}")
+                        image_warning_indexes.add(warning_index)
+                    if group.note:
+                        print(group.note)
+                print()
+            for index, error in enumerate(report.errors):
+                if index not in image_error_indexes:
+                    print(f"ERROR: {error}")
+            for index, warning in enumerate(report.warnings):
+                if index not in image_warning_indexes:
+                    print(f"WARNING: {warning}")
+            if report.errors:
+                print(terminal_style("Configuration check failed.", code="1;31"))
+                sys.exit(1)
+            print(terminal_style("Configuration check passed.", code="32"))
+            if any(
+                not warning.startswith("Image update:") for warning in report.warnings
+            ):
+                print(
+                    terminal_style(
+                        "Configuration check passed with warnings.", code="33"
+                    )
+                )
+            if any(
+                "Image update: Newer tags for " in warning
+                or "differs from the local image" in warning
+                for warning in report.warnings
+            ):
+                print(
+                    terminal_style(
+                        "Newer images available. Verify model, GPU, and driver "
+                        "compatibility before use.",
+                        code="33",
+                    )
+                )
+            elif any(
+                warning.startswith("Image update:") for warning in report.warnings
+            ):
+                print(
+                    terminal_style(
+                        "Image update check incomplete; review warnings above.",
+                        code="33",
+                    )
+                )
             return
 
         if (
@@ -3802,6 +4924,11 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Check configuration and environment without starting services (use alone)",
+    )
+    parser.add_argument(
         "--recreate",
         action="store_true",
         help="Recreate the model container with --start (requires rebuild: true)",
@@ -3860,6 +4987,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_intermixed_args()
     if args.status and len(sys.argv[1:]) != 1:
         parser.error("--status must be used alone")
+    if args.check_config and len(sys.argv[1:]) != 1:
+        parser.error("--check-config must be used alone")
     args.model = args.models[0] if args.models else None
     if args.enable_log_requests and not args.help:
         if not args.start:

@@ -9,28 +9,28 @@ import sys
 from email.parser import Parser
 from pathlib import Path
 
-SAFE_VERSION = "1.106.2"
-# PyPI artifact identities for the release recommended in the October advisory.
+SAFE_VERSION = "1.108.28"
+# PyPI artifact identities for the reviewed LiteLLM 1.108 LTS release.
 SAFE_WHEELS = {
     ("glibc", "aarch64"): (
-        "cf/a8/f21d7fd8f7ffa6ebacefbedfb6268430e2b55ce9b2f33a36ac0295ccd500/"
-        "litellm-1.106.2-cp310-abi3-manylinux_2_28_aarch64.whl",
-        "34bfdc26c2c075726eda59ec0675e2a8a67b6e59a03980def7ef7651b849141a",
+        "46/92/af8682ec360869a12270cf40c1574d8ce272ce8ef6e90cdad4a073e6cd61/"
+        "litellm-1.108.28-cp310-abi3-manylinux_2_28_aarch64.whl",
+        "4a3384567168fcb116fb8b487f6bbad7e0c925c091860c09f96c3072412606c5",
     ),
     ("glibc", "x86_64"): (
-        "6b/30/4a38c22181ef7169b6c044b8294f2e5b06236aeeccfbe57c2f0e85a51bfe/"
-        "litellm-1.106.2-cp310-abi3-manylinux_2_28_x86_64.whl",
-        "cb1a2a1e55a4a8350ae2167525dc0d06f59b078cd685fb3e0f5419f02da5420e",
+        "3d/16/cce2a5e0a49a2b1a09205e023aa4484cb7dd4c6a4b26bf9108e8d56f0071/"
+        "litellm-1.108.28-cp310-abi3-manylinux_2_28_x86_64.whl",
+        "6c93e459ef7a2edd8b421211f7396f5b837a1de6f8d9dc4e7d4f1ae38761d192",
     ),
     ("musl", "aarch64"): (
-        "a0/76/e7ca210ad574f5321c162f2b27f8674c260e0857323a9991c4d3765ce8f1/"
-        "litellm-1.106.2-cp310-abi3-musllinux_1_2_aarch64.whl",
-        "ce18971e2bb2aa58ef8efae1cd12da1248e1c2e5ae3cf5903bfb9d563bb34d9d",
+        "e1/91/543116c90709d4e8755d09970112d318a2da70a0fa243395f7e9c41a2b59/"
+        "litellm-1.108.28-cp310-abi3-musllinux_1_2_aarch64.whl",
+        "2e42c933fa230394b37ad8517f0c39044c71e7ab541a70e6d36cb50f10b231ea",
     ),
     ("musl", "x86_64"): (
-        "22/03/95518dfb58e29c45ab40a7bc3d1d76509d09011172c380145fc9e900a214/"
-        "litellm-1.106.2-cp310-abi3-musllinux_1_2_x86_64.whl",
-        "32e567ee53c812e36f79158ec280c8850973f84a9e5fdef50d31ca09306d148c",
+        "31/ee/c1980609d13deb7fd742606fe55d17bec53555fdf3d9ffaa61fd50ebf441/"
+        "litellm-1.108.28-cp310-abi3-musllinux_1_2_x86_64.whl",
+        "874af895d4935610288e19f7ef878ce771faadf031955ec7fd5bf5a00bf10175",
     ),
 }
 ADVISORY_URL = "https://docs.litellm.ai/blog/security-incident-oct-21-2026"
@@ -45,6 +45,32 @@ INCIDENT_RESPONSE = (
 
 class LiteLLMSecurityError(RuntimeError):
     """The configured environment cannot safely be used."""
+
+
+class InstallationPathError(ValueError):
+    """The installation directory is too broad or otherwise unsafe."""
+
+
+def validate_install_dir(path: Path) -> None:
+    """Require a safe absolute installation path ending in ``litellm``."""
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 3:
+        raise InstallationPathError(
+            f"Installation directory must have at least two path components: {path}"
+        )
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise InstallationPathError(
+            f"Installation directory cannot be resolved: {path}: {exc}"
+        ) from None
+    if len(resolved.parts) < 3:
+        raise InstallationPathError(
+            f"Installation directory resolves to an unsafe path: {resolved}"
+        )
+    if path.name != "litellm" or resolved.name != "litellm":
+        raise InstallationPathError(
+            f"Installation directory must end with 'litellm': {path}"
+        )
 
 
 def safe_requirement() -> str:
@@ -165,7 +191,7 @@ def check_litellm_environment(
 
 
 def main() -> int:
-    """Provide an isolated, stdlib-only checker for the shell installer."""
+    """Provide an isolated, stdlib-only checker for the installer."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "requirement"))
     parser.add_argument("venv", nargs="?", type=Path)

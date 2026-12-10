@@ -44,6 +44,12 @@ This design ensures that only the LiteLLM proxy port is exposed to your network,
    * Bind `LITELLM_BIND_HOST` carefully: use `127.0.0.1` for local-only access, a specific LAN IP (e.g., `192.168.100.50`) for trusted network access, or `0.0.0.0` with extreme caution.
    * Always secure your LiteLLM instance with a strong master key (`LITELLM_MASTER_KEY`) when opening it up beyond localhost.
 
+### LiteLLM admin UI
+
+LiteLLM serves an admin UI at `/ui`. Do not assume API authentication hides or
+protects that route. Restrict network access to trusted clients or block the
+route at a reverse proxy, and verify the resulting access controls.
+
 ### Firewall Rules (`ufw`)
 
 Since vLLM stays bound to `127.0.0.1`, you only need to manage firewall access for the LiteLLM proxy port (`4000` by default).
@@ -79,6 +85,51 @@ Since vLLM stays bound to `127.0.0.1`, you only need to manage firewall access f
 > Always ensure `VLLM_BIND_HOST` is explicitly set to `127.0.0.1` when containerizing backend models that should remain locally accessible only. For this deployment, where LiteLLM and vLLM run on the same host, `VLLM_HOST` is also intentionally set to `127.0.0.1`. `VLLM_BIND_HOST` restricts Docker port publication to the loopback interface, while `VLLM_HOST` ensures LiteLLM connects to the backend models through that same local interface. Changing one without considering the other may break backend connectivity or unintentionally alter the network exposure model.
 
 > After deployment, verify with `docker ps` that all published ports appear as `127.0.0.1:<port>` rather than `0.0.0.0:<port>` or `<host-ip>:<port>`.
+
+## Model remote code and container privileges
+
+Each model can set these options under `model_info`:
+
+```yaml
+privileged: false
+trust_remote_code: false
+```
+
+Both default to `false` when omitted. The launcher passes the corresponding
+flag only when the setting is enabled for a new container.
+
+- **`trust_remote_code`:** Enables vLLM's `--trust-remote-code`, allowing
+  model-provided code to execute in the container. Review the checkpoint code
+  and its dependencies, assess the risks, and enable it only for a trusted
+  source. The supplied Qwen4 checkpoint requires this opt-in to start with the
+  current configuration. The launcher checks this requirement for selected
+  models before starting them and explains the required opt-in. Leaving it
+  disabled does not make the container image or other dependencies inherently
+  safe.
+- **`privileged`:** Enables Docker's `--privileged`, granting broad host device
+  access and weakening container isolation. Leave it disabled unless required
+  and you accept the risks. This setting is separate from the container user:
+  a non-privileged container can still run as root.
+
+Containers may also have host resources, such as writable mounts or host IPC,
+available independently of these flags. Review the image and the complete
+container configuration before trusting a model or deployment.
+
+The launcher warns when either setting is enabled, displays the risk assessment
+on a separate red line in color-capable terminals, and highlights enabled
+settings in startup summaries. Reused containers retain their original
+settings. For reused containers, the launcher uses `docker inspect` to read
+the privileged setting and look for `--trust-remote-code` in the stored
+container command. It also shows a side-by-side table of configured settings
+that differ. Reuse is blocked if a model-declared required setting or a
+configured `trust_remote_code` differs or cannot be verified; an already-running
+container is not stopped automatically. Other inspection failures are warnings.
+Metadata not stored in Docker
+is omitted, and structured values are hidden except for common
+speculative-decoding fields to avoid displaying arbitrary data. The launcher
+does not inspect the running process or verify its effective behavior. To apply
+a change, explicitly recreate the existing container with `--start --recreate`;
+the model entry must have `rebuild: true`.
 
 ## LiteLLM October 2026 Incident
 

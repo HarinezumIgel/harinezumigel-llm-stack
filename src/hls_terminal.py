@@ -5,6 +5,13 @@ import os
 import sys
 from typing import TextIO
 
+WARNING_ORANGE = "38;5;208"
+ASSESS_RISKS = "Assess the risks"
+RISK_WARNING = f"*** {ASSESS_RISKS} ***"
+RISK_RECREATE_WARNING = (
+    f"*** {ASSESS_RISKS} and recreate the container if appropriate. ***"
+)
+
 _COLORS = {
     "black": "30",
     "red": "31",
@@ -23,6 +30,8 @@ _COLORS.update(
         if name != "default"
     }
 )
+# Add the 256-color code after generating bright variants from standard codes.
+_COLORS["orange"] = WARNING_ORANGE
 _PALETTE = {
     "31": ("HLS_FAILURE_COLOR", "red"),
     "32": ("HLS_SUCCESS_COLOR", "green"),
@@ -48,10 +57,17 @@ def _configured_color(variable: str, default: str) -> str:
     return _COLORS[value]
 
 
-def terminal_style(text: str, *, accent: bool = False, code: str | None = None) -> str:
-    """Use standard palette colors only on capable interactive stdout."""
+def terminal_style(
+    text: str,
+    *,
+    accent: bool = False,
+    code: str | None = None,
+    file: TextIO | None = None,
+) -> str:
+    """Use standard palette colors only on the destination's interactive terminal."""
+    stream = sys.stdout if file is None else file
     if (
-        not sys.stdout.isatty()
+        not stream.isatty()
         or "NO_COLOR" in os.environ
         or os.environ.get("TERM", "").lower() in ("", "dumb")
     ):
@@ -81,12 +97,18 @@ def style_status_line(line: str) -> str:
         )
     ):
         return terminal_style(line, code="32" if " passed" in text else "1;31")
+    if text.startswith("Docker image:"):
+        return terminal_style(line, code="36")
     if text.startswith(("ERROR:", "Follow logs:")):
         return terminal_style(line, code="1;31" if text.startswith("ERROR:") else "36")
+    if text == "Affected models:" or text.startswith(
+        ("New image creation date unavailable:", "LATEST  ")
+    ):
+        return terminal_style(line, code="36")
     if text.startswith(
         ("WARNING:", "Warning:", "Startup interrupted", "Startup stopped")
     ):
-        return terminal_style(line, code="1;33")
+        return terminal_style(line, code="33")
     if text.startswith(("READY:", "SUCCESS:", "✓", "Stopped:", "Status:   ✓")):
         return terminal_style(line, code="32")
     if text.startswith(("✗", "Status:   ✗")):
@@ -105,7 +127,24 @@ def style_status_line(line: str) -> str:
                 return terminal_style(line, code=_STATUS_COLORS[status])
     if ":" in line:
         label, rest = line.split(":", 1)
-        if label and label[0].isupper() and "\n" not in label:
+        if (
+            label.startswith("  - ")
+            and label.endswith(" (alias")
+            and rest.startswith(" ")
+        ):
+            alias, separator, suffix = rest[1:].partition(")")
+            if separator:
+                return (
+                    terminal_style(label + ":")
+                    + " "
+                    + terminal_style(alias + ")")
+                    + suffix
+                )
+        if (
+            label
+            and (label[0].isupper() or label.startswith("vLLM "))
+            and "\n" not in label
+        ):
             return terminal_style(label + ":") + rest
         if label.startswith("  ") and len(label.strip().split()) <= 4:
             return terminal_style(label + ":") + rest
@@ -121,11 +160,13 @@ def terminal_print(
     file: TextIO | None = None,
     flush: bool = False,
 ) -> None:
-    """Print styled launcher text while leaving non-stdout destinations plain."""
+    """Style stdout and stderr errors, leaving redirected files plain."""
     separator = " " if sep is None else sep
     text = separator.join(str(value) for value in values)
     if file is None or file is sys.stdout:
         text = "\n".join(style_status_line(line) for line in text.split("\n"))
+    elif file is sys.stderr and text.lstrip().startswith(("ERROR:", "FAIL ")):
+        text = terminal_style(text, code="1;31", file=file)
     if end == "\n" and file is None and not flush:
         builtins.print(text)
     else:

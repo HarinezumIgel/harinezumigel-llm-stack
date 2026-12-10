@@ -56,7 +56,9 @@ exec "$@"
                     (
                         "from pathlib import Path; "
                         "a = Path('/proc/1/cmdline').read_bytes().split(b'\\0'); "
-                        "assert b'vllm.entrypoints.openai.api_server' in a; "
+                        "assert b'vllm.entrypoints.openai.api_server' in a or "
+                        "(any(x.endswith(b'/vllm') for x in a[:2]) "
+                        "and b'serve' in a); "
                         "print('on' if b'--enable-log-requests' in a else 'off')"
                     ),
                 ]

@@ -72,7 +72,7 @@ def run_startup(
     diagnose: Callable[[StartupJob], None],
 ) -> int:
     """Execute a validated sequence, retaining backends on failure or interruption."""
-    results = ["not attempted"] * len(jobs)
+    results = ["not loaded"] * len(jobs)
     exit_code = 0
     for index, job in enumerate(jobs):
         print(f"\n=== [{index + 1}/{len(jobs)}] Starting {job.label} ===", flush=True)
@@ -116,17 +116,21 @@ def run_startup(
             print("\nStartup interrupted; started containers are left running.")
             exit_code = 130
             break
-        except (StartupError, OSError, SystemExit) as exc:
+        except (RuntimeError, ValueError, OSError, SystemExit) as exc:
             results[index] = "failed"
             print(f"ERROR: Startup failed for {job.name}: {exc}")
             try:
                 diagnose(job)
-            except (StartupError, OSError, SystemExit) as log_exc:
+            except (RuntimeError, ValueError, OSError, SystemExit) as log_exc:
                 print(f"ERROR: Cannot display failure logs: {log_exc}")
             print(f"Follow logs: {program} {shlex.quote(job.name)} --stream-log")
             print("Startup stopped; previously started containers are left running.")
             exit_code = 1
             break
+    if exit_code:
+        for job, result in zip(jobs, results):
+            if result == "not loaded":
+                print(f"WARNING: {job.label} has not been loaded.")
     print("\n=== Startup summary ===")
     results_by_name = {job.name: result for job, result in zip(jobs, results)}
     for category, members in group_startup_jobs(jobs).items():

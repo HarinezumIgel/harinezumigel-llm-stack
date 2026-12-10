@@ -1,0 +1,1287 @@
+#!/usr/bin/env python3
+"""Tests for the interactive deployment setup."""
+
+import io
+import os
+import pty
+import re
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Callable
+from unittest.mock import call, patch
+
+import yaml
+
+PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT))
+sys.path.insert(1, str(PROJECT / "src"))
+import setup
+import fix_settings
+
+QWEN4 = "qwen4-35b-a3b-fp8"
+
+
+class TestSetup(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "litellm"
+        self.root.mkdir()
+        self.config = self.root / "config"
+        self.config.mkdir()
+        self.env = self.config / "env"
+        self.yaml = self.config / "config.yaml"
+        self.env.write_text(
+            (PROJECT / "config" / "env.example").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.yaml.write_text(
+            (PROJECT / "config" / "config.yaml.example").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    def run_wizard(
+        self,
+        answers: list[str],
+        secrets: list[str] | None = None,
+        image_presence: Callable[[str], tuple[bool | None, str | None]] | None = None,
+    ) -> str:
+        output = io.StringIO()
+        if image_presence is None:
+
+            def _missing_image(_image: str) -> tuple[bool | None, str | None]:
+                return False, None
+
+            image_presence = _missing_image
+        with (
+            patch("builtins.input", side_effect=answers),
+            patch("setup._masked_secret", side_effect=secrets or []),
+            patch("setup._docker_image_presence", side_effect=image_presence),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        return output.getvalue()
+
+    def test_masked_secret_on_terminal_and_terminal_restoration(self) -> None:
+        for entered, expected, result in (
+            (b"abX\x7fc\x1b[DZ\n", "abcZ", "OK"),
+            (b"discard\x15\n", "", "OK"),
+            (b"\x04", "", "EOF"),
+        ):
+            with self.subTest(result=result, entered=entered):
+                program = (
+                    "import os, termios, setup\n"
+                    "fd = os.open('/dev/tty', os.O_RDWR)\n"
+                    "before = termios.tcgetattr(fd)\n"
+                    "try:\n"
+                    "    value = setup._masked_secret('Key: ')\n"
+                    f"    result = 'OK' if value == {expected!r} else 'BAD'\n"
+                    "except EOFError:\n"
+                    "    result = 'EOF'\n"
+                    "restored = before == termios.tcgetattr(fd)\n"
+                    "os.close(fd)\n"
+                    "print('RESULT=' + result + ' RESTORED=' + str(restored))\n"
+                )
+                pid, master = pty.fork()
+                if pid == 0:
+                    os.execl(sys.executable, sys.executable, "-c", program)
+                reaped = False
+                try:
+                    output = b""
+                    deadline = time.monotonic() + 10
+                    while b"Key: " not in output:
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0, output)
+                        ready, _, _ = select.select([master], [], [], remaining)
+                        self.assertTrue(ready, output)
+                        output += os.read(master, 4096)
+                    os.write(master, entered)
+                    while b"RESTORED=" not in output:
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0, output)
+                        ready, _, _ = select.select([master], [], [], remaining)
+                        self.assertTrue(ready, output)
+                        output += os.read(master, 4096)
+                    _, status = os.waitpid(pid, 0)
+                    reaped = True
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                    self.assertIn(f"RESULT={result} RESTORED=True".encode(), output)
+                    self.assertNotIn(
+                        expected.encode() if expected else b"discard", output
+                    )
+                    if expected:
+                        self.assertIn(b"*", output)
+                finally:
+                    if not reaped:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                    os.close(master)
+
+    def test_masked_secret_without_controlling_terminal_uses_getpass(self) -> None:
+        with (
+            patch("setup.open", side_effect=OSError("no terminal"), create=True),
+            patch("setup.getpass", return_value="secret") as getpass,
+        ):
+            self.assertEqual(setup._masked_secret("Key: "), "secret")
+        getpass.assert_called_once_with("Key: ")
+
+    def test_defaults_generate_private_secrets_and_decline_remote_code(self) -> None:
+        old_env = self.env.read_bytes()
+        old_yaml = self.yaml.read_bytes()
+        output = self.run_wizard([""] * 12)
+        values = setup._read_environment(self.env.read_text(encoding="utf-8"))
+        self.assertEqual(values["LITELLM_BIND_HOST"], "127.0.0.1")
+        self.assertNotEqual(values["LITELLM_MASTER_KEY"], "sk-change-me")
+        self.assertNotEqual(values["LITELLM_MASTER_KEY"], values["LOCAL_VLLM_API_KEY"])
+        self.assertEqual(self.yaml.read_bytes(), old_yaml)
+        self.assertIn(f"Model {QWEN4}: trust_remote_code", output)
+        self.assertIn("the model requires true to run", output)
+        self.assertIn("*** Assess the risks ***", output)
+        self.assertIn("can be overridden", output)
+        self.assertIn("updating every caller", output)
+        self.assertIn("For access from outside this host", output)
+        self.assertIn("ensure the host is reachable over the network", output)
+        self.assertIn("Update your callers with the new master key", output)
+        self.assertIn(f"Configuration: {self.yaml}", output)
+        self.assertIn(f"Environment: {self.env}", output)
+        self.assertIn("Model root: /opt/models", output)
+        self.assertIn("shared image used by all defined models", output)
+        self.assertIn("overridden by model_info.docker_image", output)
+        self.assertNotIn("Restart LiteLLM to apply env changes.", output)
+        backups = list((self.root / "old_configs").glob("env_*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), old_env)
+        self.assertEqual(self.env.stat().st_mode & 0o777, 0o600)
+        log = next((self.root / "logs").glob("setup_*.log"))
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertIn("Setup completed", log.read_text(encoding="utf-8"))
+        for secret in (values["LITELLM_MASTER_KEY"], values["LOCAL_VLLM_API_KEY"]):
+            self.assertNotIn(secret, output)
+            self.assertNotIn(secret, log.read_text(encoding="utf-8"))
+
+    def test_image_prompt_shows_pull_commands_for_suggested_and_selected_images(
+        self,
+    ) -> None:
+        image = "registry.example/vllm:custom"
+        suggested = setup._read_environment(self.env.read_text())["VLLM_DOCKER_IMAGE"]
+        output = self.run_wizard([""] * 6 + [image] + [""] * 5)
+        self.assertIn(f"Docker image not found: {suggested}", output)
+        self.assertIn(f"Docker image not found: {image}", output)
+        self.assertIn(shlex.join(["docker", "pull", suggested]), output)
+        self.assertIn(shlex.join(["docker", "pull", image]), output)
+        self.assertEqual(
+            setup._read_environment(self.env.read_text())["VLLM_DOCKER_IMAGE"], image
+        )
+
+    def test_setup_checks_and_reports_qwen4_model_specific_image(self) -> None:
+        qwen = next(
+            model
+            for model in yaml.safe_load(self.yaml.read_text())["model_list"]
+            if model["model_name"] == QWEN4
+        )
+        image = qwen["model_info"]["docker_image"]
+        target = Path("/opt/models") / qwen["model_info"]["model_dir"]
+        shared = setup._read_environment(self.env.read_text())["VLLM_DOCKER_IMAGE"]
+        output = self.run_wizard(
+            [""] * 12,
+            image_presence=lambda candidate: (candidate == shared, None),
+        )
+        self.assertIn(f"Docker image found: {shared}", output)
+        self.assertIn(
+            f"Docker image not found: {image} (model-specific image for {QWEN4})",
+            output,
+        )
+        self.assertIn(
+            f"Target directory for model-specific image for {QWEN4}: {target}", output
+        )
+        self.assertIn(
+            f"{shlex.join(['docker', 'pull', image])}  # target directory: {target}",
+            output,
+        )
+
+    def test_model_image_target_and_pull_command_are_violet_on_tty(self) -> None:
+        image = "docker.io/vllm/vllm-openai:qwen4"
+        target = Path("/opt/models/Qwen4-35B-A3B-FP8")
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            redirect_stdout(output),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+        ):
+            with patch.object(sys.stdout, "isatty", return_value=True):
+                setup._report_docker_image(
+                    image,
+                    [("model-specific image for qwen4", target)],
+                )
+        self.assertIn(
+            f"\033[38;5;141mTarget directory for model-specific image for qwen4: {target}\033[0m",
+            output.getvalue(),
+        )
+        self.assertIn(
+            f"\033[38;5;141mDownload command: docker pull {image}  "
+            f"# target directory: {target}\033[0m",
+            output.getvalue(),
+        )
+
+    def test_docker_image_presence_uses_local_image_inspection(self) -> None:
+        image = "docker.io/vllm/vllm-openai:qwen4@sha256:" + "a" * 64
+        command = ["docker", "image", "inspect", "--format={{.Id}}", image]
+        with patch(
+            "setup.subprocess.run",
+            return_value=subprocess.CompletedProcess(command, 0, "sha256:abc", ""),
+        ) as run:
+            self.assertEqual(setup._docker_image_presence(image), (True, None))
+        run.assert_called_once_with(
+            command, capture_output=True, text=True, check=False
+        )
+
+        with patch(
+            "setup.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                command, 1, "", f"Error response from daemon: No such image: {image}"
+            ),
+        ) as run:
+            self.assertEqual(setup._docker_image_presence(image), (False, None))
+        run.assert_called_once_with(
+            command, capture_output=True, text=True, check=False
+        )
+
+    def test_setup_keeps_requirement_setting_by_default(self) -> None:
+        original = self.yaml.read_text(encoding="utf-8")
+        output = self.run_wizard([""] * 12)
+        changed = self.yaml.read_text(encoding="utf-8")
+        findings = setup._required_model_settings(changed)
+        self.assertEqual(
+            [(item["model"], item["setting"], item["configured"]) for item in findings],
+            [(QWEN4, "trust_remote_code", False)],
+        )
+        self.assertIn(f"Model {QWEN4}: trust_remote_code", output)
+        self.assertIn("Review the model code and dependencies", output)
+        self.assertIn("not an exhaustive safety audit", output)
+        self.assertEqual(changed, original)
+        self.assertIn("# Qwen4 requires this for the supplied checkpoint.", changed)
+        self.assertFalse(list((self.root / "old_configs").glob("config.yaml_*.bak")))
+
+    def test_requirement_status_is_brown_on_tty(self) -> None:
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(output, "isatty", return_value=True),
+            patch("builtins.input", side_effect=[""] * 12),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        self.assertIn(
+            "\033[38;5;130mConfigured value: false; "
+            "the model requires true to run.\033[0m",
+            output.getvalue(),
+        )
+
+    def test_setup_can_enable_and_disable_remote_code_with_backups(self) -> None:
+        original = self.yaml.read_text(encoding="utf-8")
+        node = setup._setting_node(original, QWEN4, "trust_remote_code")
+        for choice, enabled in (("2", True), ("3", False)):
+            with self.subTest(choice=choice):
+                before = self.yaml.read_bytes()
+                preceding_prompts = 11 if enabled else 13
+                self.run_wizard([""] * preceding_prompts + ["invalid", choice])
+                updated = self.yaml.read_text(encoding="utf-8")
+                qwen = next(
+                    model
+                    for model in yaml.safe_load(updated)["model_list"]
+                    if model["model_name"] == QWEN4
+                )
+                self.assertIs(qwen["model_info"]["trust_remote_code"], enabled)
+                self.assertEqual(
+                    updated,
+                    original[: node.start_mark.index]
+                    + str(enabled).lower()
+                    + original[node.end_mark.index :],
+                )
+                backups = (self.root / "old_configs").glob("config.yaml_*.bak")
+                self.assertTrue(
+                    any(backup.read_bytes() == before for backup in backups)
+                )
+
+    def test_setup_can_enable_remote_code_when_setting_is_missing(self) -> None:
+        original = self.yaml.read_text(encoding="utf-8")
+        self.yaml.write_text(
+            original.replace("      trust_remote_code: false\n", ""),
+            encoding="utf-8",
+        )
+        self.run_wizard([""] * 11 + ["2"])
+        qwen = next(
+            model
+            for model in yaml.safe_load(self.yaml.read_text())["model_list"]
+            if model["model_name"] == QWEN4
+        )
+        self.assertIs(qwen["model_info"]["trust_remote_code"], True)
+        self.assertIs(
+            qwen["model_info"]["required_settings"]["trust_remote_code"]["value"], True
+        )
+
+    def test_existing_settings_and_explicit_opt_in_are_preserved(self) -> None:
+        text = self.env.read_text(encoding="utf-8")
+        text = setup._update_environment(
+            text,
+            {
+                "LITELLM_BIND_HOST": "127.0.0.1",
+                "LITELLM_MASTER_KEY": "sk-existing-master",
+                "LOCAL_VLLM_API_KEY": "sk-existing-backend",
+            },
+        )
+        self.env.write_text(text, encoding="utf-8")
+        original = self.yaml.read_text(encoding="utf-8")
+        original = original.replace(
+            "trust_remote_code: false", "trust_remote_code: true"
+        )
+        self.yaml.write_text(original, encoding="utf-8")
+        self.run_wizard([""] * 14)
+        self.assertEqual(self.env.read_text(encoding="utf-8"), text)
+        self.assertEqual(self.yaml.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.root / "old_configs").exists())
+
+    def test_existing_remote_code_opt_in_is_not_changed(self) -> None:
+        original = self.yaml.read_text(encoding="utf-8")
+        self.yaml.write_text(
+            original.replace("trust_remote_code: false", "trust_remote_code: true"),
+            encoding="utf-8",
+        )
+        output = self.run_wizard([""] * 12)
+        self.assertIn("Configured value: true; the model requires true", output)
+        model = next(
+            item
+            for item in yaml.safe_load(self.yaml.read_text())["model_list"]
+            if item["model_name"] == QWEN4
+        )
+        self.assertTrue(model["model_info"]["trust_remote_code"])
+
+    def test_model_root_updates_volume_and_missing_qwen_setting(self) -> None:
+        original = self.yaml.read_text(encoding="utf-8")
+        node = setup._setting_node(original, QWEN4, "trust_remote_code")
+        start = original.rfind("\n", 0, node.start_mark.index) + 1
+        end = original.find("\n", node.end_mark.index) + 1
+        self.yaml.write_text(original[:start] + original[end:], encoding="utf-8")
+        self.run_wizard(["/srv/models"] + [""] * 11)
+        values = setup._read_environment(self.env.read_text(encoding="utf-8"))
+        self.assertEqual(values["MODEL_ROOT"], "/srv/models")
+        self.assertEqual(values["VLLM_MODEL_VOLUME"], "/srv/models:/models")
+        updated = yaml.safe_load(self.yaml.read_text(encoding="utf-8"))
+        qwen = next(
+            model for model in updated["model_list"] if model["model_name"] == QWEN4
+        )
+        self.assertNotIn("trust_remote_code", qwen["model_info"])
+
+    def test_model_volume_explains_mount_and_preserves_read_only_mode(self) -> None:
+        env = self.env.read_text(encoding="utf-8")
+        values = setup._read_environment(env)
+        volume = f'{values["MODEL_ROOT"]}:/models:ro'
+        self.env.write_text(
+            setup._update_environment(env, {"VLLM_MODEL_VOLUME": volume}),
+            encoding="utf-8",
+        )
+        output = self.run_wizard(["/srv/models"] + [""] * 11)
+        self.assertIn("mounts that directory at /models inside each container", output)
+        self.assertIn(":ro makes it read-only", output)
+        self.assertEqual(
+            setup._read_environment(self.env.read_text())["VLLM_MODEL_VOLUME"],
+            "/srv/models:/models:ro",
+        )
+
+    def test_setup_uses_colors_only_on_supported_terminals(self) -> None:
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=[""] * 12),
+            patch.object(output, "isatty", return_value=True),
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        self.assertIn("\033[36m", output.getvalue())
+        self.assertIn("\033[33m", output.getvalue())
+
+    def test_equal_keys_are_allowed_with_warning(self) -> None:
+        text = setup._update_environment(
+            self.env.read_text(encoding="utf-8"),
+            {
+                "LITELLM_MASTER_KEY": "sk-same-key",
+                "LOCAL_VLLM_API_KEY": "sk-same-key",
+            },
+        )
+        self.env.write_text(text, encoding="utf-8")
+        output = self.run_wizard(
+            [""] * 9 + ["no", "no", "no", "no", ""],
+            secrets=["sk-same-key", "sk-same-key"],
+        )
+        self.assertIn("LITELLM_MASTER_KEY and LOCAL_VLLM_API_KEY", output)
+        self.assertIn("Using separate secrets is recommended", output)
+        values = setup._read_environment(self.env.read_text(encoding="utf-8"))
+        self.assertEqual(values["LITELLM_MASTER_KEY"], "sk-same-key")
+        self.assertEqual(values["LOCAL_VLLM_API_KEY"], "sk-same-key")
+
+    def test_required_settings_default_to_keep_for_each_model(self) -> None:
+        self.yaml.write_text(
+            "model_list:\n"
+            "  - model_name: alpha\n"
+            "    model_info:\n"
+            "      trust_remote_code: false\n"
+            "      required_settings:\n"
+            "        trust_remote_code:\n"
+            "          value: true\n"
+            "  - model_name: beta\n"
+            "    model_info:\n"
+            "      mode: inference\n"
+            "      required_settings:\n"
+            "        trust_remote_code:\n"
+            "          value: true\n",
+            encoding="utf-8",
+        )
+        original = self.yaml.read_bytes()
+        output = self.run_wizard([""] * 13)
+        self.assertIn("Model alpha: trust_remote_code", output)
+        self.assertIn("Model beta: trust_remote_code", output)
+        self.assertEqual(output.count("Review the model code and dependencies"), 2)
+        self.assertEqual(output.count("*** Assess the risks ***"), 2)
+        updated = yaml.safe_load(self.yaml.read_text(encoding="utf-8"))
+        models = {
+            model["model_name"]: model["model_info"] for model in updated["model_list"]
+        }
+        self.assertIs(models["alpha"]["trust_remote_code"], False)
+        self.assertNotIn("trust_remote_code", models["beta"])
+        self.assertEqual(self.yaml.read_bytes(), original)
+
+    def test_custom_master_key_entry_keeps_callers_unchanged(self) -> None:
+        output = self.run_wizard(
+            [""] * 9 + ["no"] + [""] * 2, secrets=["sk-custom-master"]
+        )
+        values = setup._read_environment(self.env.read_text(encoding="utf-8"))
+        self.assertEqual(values["LITELLM_MASTER_KEY"], "sk-custom-master")
+        self.assertNotEqual(values["LOCAL_VLLM_API_KEY"], "sk-change-me")
+        self.assertNotIn("Update your callers with the new master key", output)
+        self.assertNotIn("sk-custom-master", output)
+
+    def test_blank_existing_keys_are_accepted_with_warnings(self) -> None:
+        env = setup._update_environment(
+            self.env.read_text(),
+            {
+                "LITELLM_MASTER_KEY": "sk-existing-master",
+                "LOCAL_VLLM_API_KEY": "sk-existing-backend",
+            },
+        )
+        self.env.write_text(env)
+        output = self.run_wizard(
+            [""] * 9 + ["no", "no", "no", "no", ""], secrets=["", ""]
+        )
+        self.assertIn("WARNING: LITELLM_MASTER_KEY is blank", output)
+        self.assertIn("WARNING: LOCAL_VLLM_API_KEY is blank", output)
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["LITELLM_MASTER_KEY"], "")
+        self.assertEqual(values["LOCAL_VLLM_API_KEY"], "")
+
+    def test_blank_placeholder_key_is_accepted_with_warning(self) -> None:
+        output = self.run_wizard(
+            [""] * 9 + ["no"] + [""] * 2,
+            secrets=[""],
+        )
+        self.assertIn("WARNING: LITELLM_MASTER_KEY is blank", output)
+        self.assertEqual(
+            setup._read_environment(self.env.read_text())["LITELLM_MASTER_KEY"],
+            "",
+        )
+
+    def test_declined_placeholder_or_interruption_does_not_change_config(self) -> None:
+        for answers, secret_answers in (
+            ([""] * 9 + ["no"], [""]),
+            ([""] * 3, []),
+        ):
+            with self.subTest(answers=answers):
+                old_env = self.env.read_bytes()
+                old_yaml = self.yaml.read_bytes()
+                output = io.StringIO()
+                with (
+                    patch("builtins.input", side_effect=answers),
+                    patch("setup._masked_secret", side_effect=secret_answers),
+                    redirect_stdout(output),
+                    self.assertRaises((ValueError, StopIteration)),
+                ):
+                    setup.run_setup(self.root)
+                self.assertEqual(self.env.read_bytes(), old_env)
+                self.assertEqual(self.yaml.read_bytes(), old_yaml)
+                self.assertFalse((self.root / "old_configs").exists())
+
+    def test_duplicate_env_setting_is_rejected(self) -> None:
+        text = self.env.read_text(encoding="utf-8") + "\nMODEL_ROOT=/other\n"
+        with self.assertRaisesRegex(ValueError, "Duplicate MODEL_ROOT"):
+            setup._read_environment(text)
+
+
+class TestInstaller(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.install = self.root / "litellm"
+        self.install.mkdir()
+        self.home = self.root / "home"
+        self.log = io.StringIO()
+        self.installer = setup.Installer(PROJECT, self.install, self.home, self.log)
+
+    def test_create_install_dir_uses_terminal_sudo_prompt(self) -> None:
+        missing = self.root / "new-install" / "litellm"
+        installer = setup.Installer(PROJECT, missing, self.home, self.log)
+        with (
+            patch.object(installer, "ask", return_value=True),
+            patch("setup._run") as run,
+        ):
+            installer.create_install_dir()
+        self.assertEqual(
+            run.call_args_list,
+            [
+                call(["sudo", "mkdir", "-p", str(missing)]),
+                call(["sudo", "chown", f"{os.getuid()}:{os.getgid()}", str(missing)]),
+            ],
+        )
+
+    def test_install_launcher_pyyaml_uses_terminal_sudo_prompt(self) -> None:
+        for manager, commands in (
+            (
+                "apt",
+                [["apt", "update", "-qq"], ["apt", "install", "-y", "python3-yaml"]],
+            ),
+            ("dnf", [["dnf", "install", "-y", "python3-pyyaml"]]),
+        ):
+            with self.subTest(manager=manager):
+                with (
+                    patch(
+                        "setup._run",
+                        side_effect=[subprocess.CalledProcessError(1, ["python"])]
+                        + [""] * (len(commands) + 1),
+                    ) as run,
+                    patch(
+                        "setup.shutil.which", side_effect=lambda name: name == manager
+                    ),
+                ):
+                    self.installer.install_launcher_pyyaml()
+                self.assertEqual(
+                    run.call_args_list[1:-1],
+                    [call(["sudo", *command]) for command in commands],
+                )
+
+    def test_shallow_or_traversing_installation_paths_are_rejected(self) -> None:
+        for path in (
+            Path("/"),
+            Path("/opt"),
+            Path("/opt/../etc"),
+            Path("relative/path"),
+        ):
+            with self.subTest(path=path):
+                installer = setup.Installer(PROJECT, path, self.home, self.log)
+                with patch.object(installer, "ask") as ask:
+                    with self.assertRaisesRegex(
+                        setup.InstallationPathError, "directory"
+                    ):
+                        installer.create_install_dir()
+                ask.assert_not_called()
+                with self.assertRaises(setup.InstallationPathError):
+                    installer.remove_existing_installation()
+
+    def test_installation_symlink_resolving_to_shallow_path_is_rejected(self) -> None:
+        link = self.root / "shallow-link"
+        link.symlink_to("/opt", target_is_directory=True)
+        with self.assertRaisesRegex(setup.InstallationPathError, "unsafe path"):
+            setup.validate_install_dir(link)
+
+    def test_installation_root_must_end_in_litellm(self) -> None:
+        setup.validate_install_dir(Path("/opt/harinezumi/litellm"))
+        with self.assertRaisesRegex(
+            setup.InstallationPathError, "must end with 'litellm'"
+        ):
+            setup.validate_install_dir(Path("/opt/harinezumi"))
+
+    def test_example_venv_paths_match_install_dir(self) -> None:
+        setup._validate_example_venv_paths(PROJECT, Path("/opt/litellm"))
+        repository = self.root / "repository"
+        config = repository / "config"
+        config.mkdir(parents=True)
+        example = config / "env.example"
+        activate = self.install / "venv/bin/activate"
+        binary = self.install / "venv/bin/litellm"
+        example.write_text(
+            f"INSTALL_ROOT={self.install}\n"
+            f"LITELLM_VENV_ACTIVATE={activate}\n"
+            f"LITELLM_BIN={binary}\n"
+        )
+        setup._validate_example_venv_paths(repository, self.install)
+
+        for key in ("LITELLM_VENV_ACTIVATE", "LITELLM_BIN"):
+            with self.subTest(key=key):
+                values = {
+                    "INSTALL_ROOT": str(self.install),
+                    "LITELLM_VENV_ACTIVATE": str(activate),
+                    "LITELLM_BIN": str(binary),
+                }
+                values[key] = "/other/install/venv/bin/litellm"
+                example.write_text(
+                    "".join(f"{name}={value}\n" for name, value in values.items())
+                )
+                installer = setup.Installer(
+                    repository, self.install, self.home, self.log
+                )
+                marker = self.install / "keep"
+                marker.touch()
+                with (
+                    patch.object(installer, "validate_sources"),
+                    patch.object(installer, "check_prerequisites") as prerequisites,
+                    patch.object(installer, "create_install_dir") as create,
+                    self.assertRaisesRegex(setup.InstallError, key),
+                ):
+                    installer.run()
+                prerequisites.assert_not_called()
+                create.assert_not_called()
+                self.assertTrue(marker.exists())
+
+    def test_configured_install_root_must_end_in_litellm(self) -> None:
+        repository = self.root / "repository"
+        config = repository / "config"
+        config.mkdir(parents=True)
+        example = config / "env.example"
+        example.write_text("INSTALL_ROOT=/srv/services/litellm\n")
+        self.assertEqual(
+            setup._configured_install_root(repository), Path("/srv/services/litellm")
+        )
+
+        example.write_text("INSTALL_ROOT=/srv/services/llm-stack\n")
+        with self.assertRaisesRegex(
+            setup.InstallationPathError, "must end with 'litellm'"
+        ):
+            setup._configured_install_root(repository)
+
+    def test_fix_settings_uses_install_root_and_rejects_other_names(self) -> None:
+        install_root = self.root / "litellm"
+        with patch.dict(os.environ, {"INSTALL_ROOT": str(install_root)}):
+            self.assertEqual(fix_settings._install_root(), install_root)
+        with patch.dict(os.environ, {"INSTALL_ROOT": "/srv/services/llm-stack"}):
+            with self.assertRaisesRegex(
+                setup.InstallationPathError, "must end with 'litellm'"
+            ):
+                fix_settings._install_root()
+
+    def test_example_venv_path_check_rejects_missing_or_duplicate_keys(self) -> None:
+        repository = self.root / "repository"
+        config = repository / "config"
+        config.mkdir(parents=True)
+        example = config / "env.example"
+        for content in (
+            "INSTALL_ROOT=/opt/litellm\n" "LITELLM_BIN=/opt/litellm/venv/bin/litellm\n",
+            "INSTALL_ROOT=/opt/litellm\n"
+            "LITELLM_BIN=/opt/litellm/venv/bin/litellm\n"
+            "LITELLM_BIN=/opt/litellm/venv/bin/litellm\n"
+            "LITELLM_VENV_ACTIVATE=/opt/litellm/venv/bin/activate\n",
+        ):
+            with self.subTest(content=content):
+                example.write_text(content)
+                with self.assertRaisesRegex(setup.InstallError, "Cannot validate"):
+                    setup._validate_example_venv_paths(repository, Path("/opt/litellm"))
+
+    def test_configure_only_reports_missing_installation_before_running_wizard(
+        self,
+    ) -> None:
+        missing = self.root / "missing" / "litellm"
+        error = io.StringIO()
+        with (
+            patch.object(setup, "INSTALL_DIR", missing),
+            patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+            patch.object(setup, "run_setup") as wizard,
+            redirect_stderr(error),
+        ):
+            status = setup.main()
+        self.assertEqual(status, 1)
+        self.assertIn(f"{missing} does not exist", error.getvalue())
+        self.assertIn("Run ./setup.py without --configure-only", error.getvalue())
+        wizard.assert_not_called()
+        self.assertFalse(missing.exists())
+
+    def test_configure_only_reports_permission_errors_without_claiming_missing(
+        self,
+    ) -> None:
+        error = io.StringIO()
+        with (
+            patch.object(setup, "INSTALL_DIR", self.install),
+            patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+            patch.object(Path, "stat", side_effect=PermissionError("access denied")),
+            redirect_stderr(error),
+        ):
+            status = setup.main()
+        self.assertEqual(status, 1)
+        self.assertIn("Cannot inspect", error.getvalue())
+        self.assertIn("access denied", error.getvalue())
+        self.assertNotIn("does not exist", error.getvalue())
+
+    def test_configure_only_refuses_missing_or_outdated_installation_format(
+        self,
+    ) -> None:
+        marker = self.install / setup.INSTALL_FORMAT_FILE
+        for value in (None, "0", "future"):
+            with self.subTest(value=value):
+                if value is not None:
+                    marker.write_text(value)
+                error = io.StringIO()
+                with (
+                    patch.object(setup, "INSTALL_DIR", self.install),
+                    patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+                    patch.object(setup, "run_setup") as wizard,
+                    redirect_stderr(error),
+                ):
+                    status = setup.main()
+                self.assertEqual(status, 1)
+                self.assertIn("old or incomplete installation", error.getvalue())
+                self.assertIn("confirm a fresh install", error.getvalue())
+                wizard.assert_not_called()
+
+    def test_configure_only_allows_current_installation(self) -> None:
+        self.installer.write_install_format()
+        with (
+            patch.object(setup, "INSTALL_DIR", self.install),
+            patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+            patch.object(setup, "run_setup") as wizard,
+        ):
+            self.assertEqual(setup.main(), 0)
+        wizard.assert_called_once_with(self.install)
+
+    def test_old_installations_cannot_be_reused_if_cleanup_is_declined(self) -> None:
+        marker = self.install / setup.INSTALL_FORMAT_FILE
+        data = self.install / "keep"
+        data.touch()
+        for value in (None, "0"):
+            with self.subTest(value=value):
+                if value is not None:
+                    marker.write_text(value)
+                with patch("builtins.input", return_value="no") as confirmation:
+                    with self.assertRaisesRegex(setup.InstallError, "unchanged"):
+                        self.installer.create_install_dir()
+                confirmation.assert_called_once()
+                self.assertTrue(data.exists())
+                self.assertEqual(marker.exists(), value is not None)
+
+    def test_confirmed_legacy_cleanup_preserves_logs(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        (config / "old").touch()
+        logs = self.install / "logs"
+        logs.mkdir()
+        (logs / "keep").touch()
+        with (
+            patch.object(self.installer, "ask", return_value=True),
+            patch("builtins.input", return_value="DELETE"),
+        ):
+            self.installer.create_install_dir()
+        self.assertFalse(config.exists())
+        self.assertTrue((logs / "keep").exists())
+        self.assertFalse((self.install / setup.INSTALL_FORMAT_FILE).exists())
+
+    def test_failed_venv_install_does_not_mark_installation_current(self) -> None:
+        with (
+            patch.object(self.installer, "validate_sources"),
+            patch("setup._validate_example_venv_paths"),
+            patch.object(self.installer, "check_prerequisites"),
+            patch.object(self.installer, "install_launcher_pyyaml"),
+            patch.object(self.installer, "create_install_dir"),
+            patch.object(self.installer, "configure_files"),
+            patch.object(self.installer, "install_launcher"),
+            patch.object(
+                self.installer, "setup_venv", side_effect=setup.InstallError("failed")
+            ),
+            self.assertRaisesRegex(setup.InstallError, "failed"),
+        ):
+            self.installer.run()
+        self.assertFalse(setup._is_current_installation(self.install))
+
+    def test_format_marker_is_written_after_venv_install_before_wizard(self) -> None:
+        with (
+            patch.object(self.installer, "validate_sources"),
+            patch("setup._validate_example_venv_paths"),
+            patch.object(self.installer, "check_prerequisites"),
+            patch.object(self.installer, "install_launcher_pyyaml"),
+            patch.object(self.installer, "create_install_dir"),
+            patch.object(self.installer, "configure_files"),
+            patch.object(self.installer, "install_launcher"),
+            patch.object(self.installer, "setup_venv"),
+            patch.object(
+                self.installer,
+                "run_wizard",
+                side_effect=lambda: self.assertTrue(
+                    setup._is_current_installation(self.install)
+                ),
+            ) as wizard,
+            patch.object(self.installer, "report"),
+        ):
+            self.installer.run()
+        wizard.assert_called_once()
+
+    def test_symlinked_installation_marker_is_removed_without_following_it(
+        self,
+    ) -> None:
+        marker = self.install / setup.INSTALL_FORMAT_FILE
+        outside = self.root / "keep"
+        outside.write_text("unchanged")
+        marker.symlink_to(outside)
+        with patch("builtins.input", return_value="DELETE"):
+            self.installer.create_install_dir()
+        self.assertFalse(marker.is_symlink())
+        self.assertEqual(outside.read_text(), "unchanged")
+
+    def test_clean_install_requires_confirmation_and_preserves_logs(self) -> None:
+        self.installer.write_install_format()
+        for directory in (
+            "config",
+            "venv",
+            "old_configs",
+            "logs",
+            "install_logs",
+        ):
+            path = self.install / directory
+            path.mkdir()
+            (path / "data").write_text(directory)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").touch()
+        (self.install / "external-link").symlink_to(outside, target_is_directory=True)
+
+        with patch("builtins.input", return_value="no"):
+            with self.assertRaisesRegex(setup.InstallError, "unchanged"):
+                self.installer.create_install_dir()
+        self.assertTrue((self.install / "config/data").exists())
+
+        with (
+            patch.object(self.installer, "ask", return_value=True),
+            patch("builtins.input", return_value="DELETE") as confirm,
+        ):
+            self.installer.create_install_dir()
+        confirm.assert_called_once_with(
+            f"Type DELETE to back up configuration and reinstall {self.install}: "
+        )
+        self.assertEqual(
+            {path.name for path in self.install.iterdir()},
+            {"logs", "install_logs", "old_configs"},
+        )
+        self.assertTrue((self.install / "logs/data").exists())
+        self.assertTrue((self.install / "install_logs/data").exists())
+        self.assertEqual((self.install / "old_configs/data").read_text(), "old_configs")
+        self.assertTrue((outside / "keep").exists())
+
+    def test_clean_install_refuses_mounts_and_symlinked_installation(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        (config / "keep").touch()
+        with (
+            patch("builtins.input", return_value="DELETE"),
+            patch("setup._mounted_paths", return_value={config / "mounted"}),
+            self.assertRaisesRegex(setup.InstallError, "mounted path"),
+        ):
+            self.installer.remove_existing_installation()
+        self.assertTrue((config / "keep").exists())
+        link = self.root / "link" / "litellm"
+        link.parent.mkdir()
+        link.symlink_to(self.install, target_is_directory=True)
+        installer = setup.Installer(PROJECT, link, self.home, self.log)
+        with self.assertRaisesRegex(setup.InstallError, "unsafe"):
+            installer.remove_existing_installation()
+        self.assertTrue((config / "keep").exists())
+
+    def test_reinstall_backs_up_configs_before_deleting_and_initializes_examples(
+        self,
+    ) -> None:
+        self.installer.config.mkdir()
+        sources = [
+            self.installer.config / "env",
+            self.installer.config / "config.yaml",
+            self.installer.config / ".env",
+            self.install / "env",
+            self.install / ".env",
+            self.install / "config.yaml",
+        ]
+        for index, source in enumerate(sources):
+            source.write_text(f"original {index}")
+        output = io.StringIO()
+        with (
+            patch("builtins.input", return_value="DELETE") as confirmation,
+            patch.object(self.installer, "ask") as ask,
+            redirect_stdout(output),
+        ):
+            self.installer.create_install_dir()
+            self.installer.configure_files()
+        confirmation.assert_called_once()
+        ask.assert_not_called()
+        self.assertIn(
+            "Kept: logs/, install_logs/, and existing old_configs/", output.getvalue()
+        )
+        self.assertEqual(len(self.installer.backups), len(sources))
+        for index, source in enumerate(sources):
+            backup = self.installer.backups[source]
+            self.assertEqual(backup.read_text(), f"original {index}")
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        for name in ("env", "config.yaml"):
+            self.assertEqual(
+                (self.installer.config / name).read_bytes(),
+                (PROJECT / "config" / f"{name}.example").read_bytes(),
+            )
+
+    def test_reinstall_aborts_before_deletion_if_backup_fails(self) -> None:
+        self.installer.config.mkdir()
+        source = self.installer.config / "env"
+        source.write_text("keep configuration")
+        with (
+            patch("builtins.input", return_value="DELETE"),
+            patch.object(
+                self.installer, "backup_config", side_effect=OSError("disk full")
+            ),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            self.installer.create_install_dir()
+        self.assertEqual(source.read_text(), "keep configuration")
+
+    def test_reinstall_refuses_symlinked_backup_directory(self) -> None:
+        outside = self.root / "outside-backups"
+        outside.mkdir()
+        (self.install / "old_configs").symlink_to(outside, target_is_directory=True)
+        with (
+            patch("builtins.input") as confirmation,
+            self.assertRaisesRegex(setup.InstallError, "unsafe configuration backup"),
+        ):
+            self.installer.create_install_dir()
+        confirmation.assert_not_called()
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_pinned_requirements_preserve_reviewed_hashes(self) -> None:
+        yaml = (PROJECT / "config" / "installer-pyyaml-requirements.txt").read_text()
+        prisma = (PROJECT / "config" / "installer-prisma-requirements.txt").read_text()
+        hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", yaml)
+        self.assertTrue(yaml.startswith("pyyaml==6.0.3 \\\n"))
+        self.assertEqual(len(hashes), 72)
+        self.assertEqual(len(set(hashes)), 72)
+        self.assertIn("prisma==0.15.0", prisma)
+        self.assertIn(
+            "de949cc94d3d91243615f22ff64490aa6e2d7cb81aabffce53d92bd3977c09a4",
+            prisma,
+        )
+
+    def test_backend_example_image_is_digest_pinned(self) -> None:
+        env = (PROJECT / "config" / "env.example").read_text()
+        images = re.findall(r"^VLLM_DOCKER_IMAGE=(.+)$", env, re.MULTILINE)
+        self.assertEqual(len(images), 1)
+        self.assertRegex(
+            images[0], r"^nvcr\.io/nvidia/vllm:26\.11-py3@sha256:[0-9a-f]{64}$"
+        )
+
+    def test_missing_and_empty_files_initialize_and_back_up_empty_file(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        (config / "env").touch()
+        self.installer.configure_files()
+        for name in ("env", "config.yaml"):
+            self.assertEqual(
+                (config / name).read_bytes(),
+                (PROJECT / "config" / f"{name}.example").read_bytes(),
+            )
+        backups = list((self.install / "old_configs").glob("env_*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"")
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+
+    def test_existing_configs_are_only_replaced_after_confirmation(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        for name in ("env", "config.yaml"):
+            (config / name).write_text(f"original {name}")
+        with patch.object(self.installer, "ask", side_effect=[False, True]) as ask:
+            self.installer.configure_files()
+        self.assertEqual(
+            [call.args[0] for call in ask.call_args_list],
+            [
+                f"replace {config / 'env'} with the content of env.example?",
+                f"Replace {config / 'config.yaml'} with content of config.yaml.example?",
+            ],
+        )
+        self.assertEqual((config / "env").read_text(), "original env")
+        self.assertEqual(
+            (config / "config.yaml").read_bytes(),
+            (PROJECT / "config" / "config.yaml.example").read_bytes(),
+        )
+        backups = list((self.install / "old_configs").glob("*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), "original config.yaml")
+
+    def test_legacy_configurations_are_backed_up_and_never_deleted(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        legacy = [config / ".env", self.install / "env", self.install / ".env"]
+        legacy.append(self.install / "config.yaml")
+        for index, path in enumerate(legacy):
+            path.write_text(f"legacy {index}")
+        self.installer.configure_files()
+        for index, path in enumerate(legacy):
+            self.assertEqual(path.read_text(), f"legacy {index}")
+            self.assertEqual(
+                self.installer.backups[path].read_text(), f"legacy {index}"
+            )
+        self.assertEqual(len(set(self.installer.backups.values())), 4)
+        self.assertEqual((self.install / "old_configs").stat().st_mode & 0o777, 0o700)
+
+    def test_launcher_refuses_to_delete_regular_file_without_confirmation(self) -> None:
+        link = self.home / ".local/bin/harinezumigel-llm-stack"
+        link.parent.mkdir(parents=True)
+        link.write_text("unrelated file")
+        with patch.object(self.installer, "ask", return_value=False):
+            with self.assertRaisesRegex(setup.InstallError, "remains unchanged"):
+                self.installer.install_launcher()
+        self.assertEqual(link.read_text(), "unrelated file")
+        with patch.object(self.installer, "ask", return_value=True):
+            self.installer.install_launcher()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(
+            link.resolve(), self.install / "src/harinezumigel-llm-stack.py"
+        )
+        self.installer.install_launcher()
+        self.assertEqual(
+            (self.install / "src/setup.py").read_bytes(),
+            (PROJECT / "setup.py").read_bytes(),
+        )
+        result = subprocess.run(
+            [sys.executable, str(self.install / "src/setup.py"), "--invalid"],
+            cwd=self.root,
+            env={**os.environ, "PYTHONPATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage: python3 setup.py", result.stderr)
+
+    def test_unrelated_directory_at_launcher_path_is_not_removed(self) -> None:
+        link = self.home / ".local/bin/harinezumigel-llm-stack"
+        link.mkdir(parents=True)
+        marker = link / "keep"
+        marker.touch()
+        with self.assertRaisesRegex(setup.InstallError, "non-file"):
+            self.installer.install_launcher()
+        self.assertTrue(marker.exists())
+
+    def test_local_helper_copies_then_fixes_installed_files(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        env = config / "env"
+        model_config = config / "config.yaml"
+        env.write_text("previous environment\n")
+        model_config.write_text("previous models\n")
+        venv = self.install / "venv"
+        venv.mkdir()
+        marker = venv / "keep"
+        marker.write_text("existing environment")
+        with redirect_stdout(io.StringIO()):
+            fix_settings.copy_deployment(PROJECT, self.install)
+            with patch.dict(
+                fix_settings.SETTINGS, {"LOCAL_VLLM_API_KEY": "test-key"}, clear=True
+            ):
+                fix_settings.fix_settings(env)
+            fix_settings.enable_qwen4_remote_code(model_config)
+        backups = list((self.install / "old_configs").glob("*.bak"))
+        self.assertIn("previous environment\n", [p.read_text() for p in backups])
+        self.assertIn("previous models\n", [p.read_text() for p in backups])
+        self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in backups))
+        self.assertIn("LOCAL_VLLM_API_KEY=test-key", env.read_text())
+        self.assertIn(f"INSTALL_ROOT={self.install}", env.read_text())
+        models = yaml.safe_load(model_config.read_text())["model_list"]
+        qwen4 = next(model for model in models if model["model_name"] == QWEN4)
+        self.assertTrue(qwen4["model_info"]["trust_remote_code"])
+        launcher = self.install / "src/harinezumigel-llm-stack.py"
+        self.assertEqual(
+            launcher.read_bytes(), (PROJECT / "src" / launcher.name).read_bytes()
+        )
+        self.assertTrue(os.access(launcher, os.X_OK))
+        self.assertFalse((self.install / "src/fix_settings.py").exists())
+        self.assertTrue((config / "installer-pyyaml-requirements.txt").is_file())
+        self.assertEqual(env.stat().st_mode & 0o077, 0)
+        self.assertEqual(marker.read_text(), "existing environment")
+
+    def test_local_helper_backup_failure_prevents_copying(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        env = config / "env"
+        env.write_text("keep original")
+        with patch(
+            "fix_settings.tempfile.NamedTemporaryFile",
+            side_effect=OSError("backup failed"),
+        ):
+            with self.assertRaisesRegex(OSError, "backup failed"):
+                fix_settings.copy_deployment(PROJECT, self.install)
+        self.assertEqual(env.read_text(), "keep original")
+        self.assertFalse((self.install / "src").exists())
+
+    def test_local_helper_refuses_symlinked_destination(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.install / "src").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlinked"):
+            fix_settings.copy_deployment(PROJECT, self.install)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_venv_refuses_unexpected_existing_environment(self) -> None:
+        venv = self.install / "venv"
+        venv.mkdir()
+        marker = venv / "keep"
+        marker.write_text("important")
+        with patch.object(self.installer, "ask") as ask:
+            with self.assertRaisesRegex(setup.InstallError, "cleanup must run first"):
+                self.installer.setup_venv()
+        ask.assert_not_called()
+        self.assertEqual(marker.read_text(), "important")
+
+    def test_new_venv_is_created_without_additional_confirmation(self) -> None:
+        with (
+            patch.object(self.installer, "ask") as ask,
+            patch("setup._run") as run,
+            patch("setup.install_litellm_proxy_deps") as deps,
+            patch.object(self.installer, "update_venv_paths"),
+        ):
+            self.installer.setup_venv()
+        ask.assert_not_called()
+        run.assert_called_once_with(
+            [sys.executable, "-m", "venv", str(self.installer.venv)]
+        )
+        deps.assert_called_once()
+
+    def test_env_path_changes_are_backed_up_and_duplicate_keys_rejected(self) -> None:
+        self.installer.config.mkdir()
+        env = self.installer.config / "env"
+        original = "LITELLM_VENV_ACTIVATE=/old\nLITELLM_BIN=/old-bin\n"
+        env.write_text(original)
+        self.installer.update_venv_paths()
+        self.assertEqual(self.installer.backups[env].read_text(), original)
+        self.assertIn(str(self.installer.venv / "bin/activate"), env.read_text())
+        env.write_text(original + "LITELLM_BIN=/duplicate\n")
+        with self.assertRaisesRegex(setup.InstallError, "Duplicate"):
+            self.installer.update_venv_paths()
+        self.assertIn("/duplicate", env.read_text())
+
+    def test_log_is_private_mandatory_and_copied(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            with setup.install_log(self.root, self.install) as log:
+                print("installer output")
+                with patch("builtins.input", return_value="yes"):
+                    setup._confirm("Continue?", log)
+        path = next((self.root / "install_logs").glob("*.log"))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(
+            path.read_bytes(), (self.install / "install_logs" / path.name).read_bytes()
+        )
+        self.assertIn("[answer: 'yes']", path.read_text())
+        self.assertIn("exit status 0", path.read_text())
+        bad_root = self.root / "bad"
+        bad_root.mkdir()
+        (bad_root / "install_logs").touch()
+        with self.assertRaisesRegex(setup.InstallError, "create install log"):
+            with setup.install_log(bad_root, self.install):
+                self.fail("must not proceed without a log")
+
+    def test_failure_is_recorded_in_install_log(self) -> None:
+        with (
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(setup.InstallError, "stop"),
+            setup.install_log(self.root, self.install),
+        ):
+            raise setup.InstallError("stop")
+        path = next((self.root / "install_logs").glob("*.log"))
+        self.assertIn("exit status 1", path.read_text())
+        self.assertEqual(
+            path.read_bytes(), (self.install / "install_logs" / path.name).read_bytes()
+        )
+
+    def test_editor_prompts_follow_setup_and_do_not_log_secrets(self) -> None:
+        self.installer.config.mkdir()
+        for name in ("env", "config.yaml"):
+            (self.installer.config / name).write_text("secret")
+        with (
+            patch("builtins.input", side_effect=["yes", "no"]),
+            patch.dict(os.environ, {"EDITOR": "editor --wait"}),
+            patch("setup.subprocess.run") as run,
+        ):
+            self.installer.offer_config_views()
+        run.assert_called_once_with(
+            ["editor", "--wait", str(self.installer.config / "env")], check=True
+        )
+        self.assertNotIn("secret", self.log.getvalue())
+
+    def test_wizard_is_run_only_after_security_check_and_without_log_capture(
+        self,
+    ) -> None:
+        self.installer.config.mkdir()
+        for name in ("env", "config.yaml"):
+            (self.installer.config / name).write_text("content")
+        with (
+            patch("setup._check_environment") as check,
+            patch("setup.subprocess.run") as run,
+        ):
+            self.installer.run_wizard()
+        check.assert_called_once_with(self.installer.venv, require_pinned=True)
+        self.assertIn("--configure-only", run.call_args.args[0])
+        self.assertIn("not included", self.log.getvalue())
+
+    def test_wizard_output_goes_to_terminal_not_install_log(self) -> None:
+        self.installer.config.mkdir()
+        for name in ("env", "config.yaml"):
+            (self.installer.config / name).write_text("content")
+        python = self.installer.venv / "bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\nprintf 'wizard-secret\\n'\n")
+        python.chmod(0o700)
+        with (
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as terminal,
+            redirect_stdout(terminal),
+            redirect_stderr(terminal),
+            patch("setup._check_environment"),
+        ):
+            with setup.install_log(self.root, self.install) as log:
+                self.installer.log = log
+                self.installer.run_wizard()
+            terminal.seek(0)
+            self.assertIn("wizard-secret", terminal.read())
+        log_path = next((self.root / "install_logs").glob("*.log"))
+        self.assertNotIn("wizard-secret", log_path.read_text())
+
+    def test_wheel_cleanup_does_not_delete_unexpected_files(self) -> None:
+        wheel_dir = self.root / "wheels"
+        wheel_dir.mkdir()
+        other = wheel_dir / "keep.txt"
+
+        def _fake_run(command: list[str], *, capture: bool = False) -> str:
+            if capture:
+                return "litellm[proxy] @ https://example.invalid/wheel#sha256=abc"
+            if "download" in command:
+                (wheel_dir / "pyyaml-6.0.3-test.whl").touch()
+                (wheel_dir / "prisma-0.15.0-py3-none-any.whl").touch()
+                other.write_text("keep")
+            return ""
+
+        with (
+            patch("setup._check_environment", return_value="1.108.28"),
+            patch("setup._run", side_effect=_fake_run),
+            patch("setup.tempfile.mkdtemp", return_value=str(wheel_dir)),
+            self.assertRaises(OSError),
+        ):
+            setup.install_litellm_proxy_deps(self.installer.venv)
+        self.assertEqual(other.read_text(), "keep")
+        self.assertEqual(list(wheel_dir.glob("*.whl")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

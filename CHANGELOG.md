@@ -5,6 +5,113 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Add an interactive deployment setup wizard with private logs and an explicit
+  Qwen4 remote-code prompt.
+- Validate model-declared required settings before startup. The Qwen4 example
+  blocks launch until `trust_remote_code: true` is explicitly configured, with
+  an actionable warning to review the model-provided code first.
+- Compare configured model settings with Docker's stored configuration when
+  reusing a container. Show differences side by side with a model-specific
+  recreation hint, confirm matching settings, and warn when comparison fails.
+- Check configured image digests and suggest later platform-compatible tags
+  for supported Docker Hub and NVIDIA NGC images without pulling them.
+- Warn when models use Docker privileged mode or trust remote model code,
+  including when inspecting reused containers.
+- Add Qwen4 and RAG demo video links to the README and documentation page.
+
+### Changed
+- Replace `install.sh` and the separate setup script with one `setup.py` that
+  installs the stack and runs the configuration wizard; `--configure-only`
+  reruns the wizard on a current installation.
+- Move concise setup steps to `INSTALL.md` and make `/opt/litellm/config/` the
+  explicit location for deployment-specific changes.
+- Pin LiteLLM to the reviewed 1.108.28 LTS wheel with platform-specific
+  SHA-256 hashes; retain Prisma 0.15.0 and PyYAML 6.0.3, which satisfy its
+  declared dependency ranges.
+- Set `load_format: auto` for every example model. The Qwen4 example disables
+  privileged access and remote code by default; the supplied checkpoint
+  requires a reviewed `trust_remote_code: true` opt-in.
+- Use standard yellow for warnings by default and apply
+  `HLS_WARNING_COLOR` consistently, including to previously hard-coded warnings.
+- Move screenshots to `assets/pics` and videos to `assets/videos`; streamline
+  the README and landing page with recent changes and command overviews.
+
+### Fixed
+- Refuse container reuse when a required setting or configured
+  `trust_remote_code` differs from Docker's stored configuration or cannot be
+  verified; leave already-running containers untouched.
+- Forward configured `model_info.load_format` to vLLM as `--load-format` and
+  compare it with reused container settings.
+- Correct the RAG group examples, coder aliases, ports, and memory budgets in
+  the README and landing page.
+- Correct the example configuration's RAG GPU-budget comments.
+
+## [12/07/2026 Revision 141]
+
+### Added
+- Add `run_tests.sh` to discover and run the complete unittest suite, with an
+  optional `PYTHON` interpreter override.
+- Add regression tests for symlink rejection and sequential model recreation.
+
+### Changed
+- Reduce example embedding and reranking GPU budgets to 0.03 (0.015 for the
+  small mmarco reranker) so the `rag` group totals 0.77 instead of 0.87.
+- Report models skipped after a startup failure or interruption as not loaded.
+- Stop log cleanup when a symlink is encountered in a target path. Docker log
+  inspection and truncation use the same no-follow file handle; even dry-run
+  inspection now requires sudo.
+- Allow the model checker's `--recreate --preview` without confirmation.
+- Update the example NVIDIA image to 26.11 and pin the Qwen4 image by digest.
+  The Qwen4 example uses the `qwen4-35b-a3b-fp8` name and disables MTP.
+
+### Fixed
+- Accept the example's `orange` warning color without crashing on terminal output.
+- Prevent image tag colons from coloring stopped model status rows as headings.
+- Align Qwen4 and NVIDIA image tests with the example configuration.
+- Keep installer log tests and their cleanup inside temporary directories.
+- Isolate test configuration paths from the installed deployment and buffer
+  expected error output from passing tests in the test runner.
+
+## [12/04/2026 Revision 137]
+
+### Added
+- Add a Qwen4-35B-A3B FP8 example, including port 8019 and its API base.
+  It uses the recipe's Qwen4 image, privileged Docker access, and trusted
+  remote code, with an FP8 KV cache and one MTP draft token for DGX Spark.
+  The actual context limit depends on the vLLM engine and hardware.
+- Add per-model Docker image, privileged mode, Rust frontend, tensor
+  parallelism, automatic model length, engine-ready timeout, and FlashInfer
+  tuning options.
+- Add standalone `--check-config` diagnostics for model settings, environment
+  references, API URLs, groups, ports, and local availability of each model's
+  effective Docker image (override or shared). Errors return a nonzero exit
+  status; duplicate or unused model ports are warnings.
+- Add regression tests for configuration checks, status warnings, model
+  validation, and Qwen4 command construction.
+
+### Changed
+- Require configured vLLM Docker images to be present locally; report an
+  explicit `docker pull` command when missing rather than downloading them.
+  Driver probes and backend launches disable Docker's automatic image pull.
+- Check the complete configuration and selected models' effective images in
+  the model checker before changing services.
+- Report already-empty Docker logs without truncating them again during cleanup.
+- Show Docker privilege, Rust frontend, tensor parallelism and FlashInfer
+  autotune settings in the vLLM startup summary; style the vLLM length label
+  consistently with other summary labels.
+- Label configured, launcher-default and unpassed vLLM options in startup
+  summaries without claiming to know the engine's effective defaults.
+- Validate known `model_info` fields using shared rules while allowing
+  JSON-compatible custom LiteLLM metadata. Invalid values previously accepted
+  through permissive conversions can now be rejected.
+- Run configuration checks during `--status`, showing a red warning without
+  stopping status output. Configuration-check summaries are green for a clean
+  pass and red for errors or warnings on supported terminals.
+- Recognize `vllm serve` when inspecting request logging in existing containers.
+
 ## [11/30/2026 Revision 134]
 
 ### Added

@@ -14,10 +14,19 @@ from typing import Any, cast
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from hls_terminal import terminal_style
+from hls_litellm_security import validate_install_dir
+from hls_terminal import style_status_line, terminal_print as print, terminal_style
 
 
 def _load_launcher() -> Any:
+    configured_root = os.environ.get("INSTALL_ROOT")
+    install_root = (
+        Path(configured_root)
+        if configured_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    validate_install_dir(install_root)
+
     path = Path(__file__).resolve().with_name("harinezumigel-llm-stack.py")
     spec = importlib.util.spec_from_file_location("model_check_launcher", path)
     if spec is None or spec.loader is None:
@@ -214,7 +223,7 @@ def _main() -> int:
     if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
         parser.error("--startup-timeout must be finite and greater than zero")
 
-    if args.recreate:
+    if args.recreate and not args.preview:
         print(
             "\n"
             + terminal_style(
@@ -233,6 +242,18 @@ def _main() -> int:
 
     launcher = _load_launcher()
     stack = launcher.LLMStack(launcher.APP)
+    report = stack.check_config(
+        image_models=set(args.models) if args.models is not None else None
+    )
+    for error in report.errors:
+        print(f"ERROR: {error}", file=sys.stderr)
+    for warning in report.warnings:
+        message = f"WARNING: {warning}"
+        if warning.startswith("Image update:") and sys.stderr.isatty():
+            message = "\n".join(style_status_line(line) for line in message.split("\n"))
+        print(message, file=sys.stderr)
+    if report.errors:
+        return 1
     stack.load_models()
     selected_models: set[str] | None = None
     if args.models:
@@ -357,4 +378,4 @@ if __name__ == "__main__":
         raise SystemExit(_main())
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
-        raise SystemExit(1) from error
+        raise SystemExit(1) from None

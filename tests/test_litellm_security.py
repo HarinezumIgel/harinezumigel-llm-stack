@@ -27,21 +27,7 @@ SAFE_REQUIREMENT = safe_requirement()
 SAFE_WHEEL_SHA256 = SAFE_REQUIREMENT.split("#sha256=", 1)[1]
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 CHECKER = PROJECT_DIR / "src" / "hls_litellm_security.py"
-INSTALLER = (PROJECT_DIR / "install.sh").read_text(encoding="utf-8")
-DEPENDENCY_FUNCTION = (
-    "pyyaml_requirements() {"
-    + INSTALLER.split("pyyaml_requirements() {", 1)[1].split("\n}", 1)[0]
-    + "\n}\n"
-    + "prisma_requirements() {"
-    + INSTALLER.split("prisma_requirements() {", 1)[1].split("\n}", 1)[0]
-    + "\n}\n"
-    + "show_platform_hint() {"
-    + INSTALLER.split("show_platform_hint() {", 1)[1].split("\n}", 1)[0]
-    + "\n}\n"
-    + "install_litellm_proxy_deps() ("
-    + INSTALLER.split("install_litellm_proxy_deps() (", 1)[1].split("\n)", 1)[0]
-    + "\n)\n"
-)
+INSTALLER = (PROJECT_DIR / "setup.py").read_text(encoding="utf-8")
 
 
 class TestLiteLLMSecurity(unittest.TestCase):
@@ -61,6 +47,8 @@ class TestLiteLLMSecurity(unittest.TestCase):
         self.stack = app.LLMStack(
             replace(
                 app.APP,
+                env_file=str(Path(directory.name) / "env"),
+                litellm_config=str(Path(directory.name) / "config.yaml"),
                 litellm_venv_activate=str(self.bin / "activate"),
                 litellm_bin=str(self.bin / "litellm"),
             )
@@ -76,22 +64,18 @@ class TestLiteLLMSecurity(unittest.TestCase):
         self, mode: str = "upgrade", **env: str
     ) -> subprocess.CompletedProcess[str]:
         command = (
-            "set -e\n"
-            'SCRIPT_DIR="$1"\n'
-            + DEPENDENCY_FUNCTION
-            + 'install_litellm_proxy_deps "$2" "$3"\n'
+            "import sys; from pathlib import Path; import setup; "
+            "setup.install_litellm_proxy_deps(Path(sys.argv[1]))"
         )
         return subprocess.run(
             [
-                "bash",
+                sys.executable,
                 "-c",
                 command,
-                "test-install",
-                str(PROJECT_DIR),
                 str(self.venv),
-                mode,
             ],
             env={**os.environ, **env},
+            cwd=PROJECT_DIR,
             capture_output=True,
             text=True,
         )
@@ -461,6 +445,9 @@ class TestLiteLLMSecurity(unittest.TestCase):
                 self.assertIn(
                     f"LiteLLM {SAFE_VERSION} installed successfully", result.stdout
                 )
+                self.assertIn(SAFE_REQUIREMENT, result.stdout)
+                self.assertIn("installer-pyyaml-requirements.txt", result.stdout)
+                self.assertIn("installer-prisma-requirements.txt", result.stdout)
                 calls = self.pip_calls.read_text(encoding="utf-8")
                 self.assertIn(SAFE_REQUIREMENT, calls)
                 self.assertIn("#sha256=" + SAFE_WHEEL_SHA256, calls)
@@ -470,7 +457,7 @@ class TestLiteLLMSecurity(unittest.TestCase):
                 self.assertIn("--isolated", calls)
                 self.assertIn("--require-hashes", calls)
                 self.assertIn("--only-binary=:all:", calls)
-                self.assertIn("-r /dev/fd/", calls)
+                self.assertIn("-r ", calls)
                 self.assertNotIn("pyyaml==6.0.3", calls)
                 self.assertEqual(calls.count(" install "), 1)
                 lines = calls.splitlines()
@@ -478,7 +465,7 @@ class TestLiteLLMSecurity(unittest.TestCase):
                 self.assertIn("--require-hashes", lines[0])
                 self.assertIn("--no-deps", lines[0])
                 self.assertIn(" install ", lines[1])
-                self.assertEqual(lines[0].count("-r /dev/fd/"), 2)
+                self.assertEqual(lines[0].count(" -r "), 2)
                 self.assertIn("/prisma-0.15.0-py3-none-any.whl", lines[1])
                 self.assertIn(
                     "/pyyaml-6.0.3-cp312-cp312-manylinux_2_17_x86_64.whl",
@@ -500,9 +487,13 @@ class TestLiteLLMSecurity(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), SAFE_REQUIREMENT)
 
     def test_installer_checks_before_nonisolated_python_or_pip(self) -> None:
-        precheck = INSTALLER.index('python3 -I -S "$SCRIPT_DIR/src/')
-        self.assertLess(precheck, INSTALLER.index("PYTHON_VERSION="))
-        self.assertLess(precheck, INSTALLER.index('if python3 -c "import yaml"'))
+        run = INSTALLER.split("    def run(self) -> None:", 1)[1].split(
+            "\n\n@contextmanager", 1
+        )[0]
+        self.assertLess(
+            run.index("self.check_prerequisites()"),
+            run.index("self.install_launcher_pyyaml()"),
+        )
 
     def test_installer_fails_on_download_dependency_or_version_failure(self) -> None:
         self.fake_pip()

@@ -12,9 +12,11 @@ import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
 from typing import Any, cast
 
 import yaml
@@ -22,6 +24,8 @@ import yaml
 from test_harinezumigel_llm_stack import harinezumigel_llm_stack as app
 import hls_startup
 import hls_terminal
+import fix_settings
+import test_configured_models as model_checker
 
 
 class TestMultiModel(unittest.TestCase):
@@ -63,6 +67,7 @@ class TestMultiModel(unittest.TestCase):
         self.stack = app.LLMStack(
             replace(
                 app.APP,
+                env_file=str(self.root / "env"),
                 litellm_config=str(self.config_path),
                 model_root=str(self.root),
                 vllm_bind_host="0.0.0.0",
@@ -77,12 +82,25 @@ class TestMultiModel(unittest.TestCase):
             self.stack, "_find_running_vllm_containers", return_value=[]
         ).start()
         patch.object(self.stack, "_docker_port_in_use", return_value=False).start()
+        patch.object(
+            self.stack, "_docker_security_settings", return_value=(False, False)
+        ).start()
+        patch.object(self.stack, "_compare_reused_model_settings").start()
         patch.object(app, "port_in_use", return_value=False).start()
         patch.object(self.stack, "_build_vllm_command", return_value=[]).start()
         patch.object(self.stack.request_logging, "validate").start()
         patch.object(self.stack.request_logging, "set_mode").start()
         self.vram_check = patch.object(
             self.stack.preflight_checks, "check_gpu_memory"
+        ).start()
+        self.image_check = patch.object(
+            self.stack.preflight_checks, "check_image_available"
+        ).start()
+        patch.object(
+            app.PreflightChecks, "check_newer_image_tags", return_value=None
+        ).start()
+        self.config_image_check = patch.object(
+            self.stack, "_check_config_image"
         ).start()
         self.start = patch.object(self.stack, "start_vllm").start()
         self.start_litellm = patch.object(self.stack, "start_litellm").start()
@@ -106,6 +124,622 @@ class TestMultiModel(unittest.TestCase):
     def run_command(self, *args: str) -> None:
         with redirect_stdout(self.output):
             self.stack.run(self.args(*args))
+
+    def check_env(self, extra: str = "") -> Path:
+        env_file = self.root / "env"
+        env_file.write_text(
+            "MODEL_ROOT=/models\nLITELLM_VENV_ACTIVATE=/venv/bin/activate\n"
+            "LITELLM_BIN=/venv/bin/litellm\nLITELLM_BIND_HOST=localhost\n"
+            "LITELLM_PORT=4000\nVLLM_HOST=localhost\nVLLM_BIND_HOST=localhost\n"
+            "VLLM_CONTAINER_PORT=8000\nVLLM_DOCKER_IMAGE=vllm/test\n"
+            "VLLM_MODEL_VOLUME=/models:/models\nVLLM_CACHE_VOLUME=/cache:/cache\n"
+            + extra,
+            encoding="utf-8",
+        )
+        self.stack.config = replace(self.stack.config, env_file=str(env_file))
+        return env_file
+
+    def test_check_config_reports_errors_and_unassigned_ports_without_secrets(self):
+        self.check_env(
+            "FIRST_PORT=8101\nUNUSED_PORT=9000\n"
+            "FIRST_API_BASE=http://localhost:${FIRST_PORT}/v1\n"
+            "PRIVATE_KEY=secret-value\n"
+        )
+        first = self.data["model_list"][0]
+        first["litellm_params"]["api_base"] = "os.environ/FIRST_API_BASE"
+        first["litellm_params"]["api_key"] = "os.environ/MISSING_PRIVATE_KEY"
+        first["model_info"]["max_num_seqs"] = 0
+        self.data["model_list"][1]["litellm_params"][
+            "api_base"
+        ] = "http://localhost:8101/v1"
+        self.write_config()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_command("--check-config")
+        self.assertEqual(error.exception.code, 1)
+        text = self.output.getvalue()
+        self.assertIn("MISSING_PRIVATE_KEY", text)
+        self.assertIn("model_info.max_num_seqs", text)
+        self.assertIn("UNUSED_PORT", text)
+        self.assertIn("use port 8101", text)
+        self.assertNotIn("secret-value", text)
+        self.start.assert_not_called()
+        self.start_litellm.assert_not_called()
+
+    def test_check_config_accepts_resolved_environment_and_warns_without_failure(self):
+        self.check_env(
+            "FIRST_PORT=8101\nUNUSED_PORT=9000\n"
+            "FIRST_API_BASE=http://localhost:${FIRST_PORT}/v1\n"
+        )
+        self.data["model_list"][0]["litellm_params"][
+            "api_base"
+        ] = "os.environ/FIRST_API_BASE"
+        self.write_config()
+        with patch.dict(os.environ, {}, clear=True):
+            self.run_command("--check-config")
+        self.assertIn(
+            "WARNING: Environment variable UNUSED_PORT", self.output.getvalue()
+        )
+        self.assertNotIn("ERROR:", self.output.getvalue())
+
+    def test_check_config_summary_colors(self):
+        self.check_env()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+        ):
+            self.run_command("--check-config")
+            self.assertIn(
+                "\033[32mConfiguration check passed.\033[0m", self.output.getvalue()
+            )
+            self.output.seek(0)
+            self.output.truncate()
+            self.check_env("UNUSED_PORT=9000\n")
+            self.run_command("--check-config")
+            self.assertIn(
+                "\033[33mConfiguration check passed with warnings.\033[0m",
+                self.output.getvalue(),
+            )
+            self.output.seek(0)
+            self.output.truncate()
+            self.data["model_list"][0]["model_info"].pop("model_dir")
+            self.write_config()
+            with self.assertRaises(SystemExit):
+                self.run_command("--check-config")
+            self.assertIn(
+                "\033[1;31mConfiguration check failed.\033[0m", self.output.getvalue()
+            )
+
+    def test_check_config_new_image_summary_and_latest_tag_colors(self):
+        self.check_env()
+
+        def _add_warning(image: str, report: Any) -> None:
+            report.warnings.append(
+                "Image update: Newer tags for 'example' "
+                "(model and driver compatibility not checked):\n"
+                "  LATEST  new-tag  2026-12-01T00:00:00+00:00  docker pull example:new-tag"
+            )
+
+        self.config_image_check.side_effect = _add_warning
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+        ):
+            self.run_command("--check-config")
+        text = self.output.getvalue()
+        self.assertIn("\033[36m  LATEST  new-tag", text)
+        self.assertIn("\033[32mConfiguration check passed.\033[0m", text)
+        self.assertIn("\033[33mNewer images available.", text)
+        self.assertIn("Verify model, GPU, and driver compatibility before use.", text)
+        self.assertLess(
+            text.index("Configuration check passed."),
+            text.index("Newer images available."),
+        )
+
+    def test_check_config_reports_missing_shared_and_override_images_once(self):
+        self.check_env()
+        self.data["model_list"][1]["model_info"]["docker_image"] = "vllm/qwen4"
+        self.write_config()
+
+        def _check_image(image: str, report: Any) -> None:
+            app.LLMStack._check_config_image(self.stack, image, report)
+
+        def _missing_image(
+            command: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                command, 1, "", f"Error: No such image: {command[-1]}"
+            )
+
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+            patch.object(self.stack, "_check_config_image", side_effect=_check_image),
+            patch.object(app, "run_command") as run,
+            self.assertRaises(SystemExit) as error,
+        ):
+            run.side_effect = _missing_image
+            self.run_command("--check-config")
+        self.assertEqual(error.exception.code, 1)
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["docker", "image", "inspect", "--format={{.Id}}", "vllm/test"],
+                ["docker", "image", "inspect", "--format={{.Id}}", "vllm/qwen4"],
+            ],
+        )
+        text = self.output.getvalue()
+        self.assertEqual(text.count("\033[1;31mERROR: Docker image"), 2)
+        self.assertIn("docker pull vllm/test", text)
+        self.assertIn("docker pull vllm/qwen4", text)
+        self.assertIn("Configured for model(s):\033[0m model_a", text)
+        self.assertIn("Configured for model(s):\033[0m model_b", text)
+
+    def test_check_config_lists_newer_downloads_when_local_image_is_missing(self):
+        self.check_env()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        digest = f"sha256:{'a' * 64}"
+        download = f"docker pull docker.io/vllm/test:new@{digest}"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [], 1, "", "Error: No such image: vllm/test"
+                ),
+            ),
+            patch.object(app.PreflightChecks, "check_image_update") as image_update,
+            patch.object(
+                app.PreflightChecks,
+                "check_newer_image_tags",
+                return_value=f"Image update: Newer tags for 'vllm/test':\n  {download}",
+            ) as newer_tags,
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_command("--check-config")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("ERROR: Docker image", self.output.getvalue())
+        self.assertIn(download, self.output.getvalue())
+        self.assertIn("Affected models:", self.output.getvalue())
+        self.assertIn("Configuration check failed.", self.output.getvalue())
+        self.assertNotIn("No newer matching tags found", self.output.getvalue())
+        image_update.assert_not_called()
+        newer_tags.assert_called_once_with(include_digests=True)
+
+    def test_check_config_reports_unknown_tag_family_instead_of_no_updates(self):
+        self.check_env()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        image_id = f"sha256:{'a' * 64}"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess([], 0, image_id, ""),
+            ),
+            patch.object(app.PreflightChecks, "check_image_update", return_value=None),
+            patch.object(
+                app.PreflightChecks,
+                "check_newer_image_tags",
+                return_value=(
+                    "Image update: Could not check newer tags: "
+                    "cannot safely determine the tag family"
+                ),
+            ),
+        ):
+            self.run_command("--check-config")
+        text = self.output.getvalue()
+        self.assertIn("cannot safely determine the tag family", text)
+        self.assertNotIn("No newer matching tags found", text)
+        self.assertIn("Image update check incomplete", text)
+
+    def test_check_config_lists_present_image_ids_and_models_even_with_errors(self):
+        self.check_env()
+        self.data["model_list"][1]["model_info"]["docker_image"] = "vllm/missing"
+        self.write_config()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        image_id = f"sha256:{'a' * 64}"
+
+        def _run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if command[-1] == "vllm/test":
+                return subprocess.CompletedProcess(command, 0, image_id + "\n", "")
+            return subprocess.CompletedProcess(command, 1, "", "No such image")
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(app, "run_command", side_effect=_run) as run,
+            patch.object(app.PreflightChecks, "check_image_update", return_value=None),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_command("--check-config")
+        self.assertEqual(error.exception.code, 1)
+        text = self.output.getvalue()
+        self.assertIn("Configured Docker images:", text)
+        self.assertIn("Image:  vllm/test", text)
+        self.assertIn(f"ID:     {image_id}", text)
+        self.assertIn("Models: model_a", text)
+        self.assertIn("No newer matching tags found for 'vllm/test'.", text)
+        self.assertIn("No newer matching tags found for 'vllm/missing'.", text)
+        self.assertIn("Docker image 'vllm/missing' is not available locally", text)
+        self.assertEqual(run.call_count, 2)
+
+    def test_check_config_groups_tag_results_with_their_models(self):
+        self.check_env()
+        self.data["model_list"][1]["model_info"]["docker_image"] = "vllm/new"
+        self.write_config()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        image_id = f"sha256:{'a' * 64}"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess([], 0, image_id, ""),
+            ),
+            patch.object(app.PreflightChecks, "check_image_update", return_value=None),
+            patch.object(
+                app.PreflightChecks,
+                "check_newer_image_tags",
+                side_effect=[
+                    None,
+                    "Image update: Newer tags for 'vllm/new':\n"
+                    "  LATEST  new-tag  docker pull vllm/new:new-tag",
+                ],
+            ),
+        ):
+            self.run_command("--check-config")
+        text = self.output.getvalue()
+        first, second = text.split("\n__________________\n")
+        self.assertIn("Models: model_a", first)
+        self.assertIn("No newer matching tags found for 'vllm/test'.", first)
+        self.assertNotIn("Newer tags for", first)
+        self.assertIn("Models: model_b", second)
+        self.assertIn("Newer tags for 'vllm/new'", second)
+        self.assertNotIn("No newer matching tags found", second)
+        self.assertEqual(text.count("WARNING: Image update:"), 1)
+
+    def test_check_config_aligns_image_models_in_rows_of_three(self):
+        report = app.ConfigCheck(
+            errors=[],
+            warnings=[],
+            model_names=[],
+            image_groups=[
+                app.ConfigImageGroup(
+                    image="vllm/test",
+                    image_id="sha256:test",
+                    models=["a", "longer", "third", "long-name", "b", "sixth", "last"],
+                    errors=range(0),
+                    warnings=range(0),
+                    note="Image checked.",
+                ),
+                app.ConfigImageGroup(
+                    image="vllm/other",
+                    image_id=None,
+                    models=["only"],
+                    errors=range(0),
+                    warnings=range(0),
+                    note=None,
+                ),
+            ],
+        )
+        with patch.object(self.stack, "check_config", return_value=report):
+            self.run_command("--check-config")
+        text = self.output.getvalue()
+        self.assertIn(
+            "Models: a,         longer, third,\n"
+            "        long-name, b,      sixth,\n"
+            "        last\n"
+            "Image:  vllm/test\n"
+            "ID:     sha256:test\n"
+            "Image checked.",
+            text,
+        )
+        self.assertIn("Models: only\nImage:  vllm/other", text)
+
+    def test_check_config_checks_available_shared_image_once_and_skips_invalid_override(
+        self,
+    ):
+        self.check_env()
+        self.data["model_list"][0]["model_info"]["docker_image"] = "vllm/test"
+        self.data["model_list"][1]["model_info"]["docker_image"] = 123
+        self.write_config()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            ) as run,
+            patch.object(
+                app.PreflightChecks,
+                "check_image_update",
+                return_value="Image update: registry tag changed",
+            ),
+        ):
+            report = self.stack.check_config()
+        run.assert_called_once_with(
+            ["docker", "image", "inspect", "vllm/test"], capture=True
+        )
+        self.assertTrue(any("docker_image" in error for error in report.errors))
+        self.assertFalse(any("Docker image" in error for error in report.errors))
+        warning = next(
+            warning
+            for warning in report.warnings
+            if "Image update: registry tag changed" in warning
+        )
+        self.assertIn(
+            "Affected models:\n"
+            "  Custom model image override:\n"
+            "    Model    Alias\n"
+            "    model_a  first",
+            warning,
+        )
+        self.assertNotIn("model_a,", warning)
+
+    def test_check_config_update_warning_groups_shared_and_custom_aliases(self):
+        self.check_env()
+        self.data["model_list"][0]["model_info"]["docker_image"] = "vllm/test"
+        self.write_config()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            ),
+            patch.object(
+                app.PreflightChecks,
+                "check_image_update",
+                return_value="Image update: registry digest differs",
+            ) as update_check,
+        ):
+            report = self.stack.check_config()
+        update_check.assert_called_once()
+        warning = next(
+            warning
+            for warning in report.warnings
+            if "Image update: registry digest differs" in warning
+        )
+        self.assertIn(
+            "Affected models:\n"
+            "  Custom model image override:\n"
+            "    Model    Alias\n"
+            "    model_a  first\n"
+            "  Shared VLLM_DOCKER_IMAGE:\n"
+            "    Model    Alias\n"
+            "    model_b  second",
+            warning,
+        )
+
+    def test_check_config_aligns_image_warnings_across_distinct_images(self):
+        self.check_env()
+        self.data["model_list"][0]["model_name"] = "a-long-custom-model"
+        self.data["model_list"][0]["model_info"]["docker_image"] = "vllm/custom"
+        self.data["model_list"][1]["model_info"].pop("alias")
+        self.data["model_groups"] = {}
+        self.write_config()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            ),
+            patch.object(
+                app.PreflightChecks,
+                "check_image_update",
+                return_value="Image update: registry digest differs",
+            ) as update_check,
+        ):
+            report = self.stack.check_config()
+        self.assertEqual(update_check.call_count, 2)
+        self.assertFalse(report.errors)
+        warnings = [w for w in report.warnings if w.startswith("Image update:")]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("    a-long-custom-model  first", warnings[0])
+        self.assertIn("    model_b              (none)", warnings[1])
+        for warning in warnings:
+            self.assertIn("    Model                Alias", warning)
+
+    def test_check_config_does_not_inspect_images_when_yaml_is_invalid(self):
+        self.check_env()
+        self.config_path.write_text("model_list: [", encoding="utf-8")
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(app, "run_command") as run,
+        ):
+            report = self.stack.check_config()
+        run.assert_not_called()
+        self.assertTrue(any("Invalid LiteLLM YAML" in error for error in report.errors))
+
+    def test_check_config_uses_overrides_and_filters_selected_images(self):
+        self.check_env()
+        for entry in self.data["model_list"]:
+            entry["model_info"]["docker_image"] = "vllm/qwen4"
+        self.write_config()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            ) as run,
+            patch.object(app.PreflightChecks, "check_image_update", return_value=None),
+        ):
+            report = self.stack.check_config()
+            self.assertFalse(report.errors)
+            run.assert_called_once_with(
+                ["docker", "image", "inspect", "vllm/qwen4"], capture=True
+            )
+            run.reset_mock()
+            self.data["model_list"][0]["model_info"].pop("docker_image")
+            self.write_config()
+            report = self.stack.check_config(image_models={"second"})
+            self.assertFalse(report.errors)
+            run.assert_called_once_with(
+                ["docker", "image", "inspect", "vllm/qwen4"], capture=True
+            )
+
+    def test_check_config_reports_image_inspection_error(self):
+        self.check_env()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                app, "run_command", side_effect=FileNotFoundError("docker missing")
+            ),
+        ):
+            report = self.stack.check_config()
+        self.assertTrue(any("docker missing" in error for error in report.errors))
+
+    def test_model_checker_uses_alias_for_image_selection_before_service_changes(self):
+        launcher = SimpleNamespace(APP=None, LLMStack=Mock(return_value=self.stack))
+        report = app.ConfigCheck([], [], ["model_a", "model_b"])
+        for error in ("", "Docker image missing"):
+            report.errors = [error] if error else []
+            with (
+                self.subTest(error=error),
+                patch.object(model_checker, "_load_launcher", return_value=launcher),
+                patch.object(self.stack, "check_config", return_value=report) as check,
+                patch.object(self.stack, "load_models"),
+                patch.object(model_checker, "_missing_files", return_value=None),
+                patch.object(model_checker, "_run_launcher") as run,
+                patch.object(sys, "argv", ["check", "--models", "second", "--preview"]),
+                redirect_stdout(io.StringIO()) as stdout,
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(getattr(model_checker, "_main")(), int(bool(error)))
+                check.assert_called_once_with(image_models={"second"})
+                run.assert_not_called()
+                if error:
+                    self.assertIn(error, stderr.getvalue())
+                else:
+                    self.assertIn("PLAN model_b:", stdout.getvalue())
+                    self.assertNotIn("PLAN model_a:", stdout.getvalue())
+
+    def test_model_checker_validates_install_root_before_loading_launcher(self):
+        with patch.dict(os.environ, {"INSTALL_ROOT": "/opt/harinezumi"}):
+            with self.assertRaisesRegex(
+                app.InstallationPathError, "must end with 'litellm'"
+            ):
+                model_checker._load_launcher()
+
+    def test_status_continues_if_image_is_missing(self):
+        self.check_env()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+            patch.object(
+                self.stack,
+                "_check_config_image",
+                side_effect=partial(app.LLMStack._check_config_image, self.stack),
+            ),
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess([], 1, "", "No such image"),
+            ),
+            patch.object(self.stack, "show_status") as show,
+        ):
+            self.run_command("--status")
+        show.assert_called_once_with(["model_a", "model_b"])
+        self.assertIn("\033[1;31mWARNING: Configuration issues", self.output.getvalue())
+
+    def test_check_config_detects_reasoning_configuration_errors(self):
+        self.check_env()
+        self.data["model_list"][0]["model_info"].update(
+            {"reasoning_parser": "a", "reasoning_config": {"reasoning_parser": "b"}}
+        )
+        self.data["model_list"][1]["model_info"][
+            "reasoning_config"
+        ] = '{"enable_thinking":true}'
+        self.write_config()
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
+            self.run_command("--check-config")
+        self.assertIn("conflicting reasoning parsers", self.output.getvalue())
+        self.assertIn("legacy reasoning flags", self.output.getvalue())
+
+    def test_check_config_reports_invalid_litellm_settings(self):
+        self.check_env()
+        self.data["litellm_settings"] = {"keep_alive": "not-a-number"}
+        self.write_config()
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
+            self.run_command("--check-config")
+        self.assertIn("litellm_settings.keep_alive", self.output.getvalue())
+
+    def test_diagnostic_app_config_accepts_missing_env_for_reporting(self):
+        with patch.dict(os.environ, {}, clear=True):
+            config = app.AppConfig.from_env(diagnostic=True)
+            self.assertEqual(config.litellm_port, 0)
+            self.assertEqual(config.model_root, "")
+            report = app.LLMStack(
+                replace(
+                    config,
+                    env_file=str(self.root / "missing"),
+                    litellm_config=str(self.config_path),
+                )
+            ).check_config()
+        self.assertTrue(any("MODEL_ROOT" in error for error in report.errors))
+        self.assertTrue(
+            any("Cannot read environment file" in error for error in report.errors)
+        )
+
+    def test_check_config_accepts_supplied_example(self):
+        project = Path(__file__).resolve().parent.parent
+        self.stack.config = replace(
+            self.stack.config,
+            env_file=str(project / "config" / "env.example"),
+            litellm_config=str(project / "config" / "config.yaml.example"),
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            report = self.stack.check_config()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.warnings, [])
+
+    def test_status_warns_in_red_and_continues_with_invalid_model(self):
+        self.check_env()
+        self.data["model_list"][0]["model_info"].pop("context_length")
+        self.write_config()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+            patch.object(self.stack, "show_status") as show,
+        ):
+            self.run_command("--status")
+        show.assert_called_once_with(["model_a", "model_b"])
+        text = self.output.getvalue()
+        self.assertIn("\033[1;31mWARNING: Configuration issues detected", text)
+        self.assertIn("--check-config", text)
+        self.assertNotIn("model_info.context_length", text)
+
+    def test_check_config_rejects_malformed_yaml_and_other_options(self):
+        self.check_env()
+        self.config_path.write_text("model_list: [", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
+            self.run_command("--check-config")
+        self.assertIn("Invalid LiteLLM YAML", self.output.getvalue())
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.args("--check-config", "--start")
 
     def test_multiple_positionals_and_intermixed_options(self):
         args = self.args("first", "--start", "second")
@@ -346,6 +980,67 @@ class TestMultiModel(unittest.TestCase):
         stop.assert_not_called()
         self.start.assert_not_called()
 
+    def test_missing_image_prevents_group_recreation_before_stopping(self):
+        self.image_check.side_effect = [None, RuntimeError("missing image")]
+        with (
+            patch.object(self.stack, "_docker_stop_container") as stop,
+            self.assertRaises(SystemExit),
+        ):
+            self.run_command("--group", "rag", "--start", "--recreate")
+        stop.assert_not_called()
+        self.start.assert_not_called()
+        self.assertIn("missing image", self.output.getvalue())
+
+    def test_missing_image_prevents_single_recreation_before_stopping(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=False,
+            reuse_existing=True,
+            recreate=True,
+        )
+        self.image_check.side_effect = RuntimeError("missing image")
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="running"),
+            patch.object(self.stack, "_docker_stop_container") as stop,
+            patch.object(self.stack, "_docker_remove_container") as remove,
+            redirect_stdout(self.output),
+            self.assertRaises(SystemExit),
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        stop.assert_not_called()
+        remove.assert_not_called()
+        self.assertIn("ERROR: missing image", self.output.getvalue())
+
+    def test_missing_model_image_override_reports_pull_without_launching(self):
+        model = self.stack.models["model_a"]
+        model.model_info["docker_image"] = "registry/example:tag"
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+            patch.object(app, "run_command") as run,
+            redirect_stdout(self.output),
+            self.assertRaises(SystemExit),
+        ):
+            run.return_value = subprocess.CompletedProcess(
+                [], 1, "", "Error: No such image: registry/example:tag"
+            )
+            app.LLMStack.start_vllm(self.stack, model, options)
+        run.assert_called_once_with(
+            ["docker", "image", "inspect", "registry/example:tag"], capture=True
+        )
+        self.vram_check.assert_not_called()
+        self.assertIn("\033[1;31mERROR: Docker image", self.output.getvalue())
+        self.assertIn("docker pull registry/example:tag", self.output.getvalue())
+
     def test_recreate_stop_failure_prevents_memory_check_and_launch(self):
         with (
             patch.object(
@@ -545,7 +1240,8 @@ class TestMultiModel(unittest.TestCase):
         self.assertEqual(logs.call_args.args[0], "vllm-model_a-8101")
         self.assertEqual(logs.call_args.kwargs["tail"], "100")
         self.assertIn("sk-test-secret", logs.call_args.kwargs["redact_values"])
-        self.assertIn("not attempted", self.output.getvalue())
+        self.assertIn("has not been loaded.", self.output.getvalue())
+        self.assertIn("not loaded", self.output.getvalue())
         self.assertIn("--stream-log", self.output.getvalue())
 
     def test_failure_logs_exclude_previous_container_runs(self):
@@ -572,6 +1268,45 @@ class TestMultiModel(unittest.TestCase):
         self.assertEqual(error.exception.code, 1)
         self.assertEqual(self.start.call_count, 1)
         self.assertIn("failed", self.output.getvalue())
+
+    def test_batch_launch_errors_stop_later_targets_and_report_summary(self):
+        self.data["model_groups"]["stack"] = ["first", "second", "litellm"]
+        self.write_config()
+        for failure in (RuntimeError("launch failed"), ValueError("invalid setting")):
+            with self.subTest(failure=failure):
+                self.output.seek(0)
+                self.output.truncate()
+                self.start.reset_mock()
+                self.monitor.reset_mock()
+                self.start_litellm.reset_mock()
+                self.start.side_effect = [None, failure]
+                with patch.object(
+                    self.stack,
+                    "_show_startup_failure_logs",
+                    side_effect=RuntimeError("logs unavailable"),
+                ):
+                    with self.assertRaises(SystemExit) as error:
+                        self.run_command("--group", "stack", "--start")
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual(
+                    [call.args[0].name for call in self.start.call_args_list],
+                    ["model_a", "model_b"],
+                )
+                self.assertEqual(self.monitor.call_count, 1)
+                self.start_litellm.assert_not_called()
+                text = self.output.getvalue()
+                self.assertIn(f"ERROR: Startup failed for model_b: {failure}", text)
+                self.assertIn(
+                    "ERROR: Cannot display failure logs: logs unavailable", text
+                )
+                self.assertLess(
+                    text.index("ERROR: Startup failed"),
+                    text.index("=== Startup summary ==="),
+                )
+                summary = text.split("=== Startup summary ===", 1)[1]
+                self.assertRegex(summary, r"first\s+ready\s+port=8101")
+                self.assertRegex(summary, r"second\s+failed\s+port=8102")
+                self.assertRegex(summary, r"LiteLLM\s+not loaded\s+no readiness check")
 
     def test_interrupt_leaves_containers_and_returns_130(self):
         self.monitor.side_effect = KeyboardInterrupt
@@ -1383,6 +2118,714 @@ class TestMultiModel(unittest.TestCase):
                 app.LLMStack.start_vllm(self.stack, model, options)
         vram_check.assert_called_once_with(["model_a"], 0.3, dry_run=True)
 
+    def test_security_warnings_follow_new_and_reused_container_settings(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        for state, configured, actual, expected in (
+            (None, (True, True), (False, False), (True, True)),
+            (None, (False, False), (True, True), (False, False)),
+            ("exited", (False, False), (True, True), (True, True)),
+            ("running", (True, True), (False, False), (False, False)),
+        ):
+            with self.subTest(state=state, configured=configured, actual=actual):
+                model.model_info.update(
+                    privileged=configured[0], trust_remote_code=configured[1]
+                )
+                output = io.StringIO()
+                with (
+                    patch.object(
+                        self.stack, "_docker_container_state", return_value=state
+                    ),
+                    patch.object(
+                        self.stack, "_docker_security_settings", return_value=actual
+                    ),
+                    patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+                    redirect_stdout(output),
+                ):
+                    app.LLMStack.start_vllm(self.stack, model, options)
+                self.assertEqual(
+                    "uses Docker --privileged" in output.getvalue(), expected[0]
+                )
+                self.assertEqual(
+                    "enables trust_remote_code" in output.getvalue(), expected[1]
+                )
+
+    def test_required_setting_blocks_untrusted_start_and_allows_explicit_opt_in(self):
+        model = self.stack.models["model_a"]
+        model.model_info.update(
+            trust_remote_code=False,
+            required_settings={
+                "trust_remote_code": {
+                    "value": True,
+                }
+            },
+        )
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        with (
+            redirect_stdout(self.output),
+            self.assertRaises(SystemExit) as error,
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn(
+            "model_info.trust_remote_code must be true", self.output.getvalue()
+        )
+        self.assertIn("Review the model code", self.output.getvalue())
+        self.stack._build_vllm_command.assert_not_called()
+
+        model.model_info["trust_remote_code"] = True
+        self.output.seek(0)
+        self.output.truncate(0)
+        with (
+            patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+            redirect_stdout(self.output),
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.assertIn("enables trust_remote_code", self.output.getvalue())
+        self.assertNotIn("ERROR:", self.output.getvalue())
+
+    def test_batch_checks_requirements_only_for_selected_models(self):
+        self.data["model_groups"]["only_second"] = ["model_b"]
+        self.data["model_list"][0]["model_info"]["required_settings"] = {
+            "trust_remote_code": {
+                "value": True,
+                "message": "Review the model code before enabling remote code.",
+            }
+        }
+        self.write_config()
+
+        self.run_command("--group", "only_second", "--start", "--dry-run")
+        self.start.assert_called_once()
+
+        self.start.reset_mock()
+        self.output.seek(0)
+        self.output.truncate(0)
+        with self.assertRaises(SystemExit) as error:
+            self.run_command("--group", "rag", "--start", "--dry-run")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn(
+            "model_info.trust_remote_code must be true", self.output.getvalue()
+        )
+        self.start.assert_not_called()
+
+    def test_reuse_blocks_critical_setting_mismatches(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        for state, configured, actual, required in (
+            ("exited", False, True, None),
+            ("running", False, True, None),
+            ("exited", False, True, True),
+            ("exited", True, False, True),
+            ("exited", None, True, False),
+        ):
+            with self.subTest(
+                state=state, configured=configured, actual=actual, required=required
+            ):
+                model.model_info.pop("trust_remote_code", None)
+                model.model_info.pop("required_settings", None)
+                if configured is not None:
+                    model.model_info["trust_remote_code"] = configured
+                if required is not None:
+                    model.model_info["required_settings"] = {
+                        "trust_remote_code": {
+                            "value": required,
+                            "message": "Review remote code.",
+                        }
+                    }
+                command = ["hls-request-logging"]
+                if actual:
+                    command.append("--trust-remote-code")
+                docker_data: dict[str, Any] = {
+                    "HostConfig": {},
+                    "Config": {"Cmd": command},
+                }
+                output = io.StringIO()
+                with (
+                    patch.object(
+                        self.stack, "_docker_container_state", return_value=state
+                    ),
+                    patch.object(
+                        self.stack,
+                        "_compare_reused_model_settings",
+                        side_effect=partial(
+                            app.LLMStack._compare_reused_model_settings, self.stack
+                        ),
+                    ),
+                    patch.object(
+                        app,
+                        "run_command",
+                        return_value=subprocess.CompletedProcess(
+                            [], 0, json.dumps(docker_data), ""
+                        ),
+                    ),
+                    patch.object(self.stack, "_docker_start_container") as start,
+                    patch.object(self.stack, "_docker_stop_container") as stop,
+                    redirect_stdout(output),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    app.LLMStack.start_vllm(self.stack, model, options)
+                self.assertEqual(error.exception.code, 1)
+                self.assertRegex(
+                    output.getvalue(),
+                    rf"trust_remote_code\s+{configured if configured is not None else False}\s+{actual}",
+                )
+                self.assertIn("ERROR: Cannot reuse container", output.getvalue())
+                self.assertIn(
+                    "\nReview the configuration.\n"
+                    "*** Assess the risks and recreate the container if appropriate. ***\n",
+                    output.getvalue(),
+                )
+                start.assert_not_called()
+                stop.assert_not_called()
+
+    def test_reuse_failure_risk_advice_is_bright_red(self):
+        model = self.stack.models["model_a"]
+        model.model_info["trust_remote_code"] = False
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {"TERM": "xterm", "HLS_FAILURE_COLOR": "magenta"},
+                clear=True,
+            ),
+            patch.object(output, "isatty", return_value=True),
+            patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(
+                self.stack,
+                "_compare_reused_model_settings",
+                side_effect=partial(
+                    app.LLMStack._compare_reused_model_settings, self.stack
+                ),
+            ),
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [],
+                    0,
+                    json.dumps(
+                        {
+                            "HostConfig": {},
+                            "Config": {
+                                "Cmd": ["hls-request-logging", "--trust-remote-code"]
+                            },
+                        }
+                    ),
+                    "",
+                ),
+            ),
+            redirect_stdout(output),
+            self.assertRaises(SystemExit),
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.assertRegex(output.getvalue(), r"trust_remote_code\s+False\s+True")
+        self.assertIn(
+            "\n\033[0;91mReview the configuration.\033[0m\n\033[0;91m"
+            "*** Assess the risks and recreate the container if appropriate. ***\033[0m\n",
+            output.getvalue(),
+        )
+
+    def test_reuse_requires_verifiable_critical_settings(self):
+        model = self.stack.models["model_a"]
+        model.model_info["trust_remote_code"] = False
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        for result in (
+            subprocess.CompletedProcess([], 1, "", "inspection failed"),
+            subprocess.CompletedProcess(
+                [],
+                0,
+                json.dumps(
+                    {
+                        "HostConfig": {},
+                        "Config": {
+                            "Cmd": [
+                                "hls-request-logging",
+                                "--trust-remote-code",
+                                "--trust-remote-code",
+                            ]
+                        },
+                    }
+                ),
+                "",
+            ),
+        ):
+            with (
+                self.subTest(result=result),
+                patch.object(
+                    self.stack, "_docker_container_state", return_value="exited"
+                ),
+                patch.object(
+                    self.stack,
+                    "_compare_reused_model_settings",
+                    side_effect=partial(
+                        app.LLMStack._compare_reused_model_settings, self.stack
+                    ),
+                ),
+                patch.object(app, "run_command", return_value=result),
+                patch.object(self.stack, "_docker_start_container") as start,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit),
+            ):
+                app.LLMStack.start_vllm(self.stack, model, options)
+            self.assertIn("ERROR:", output.getvalue())
+            start.assert_not_called()
+
+    def test_reuse_allows_matching_required_setting(self):
+        model = self.stack.models["model_a"]
+        model.model_info.update(
+            trust_remote_code=True,
+            required_settings={
+                "trust_remote_code": {
+                    "value": True,
+                    "message": "Review remote code.",
+                }
+            },
+        )
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=False,
+        )
+        docker_data: dict[str, Any] = {
+            "HostConfig": {},
+            "Config": {"Cmd": ["hls-request-logging", "--trust-remote-code"]},
+        }
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(
+                self.stack,
+                "_compare_reused_model_settings",
+                side_effect=partial(
+                    app.LLMStack._compare_reused_model_settings, self.stack
+                ),
+            ),
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(docker_data), ""
+                ),
+            ),
+            patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+            patch.object(self.stack, "_docker_start_container") as start,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.assertNotIn("ERROR:", output.getvalue())
+        start.assert_called_once()
+
+    def test_explicit_recreation_does_not_reuse_critical_settings(self):
+        model = self.stack.models["model_a"]
+        model.model_info.update(
+            trust_remote_code=True,
+            required_settings={
+                "trust_remote_code": {
+                    "value": True,
+                    "message": "Review remote code.",
+                }
+            },
+        )
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True,
+            reuse_existing=True,
+            recreate=True,
+        )
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+            patch.object(self.stack, "_docker_remove_container") as remove,
+            redirect_stdout(io.StringIO()),
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.stack._compare_reused_model_settings.assert_not_called()
+        remove.assert_called_once()
+
+    def test_reused_container_security_inspection_and_failure(self):
+        for output, expected in (
+            ('true ["hls-request-logging","on","--trust-remote-code"]', (True, True)),
+            ('false ["hls-request-logging","off"]', (False, False)),
+        ):
+            with (
+                self.subTest(output=output),
+                patch.object(
+                    app,
+                    "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, output, ""),
+                ),
+            ):
+                self.assertEqual(
+                    app.LLMStack._docker_security_settings(self.stack, "example"),
+                    expected,
+                )
+        with (
+            patch.object(
+                self.stack,
+                "_docker_security_settings",
+                side_effect=RuntimeError("inspection failed"),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.stack._warn_model_security_settings(
+                self.stack.models["model_a"], "example", reuse=True
+            )
+        self.assertIn("Cannot determine security settings", output.getvalue())
+
+    def test_reused_model_settings_compare_docker_configuration(self):
+        model = self.stack.models["model_a"]
+        model.model_info = {
+            "privileged": False,
+            "trust_remote_code": False,
+            "model_dir": "model_a",
+            "context_length": 1024,
+            "gpu_memory_utilization": 0.3,
+            "max_num_seqs": 2,
+            "ipc": "host",
+            "engine_ready_timeout_s": 300,
+            "compilation_config": {"mode": 1},
+            "alias": "first",
+            "custom_metadata": "private-value",
+        }
+        docker_data: dict[str, Any] = {
+            "HostConfig": {"Privileged": False, "IpcMode": "host"},
+            "Config": {
+                "Env": ["VLLM_ENGINE_READY_TIMEOUT_S=300"],
+                "Cmd": [
+                    "hls-request-logging",
+                    "off",
+                    "python3",
+                    "-m",
+                    "vllm.entrypoints.openai.api_server",
+                    "--model",
+                    "/models/model_a",
+                    "--max-model-len",
+                    "1024",
+                    "--gpu-memory-utilization",
+                    "0.30",
+                    "--max-num-seqs",
+                    "2",
+                    "--compilation-config",
+                    '{"mode": 1}',
+                    "--api-key",
+                    "private-api-key",
+                ],
+            },
+        }
+        for different in (False, True):
+            docker_data["HostConfig"]["Privileged"] = different
+            docker_data["Config"]["Cmd"][12] = "3" if different else "2"
+            for no_color in (False, True):
+                environment = {"TERM": "xterm"}
+                if no_color:
+                    environment["NO_COLOR"] = ""
+                output = io.StringIO()
+                with (
+                    self.subTest(different=different, no_color=no_color),
+                    patch.dict(os.environ, environment, clear=True),
+                    patch.object(output, "isatty", return_value=True),
+                    patch.object(
+                        app,
+                        "run_command",
+                        return_value=subprocess.CompletedProcess(
+                            [], 0, json.dumps(docker_data), ""
+                        ),
+                    ),
+                    redirect_stdout(output),
+                ):
+                    app.LLMStack._compare_reused_model_settings(
+                        self.stack, model, "example"
+                    )
+                text = output.getvalue()
+                warning = (
+                    "WARNING: Container settings differ from config: "
+                    "privileged, max_num_seqs"
+                )
+                self.assertEqual(warning in text, different)
+                if different:
+                    self.assertEqual("\033[33m" + warning in text, not no_color)
+                self.assertNotIn("alias", text)
+                self.assertNotIn("custom_metadata", text)
+                self.assertNotIn("context_length", text)
+                self.assertNotIn("compilation_config", text)
+                if different:
+                    self.assertIn("Setting", text)
+                    self.assertIn("Config", text)
+                    self.assertIn("Container", text)
+                    self.assertRegex(text, r"privileged\s+False\s+True")
+                    self.assertRegex(text, r"max_num_seqs\s+2\s+3")
+                    self.assertNotIn("No differences detected", text)
+                    self.assertIn(
+                        "harinezumigel-llm-stack model_a --start --recreate", text
+                    )
+                    self.assertNotIn("First set rebuild: true", text)
+                else:
+                    message = (
+                        "No differences detected between configured settings and "
+                        "Docker container configuration."
+                    )
+                    self.assertIn(message, text)
+                    self.assertEqual("\033[32m" + message in text, not no_color)
+                    self.assertNotIn("--start --recreate", text)
+                self.assertNotIn("private-api-key", text)
+                self.assertNotIn("private-value", text)
+
+    def test_reused_model_settings_show_speculation_and_load_format_differences(self):
+        model = self.stack.models["model_a"]
+        model.name = "model with spaces"
+        model.allow_rebuild = False
+        model.model_info = {
+            "load_format": "instanttensor",
+            "speculative_config": {
+                "method": "ngram",
+                "num_speculative_tokens": 5,
+            },
+            "attention_config": {"secret": "private-config"},
+        }
+        docker_data: dict[str, Any] = {
+            "HostConfig": {},
+            "Config": {
+                "Cmd": [
+                    "hls-request-logging",
+                    "--speculative-config",
+                    '{"method":"ngram","num_speculative_tokens":3}',
+                    "--attention-config",
+                    '{"secret":"private-container"}',
+                ]
+            },
+        }
+        output = io.StringIO()
+        with (
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(docker_data), ""
+                ),
+            ),
+            redirect_stdout(output),
+        ):
+            app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+        text = output.getvalue()
+        self.assertRegex(text, r"load_format\s+instanttensor\s+not passed")
+        self.assertRegex(
+            text,
+            r'speculative_config\s+{"method":"ngram","num_speculative_tokens":5}'
+            r'\s+{"method":"ngram","num_speculative_tokens":3}',
+        )
+        self.assertRegex(text, r"attention_config\s+<not displayed>\s+<not displayed>")
+        self.assertNotIn("private-config", text)
+        self.assertNotIn("private-container", text)
+        self.assertIn("First set rebuild: true at the model entry level", text)
+        self.assertIn("'model with spaces' --start --recreate", text)
+
+    def test_reused_model_settings_warn_when_a_comparison_is_unknown(self):
+        model = self.stack.models["model_a"]
+        model.model_info = {"load_format": "instanttensor", "alias": "first"}
+        docker_data: dict[str, Any] = {
+            "HostConfig": {},
+            "Config": {"Cmd": ["hls-request-logging", "--load-format"]},
+        }
+        output = io.StringIO()
+        with (
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(docker_data), ""
+                ),
+            ),
+            redirect_stdout(output),
+        ):
+            app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+        self.assertIn(
+            "WARNING: Cannot compare container settings: load_format", output.getvalue()
+        )
+        self.assertNotIn("alias", output.getvalue())
+        self.assertNotIn("Setting", output.getvalue())
+        self.assertNotIn("No differences detected", output.getvalue())
+
+    def test_model_comparison_inspection_failure_is_explicit(self):
+        output = io.StringIO()
+        with (
+            patch.object(
+                app,
+                "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [], 1, "", "inspection failed"
+                ),
+            ),
+            redirect_stdout(output),
+        ):
+            app.LLMStack._compare_reused_model_settings(
+                self.stack, self.stack.models["model_a"], "example"
+            )
+        self.assertIn("WARNING: Cannot compare model settings", output.getvalue())
+        self.assertNotIn("model_dir", output.getvalue())
+        self.assertNotIn("No differences detected", output.getvalue())
+
+    def test_security_warnings_are_yellow_on_terminal_and_plain_without_color(self):
+        model = self.stack.models["model_a"]
+        model.model_info.update(privileged=True, trust_remote_code=True)
+        for color, no_color, expected in (
+            ("yellow", False, "\033[33m"),
+            ("bright-yellow", False, "\033[93m"),
+            ("yellow", True, ""),
+        ):
+            output = io.StringIO()
+            environment = {
+                "TERM": "xterm",
+                "HLS_WARNING_COLOR": color,
+                "HLS_FAILURE_COLOR": "magenta",
+            }
+            if no_color:
+                environment["NO_COLOR"] = ""
+            with (
+                self.subTest(color=color, no_color=no_color),
+                patch.dict(os.environ, environment, clear=True),
+                patch.object(output, "isatty", return_value=True),
+                redirect_stdout(output),
+            ):
+                self.stack._warn_model_security_settings(model, "example", reuse=False)
+            if no_color:
+                self.assertNotIn("\033[", output.getvalue())
+                self.assertIn(
+                    "granting broad host access.\n*** Assess the risks ***",
+                    output.getvalue(),
+                )
+                self.assertIn(
+                    "allowing model-provided code to execute.\n"
+                    "*** Assess the risks ***",
+                    output.getvalue(),
+                )
+            else:
+                self.assertEqual(output.getvalue().count(expected), 2)
+                self.assertIn(
+                    "granting broad host access.\033[0m\n"
+                    "\033[0;91m*** Assess the risks ***\033[0m",
+                    output.getvalue(),
+                )
+                self.assertIn(
+                    "allowing model-provided code to execute.\033[0m\n"
+                    "\033[0;91m*** Assess the risks ***\033[0m",
+                    output.getvalue(),
+                )
+
+    def test_local_settings_script_displays_risk_warning_in_bright_red(self):
+        config = self.root / "config" / "config.yaml"
+        config.parent.mkdir()
+        config.write_text(
+            "model_list:\n"
+            "  - model_name: qwen4-35b-a3b-fp8\n"
+            "    model_info:\n"
+            "      trust_remote_code: false\n",
+            encoding="utf-8",
+        )
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(output, "isatty", return_value=True),
+            redirect_stdout(output),
+        ):
+            fix_settings.enable_qwen4_remote_code(config)
+        self.assertIn(
+            "WARNING: Qwen4 runs checkpoint-provided code.\n"
+            "\033[0;91m*** Assess the risks ***\033[0m\n",
+            output.getvalue(),
+        )
+
+    def test_batch_start_checks_shared_image_update_once(self):
+        with (
+            patch.object(
+                self.stack.preflight_checks,
+                "check_image_update",
+                return_value="Image update: registry digest differs",
+            ) as update_check,
+            patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+            redirect_stdout(self.output),
+        ):
+            for model in self.stack.models.values():
+                options = app.StartOptions(
+                    port=model.api_base_port,
+                    runtime=self.stack._resolve_runtime_settings(model),
+                    dry_run=True,
+                    reuse_existing=True,
+                    recreate=False,
+                )
+                app.LLMStack.start_vllm(self.stack, model, options)
+        update_check.assert_called_once_with()
+        app.PreflightChecks.check_newer_image_tags.assert_called_once_with()
+        self.assertEqual(self.output.getvalue().count("WARNING: Image update:"), 1)
+
+    def test_start_image_update_warning_is_brief_with_or_without_recreate(self):
+        model = self.stack.models["model_a"]
+        for recreate in (False, True):
+            with self.subTest(recreate=recreate):
+                self.stack._startup_image_updates_checked.clear()
+                self.output.seek(0)
+                self.output.truncate()
+                options = app.StartOptions(
+                    port=8101,
+                    runtime=self.stack._resolve_runtime_settings(model),
+                    dry_run=True,
+                    reuse_existing=True,
+                    recreate=recreate,
+                )
+                with (
+                    patch.object(
+                        self.stack.preflight_checks,
+                        "check_image_update",
+                        return_value=None,
+                    ),
+                    patch.object(
+                        self.stack.preflight_checks,
+                        "check_newer_image_tags",
+                        return_value="Image update: Newer tags for example:\n"
+                        "  LATEST  test  docker pull example:test",
+                    ),
+                    patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+                    redirect_stdout(self.output),
+                ):
+                    app.LLMStack.start_vllm(self.stack, model, options)
+                text = self.output.getvalue()
+                self.assertIn("Newer images are available", text)
+                self.assertIn("--check-config for details", text)
+                self.assertIn("compatibility is not verified", text)
+                self.assertNotIn("docker pull example:test", text)
+
     def test_new_and_stopped_backends_share_preflight_before_launch(self):
         model = self.stack.models["model_a"]
         for state in (None, "exited"):
@@ -1547,6 +2990,76 @@ class TestMultiModel(unittest.TestCase):
                     "override_generation_config", None
                 )
 
+    def test_model_info_validation_rejects_invalid_values_during_load(self):
+        invalid_fields: list[tuple[str, Any]] = [
+            ("context_length", True),
+            ("max_input_tokens", "768"),
+            ("gpu_memory_utilization", float("nan")),
+            ("max_num_seqs", "bad"),
+            ("max_num_batched_tokens", 0),
+            ("max_tokens", -1),
+            ("input_cost_per_token", -0.1),
+            ("privileged", "perhaps"),
+            ("trust_remote_code", []),
+            ("docker_image", None),
+            ("model_dir", 42),
+            ("alias", []),
+            ("attention_config", "[]"),
+            ("speculative_config", {"value": float("inf")}),
+            ("custom_metadata", {"invalid": float("nan")}),
+        ]
+        info = self.data["model_list"][0]["model_info"]
+        original = dict(info)
+        for field, value in invalid_fields:
+            with self.subTest(field=field, value=value):
+                info.clear()
+                info.update(original)
+                info[field] = value
+                self.write_config()
+                output = io.StringIO()
+                with redirect_stdout(output), self.assertRaises(SystemExit):
+                    self.stack.load_models()
+                self.assertIn("model_a", output.getvalue())
+                self.assertIn(f"model_info.{field}", output.getvalue())
+
+    def test_model_info_validation_accepts_custom_metadata_and_boolean_strings(self):
+        info = self.data["model_list"][0]["model_info"]
+        info.update(
+            {
+                "custom_metadata": {"enabled": True, "values": [1, None]},
+                "privileged": "false",
+                "attention_config": '{"backend":"AUTO"}',
+                "quantization": None,
+                "max_model_len": None,
+            }
+        )
+        self.write_config()
+        self.stack.load_models()
+        model = self.stack.models["model_a"]
+        command = app.LLMStack._build_vllm_command(
+            self.stack,
+            model,
+            self.root / model.name,
+            8101,
+            self.stack._resolve_runtime_settings(model),
+        )
+        self.assertNotIn("--privileged", command)
+        self.assertEqual(command[command.index("--max-model-len") + 1], "1024")
+        self.assertEqual(
+            command[command.index("--attention-config") + 1], '{"backend":"AUTO"}'
+        )
+        self.assertEqual(model.model_info["custom_metadata"]["values"], [1, None])
+
+    def test_model_info_validation_rejects_recursive_yaml_metadata(self):
+        recursive: dict[str, Any] = {}
+        recursive["self"] = recursive
+        self.data["model_list"][0]["model_info"]["custom_metadata"] = recursive
+        self.write_config()
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit):
+            self.stack.load_models()
+        self.assertIn("model_info.custom_metadata", output.getvalue())
+
     def test_duplicate_defaults_rejected_before_start_and_dry_run(self):
         for proxy_value in (0.0, 0.7, None):
             for dry_run in (False, True):
@@ -1633,6 +3146,91 @@ class TestMultiModel(unittest.TestCase):
                 self.assertNotIn("(model default)", text)
                 self.assertNotIn("(model-spec)", text)
 
+    def test_startup_summary_distinguishes_configured_and_omitted_options(self):
+        model = self.stack.models["model_a"]
+        model.model_info.update(
+            enable_prefix_caching=False,
+            enable_chunked_prefill=False,
+            reasoning_config={"reasoning_parser": "qwen4"},
+        )
+        runtime = self.stack._resolve_runtime_settings(model)
+        command = app.LLMStack._build_vllm_command(
+            self.stack, model, self.root / model.name, 8101, runtime
+        )
+        with redirect_stdout(io.StringIO()) as output:
+            self.stack._print_vllm_start_summary(
+                model, self.root / model.name, 8101, runtime, command
+            )
+        summary = output.getvalue()
+        self.assertIn(
+            "Trust remote code:         False (vLLM default; --trust-remote-code not passed)",
+            summary,
+        )
+        self.assertIn(
+            "Docker privileged:         False (Docker default; --privileged not passed)",
+            summary,
+        )
+        self.assertIn(
+            "Enable prefix caching:     False (configured; flag not passed, vLLM default applies)",
+            summary,
+        )
+        self.assertIn("Chunked prefill:           False (configured)", summary)
+        self.assertIn("Data type:                 auto (launcher default)", summary)
+        self.assertIn("Generation config:         vllm (launcher default)", summary)
+        self.assertIn(
+            "Reasoning parser:          qwen4 (configured in reasoning_config)", summary
+        )
+
+    def test_security_lines_and_recreation_notice_are_yellow(self):
+        model = self.stack.models["model_a"]
+        runtime = self.stack._resolve_runtime_settings(model)
+        for privileged, remote_code in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            model.model_info.update(
+                privileged=privileged, trust_remote_code=remote_code
+            )
+            command = app.LLMStack._build_vllm_command(
+                self.stack, model, self.root / model.name, 8101, runtime
+            )
+            for no_color in (False, True):
+                environment = {"TERM": "xterm"}
+                if no_color:
+                    environment["NO_COLOR"] = ""
+                output = io.StringIO()
+                with (
+                    self.subTest(
+                        privileged=privileged,
+                        remote_code=remote_code,
+                        no_color=no_color,
+                    ),
+                    patch.dict(os.environ, environment, clear=True),
+                    patch.object(output, "isatty", return_value=True),
+                    redirect_stdout(output),
+                ):
+                    self.stack._print_vllm_start_summary(
+                        model, self.root / model.name, 8101, runtime, command
+                    )
+                text = output.getvalue()
+                yellow = "\033[33m"
+                for label, enabled in (
+                    ("Docker privileged:", privileged),
+                    ("Trust remote code:", remote_code),
+                ):
+                    line = f"{label}         True (configured)"
+                    self.assertEqual(
+                        yellow + line + "\033[0m" in text, enabled and not no_color
+                    )
+                    self.assertEqual(yellow + label in text, enabled and not no_color)
+                warning = "WARNING: Existing containers retain their original settings"
+                self.assertIn(warning, text)
+                self.assertEqual(yellow + warning in text, not no_color)
+                self.assertLess(text.index(warning), text.index("Docker privileged:"))
+                self.assertLess(text.index(warning), text.index("Trust remote code:"))
+
     def test_empty_generation_overrides_are_forwarded(self):
         model = self.stack.models["model_a"]
         model.model_info["override_generation_config"] = {}
@@ -1684,6 +3282,7 @@ class TestMultiModel(unittest.TestCase):
             },
             "qwen3.8-27B": {"temperature": 0.2, "top_p": 0.95},
             "qwen3-coder-30b-a3b-instruct": {"temperature": 0.2, "top_p": 0.95},
+            "qwen4-35b-a3b-fp8": {},
         }
         sampling_keys = {
             "temperature",
@@ -1697,6 +3296,13 @@ class TestMultiModel(unittest.TestCase):
             with self.subTest(model=entry["model_name"]):
                 self.assertEqual(entry["litellm_params"]["num_retries"], 0)
                 info = entry["model_info"]
+                if entry["model_name"] == "qwen4-35b-a3b-fp8":
+                    self.assertEqual(info["generation_config"], "auto")
+                    self.assertNotIn("override_generation_config", info)
+                    self.assertFalse(
+                        sampling_keys.intersection(entry["litellm_params"])
+                    )
+                    continue
                 if info.get("mode") in ("embedding", "rerank"):
                     self.assertEqual(expected[entry["model_name"]], {})
                     self.assertNotIn("override_generation_config", info)
@@ -1771,7 +3377,7 @@ class TestMultiModel(unittest.TestCase):
                         "qwen2_5_7b_instruct",
                     ],
                     ["bge-m3", "bge-reranker-v2-m3"],
-                    0.87,
+                    0.77,
                 ),
                 (
                     "rag_old",
@@ -1780,7 +3386,7 @@ class TestMultiModel(unittest.TestCase):
                         "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
                         "Snowflake/snowflake-arctic-embed-l-v2.0",
                     ],
-                    0.79,
+                    0.675,
                 ),
             ):
                 with self.subTest(group=group):
@@ -2122,6 +3728,22 @@ class TestHealthProbe(unittest.TestCase):
 
 
 class TestTerminalOutput(unittest.TestCase):
+    def test_configured_model_alias_is_styled(self):
+        line = "  - bge-m3 (alias: bge-m3) [temperature=0.7]"
+        with patch.dict(
+            "os.environ",
+            {"TERM": "xterm", "HLS_HEADING_COLOR": "magenta"},
+            clear=True,
+        ):
+            with patch.object(sys.stdout, "isatty", return_value=True):
+                styled = hls_terminal.style_status_line(line)
+
+        self.assertEqual(
+            styled,
+            "\033[1;35m  - bge-m3 (alias:\033[0m "
+            "\033[1;35mbge-m3)\033[0m [temperature=0.7]",
+        )
+
     def test_lifecycle_colors_preserve_plain_text(self):
         import re
 
@@ -2129,12 +3751,15 @@ class TestTerminalOutput(unittest.TestCase):
             ("=== [1/3] Starting mistral ===", "\033[1m"),
             ("READY: mistral - port 8001", "\033[32m"),
             ("ERROR: startup failed", "\033[1;31m"),
-            ("WARNING: memory pressure", "\033[1;33m"),
+            ("WARNING: memory pressure", "\033[33m"),
+            ("Affected models:", "\033[36m"),
+            ("New image creation date unavailable: no metadata", "\033[36m"),
             ("GPU VRAM preflight passed for model 'a'.", "\033[32m"),
             ("Shared system memory preflight (dry-run) passed.", "\033[32m"),
             ("ERROR: Insufficient Shared system memory for model 'a'.", "\033[1;31m"),
             ("NVIDIA pre-run compatibility check (dry-run) passed.", "\033[32m"),
             ("NVIDIA pre-run compatibility check failed.", "\033[1;31m"),
+            ("Docker image: example/model:latest", "\033[36m"),
             ("mistral                  ready            port=8001", "\033[32m"),
             (
                 "litellm                  started          no readiness check",
@@ -2160,6 +3785,10 @@ class TestTerminalOutput(unittest.TestCase):
                 self.assertEqual(
                     hls_terminal.style_status_line("READY: model"), "READY: model"
                 )
+                self.assertEqual(
+                    hls_terminal.style_status_line("Affected models:"),
+                    "Affected models:",
+                )
 
     def test_outcome_colors_are_configurable_without_changing_accents(self):
         with (
@@ -2183,7 +3812,7 @@ class TestTerminalOutput(unittest.TestCase):
                 "\033[36m", hls_terminal.terminal_style("command", accent=True)
             )
             self.assertIn(
-                "\033[1;33m", hls_terminal.style_status_line("WARNING: caution")
+                "\033[33m", hls_terminal.style_status_line("WARNING: caution")
             )
 
     def test_invalid_outcome_color_is_reported(self):
@@ -2197,6 +3826,37 @@ class TestTerminalOutput(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "HLS_SUCCESS_COLOR must be one of"),
         ):
             hls_terminal.style_status_line("READY: model")
+
+    def test_orange_is_available_for_configured_colors(self):
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TERM": "xterm",
+                    "HLS_SUCCESS_COLOR": "orange",
+                    "HLS_FAILURE_COLOR": "orange",
+                    "HLS_WARNING_COLOR": "orange",
+                    "HLS_ACCENT_COLOR": "orange",
+                    "HLS_HEADING_COLOR": "orange",
+                },
+                clear=True,
+            ),
+            patch.object(output, "isatty", return_value=True),
+            redirect_stdout(output),
+        ):
+            hls_terminal.terminal_print("WARNING: caution")
+            for code in ("31", "32", "33", "36"):
+                with self.subTest(code=code):
+                    self.assertEqual(
+                        hls_terminal.terminal_style("text", code=code),
+                        "\033[38;5;208mtext\033[0m",
+                    )
+            self.assertEqual(
+                hls_terminal.terminal_style("text", code="1"),
+                "\033[1;38;5;208mtext\033[0m",
+            )
+        self.assertEqual(output.getvalue(), "\033[38;5;208mWARNING: caution\033[0m\n")
 
     def test_warning_accent_and_heading_colors_are_configurable(self):
         with (
@@ -2213,7 +3873,11 @@ class TestTerminalOutput(unittest.TestCase):
             patch.object(sys.stdout, "isatty", return_value=True),
         ):
             self.assertIn(
-                "\033[1;93m", hls_terminal.style_status_line("WARNING: caution")
+                "\033[93m", hls_terminal.style_status_line("WARNING: caution")
+            )
+            self.assertIn(
+                "\033[93m",
+                hls_terminal.style_status_line("WARNING: Image update: caution"),
             )
             self.assertIn(
                 "\033[34m", hls_terminal.terminal_style("command", accent=True)
@@ -2227,6 +3891,10 @@ class TestTerminalOutput(unittest.TestCase):
             self.assertIn(
                 "\033[1;37m", hls_terminal.style_status_line("Model directory: /models")
             )
+            self.assertIn(
+                "\033[1;37m",
+                hls_terminal.style_status_line("vLLM max model length: auto"),
+            )
 
     def test_print_to_explicit_file_is_plain(self):
         stream = io.StringIO()
@@ -2234,6 +3902,35 @@ class TestTerminalOutput(unittest.TestCase):
             with patch.object(sys.stdout, "isatty", return_value=True):
                 hls_terminal.terminal_print("ERROR: failed", file=stream)
         self.assertEqual(stream.getvalue(), "ERROR: failed\n")
+
+    def test_stderr_errors_use_stderr_terminal_capability(self):
+        for tty, no_color, colored in (
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
+        ):
+            with self.subTest(tty=tty, no_color=no_color):
+                stream = io.StringIO()
+                environment = {"TERM": "xterm"}
+                if no_color:
+                    environment["NO_COLOR"] = ""
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    redirect_stderr(stream),
+                    patch.object(stream, "isatty", return_value=tty),
+                    patch.object(sys.stdout, "isatty", return_value=False),
+                ):
+                    hls_terminal.terminal_print("ERROR: invalid path", file=sys.stderr)
+                    hls_terminal.terminal_print(
+                        "FAIL model: unavailable", file=sys.stderr
+                    )
+                expected = (
+                    "\033[1;31mERROR: invalid path\033[0m\n"
+                    "\033[1;31mFAIL model: unavailable\033[0m\n"
+                    if colored
+                    else "ERROR: invalid path\nFAIL model: unavailable\n"
+                )
+                self.assertEqual(stream.getvalue(), expected)
 
 
 if __name__ == "__main__":

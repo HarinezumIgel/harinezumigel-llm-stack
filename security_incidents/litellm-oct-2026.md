@@ -5,6 +5,14 @@ See:
 - [Upstream advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 - [Upstream investigation](https://docs.litellm.ai/blog/security-incident-oct-21-2026-attack-chain)
 
+### Current installer pins
+
+The installer currently pins LiteLLM **1.108.28 LTS**, Prisma **0.15.0**, and
+pip-installed PyYAML **6.0.3**. Their wheel artifacts are SHA-256 verified.
+Other proxy dependencies are resolved by pip rather than locked as a complete
+dependency set. The 1.106.2 pin described below was the initial incident
+response, not the current installer pin. See [installation details](../INSTALL.md).
+
 Upstream's [October incident advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 identifies **1.107.0** as compromised on **both PyPI and official Docker
 registries**. The [canonical investigation](https://docs.litellm.ai/blog/security-incident-oct-21-2026-attack-chain)
@@ -63,7 +71,7 @@ Preserve logs before cleanup and redact secrets before sharing them.
 
 ### Install logs
 
-`install.sh` writes install logs to `install_logs/` in the checkout and to
+`setup.py` writes install logs to `install_logs/` in the checkout and to
 `/opt/litellm/install_logs/`.
 
 ### Installation and runtime protections
@@ -77,8 +85,9 @@ are maintained in [hls_litellm_security.py](../src/hls_litellm_security.py);
 new releases require an explicit reviewed update.
 
 Prisma **0.15.0** and PyYAML **6.0.3** are explicitly version- and
-hash-pinned in the shared `prisma_requirements` and `pyyaml_requirements`
-definitions in [install.sh](../install.sh). LiteLLM 1.106.2 declares
+hash-pinned in [installer-prisma-requirements.txt](../config/installer-prisma-requirements.txt)
+and [installer-pyyaml-requirements.txt](../config/installer-pyyaml-requirements.txt).
+LiteLLM 1.106.2 declares
 `prisma>=0.11.0,<1.0`; this project selects Prisma 0.15.0 within that
 compatibility range and pins its wheel hash. The PyYAML hashes cover all
 non-yanked PyPI wheels; Prisma currently has one universal wheel.
@@ -132,7 +141,7 @@ These audit features were introduced after the October 2026 compromise and
 may therefore be unavailable in deployments created with earlier releases.
 
 Where available, shell history may provide additional timeline evidence.
-Commands invoking `install.sh`, `pip install litellm`, container image pulls,
+Commands invoking `setup.py`, `pip install litellm`, container image pulls,
 or other LiteLLM installation and startup actions may help establish whether
 an affected version could have been installed, updated, or executed during
 the relevant time period.

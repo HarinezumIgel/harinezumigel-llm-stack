@@ -1,0 +1,2 @@
+prisma==0.15.0 \
+    --hash=sha256:de949cc94d3d91243615f22ff64490aa6e2d7cb81aabffce53d92bd3977c09a4
