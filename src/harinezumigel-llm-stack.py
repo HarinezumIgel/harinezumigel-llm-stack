@@ -149,13 +149,14 @@ from hls_model_validation import (
     required_setting_errors,
 )
 from hls_terminal import (
+    print_banner,
     RISK_RECREATE_WARNING,
     RISK_WARNING,
     terminal_style,
     terminal_print as print,
 )
 
-__version__ = "1.6.0/141 12/07/2026"
+__version__ = "1.7.0/157 12/10/2026"
 
 
 def style_help(text: str, program: str) -> str:
@@ -5041,9 +5042,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     """Program entry point."""
-    msg = f" {program_name()} {__version__} "
-    border = "*" * (len(msg) + 2)
-    print(f"\n{border}\n*{msg}*\n{border}\n")
+    print_banner(f"{program_name()} {__version__}")
     LLMStack(APP).run(parse_args())
 
 

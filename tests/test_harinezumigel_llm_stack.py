@@ -34,8 +34,9 @@ SCRIPT_DIR = PROJECT_DIR / "src"
 sys.path.insert(0, str(SCRIPT_DIR))
 import hls_safe_logs
 
-# Preload the checkout helper before mocked launcher paths redirect sibling imports.
+# Preload checkout helpers before mocked launcher paths redirect sibling imports.
 importlib.import_module("hls_preflight")
+importlib.import_module("test_configured_models")
 
 # Import the main script as a module
 # Using importlib to handle the file with dashes in the name
@@ -57,19 +58,19 @@ path_resolve = Path.resolve
 
 def _example_resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
     if path == SCRIPT_DIR / "harinezumigel-llm-stack.py":
-        return Path("/opt/litellm/src/harinezumigel-llm-stack.py")
+        return Path("/opt/hls_llm_stack/src/harinezumigel-llm-stack.py")
     return path_resolve(path, *args, **kwargs)
 
 
 def _example_exists(path: Path) -> bool:
-    return path == Path("/opt/litellm/config/env") or path_exists(path)
+    return path == Path("/opt/hls_llm_stack/config/env") or path_exists(path)
 
 
 def _example_open(path: Path, *args: Any, **kwargs: Any) -> Any:
     return path_open(
         (
             PROJECT_DIR / "config" / "env.example"
-            if path == Path("/opt/litellm/config/env")
+            if path == Path("/opt/hls_llm_stack/config/env")
             else path
         ),
         *args,
@@ -78,11 +79,11 @@ def _example_open(path: Path, *args: Any, **kwargs: Any) -> Any:
 
 
 def _example_is_dir(path: Path) -> bool:
-    return path == Path("/opt/litellm") or path_is_dir(path)
+    return path == Path("/opt/hls_llm_stack") or path_is_dir(path)
 
 
 with (
-    patch.dict(os.environ, {"INSTALL_ROOT": "/opt/litellm"}, clear=True),
+    patch.dict(os.environ, {"INSTALL_ROOT": "/opt/hls_llm_stack"}, clear=True),
     patch.object(Path, "resolve", autospec=True, side_effect=_example_resolve),
     patch.object(
         Path,
@@ -117,7 +118,7 @@ class TestInstalledStartup(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "litellm"
+        self.root = Path(directory.name) / "hls_llm_stack"
         script = self.root / "src" / "harinezumigel-llm-stack.py"
         script.parent.mkdir(parents=True)
         script.write_bytes((SCRIPT_DIR / script.name).read_bytes())
@@ -163,7 +164,7 @@ class TestInstalledStartup(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), str(self.root))
 
     def test_configured_root_mismatch_aborts_instead_of_redirecting(self) -> None:
-        other = self.root.parent / "other" / "litellm"
+        other = self.root.parent / "other" / "hls_llm_stack"
         self.env_file.write_text(f"INSTALL_ROOT={other}\n")
         result = self._run_startup(inherited_root=str(self.root))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -580,10 +581,10 @@ class TestAppConfig(unittest.TestCase):
     def setUp(self):
         """Set up test environment variables."""
         self.env_vars = {
-            "LITELLM_CONFIG": "/opt/litellm/config/config.yaml",
+            "LITELLM_CONFIG": "/opt/hls_llm_stack/config/config.yaml",
             "MODEL_ROOT": "/models",
-            "LITELLM_VENV_ACTIVATE": "/opt/litellm/venv/bin/activate",
-            "LITELLM_BIN": "/opt/litellm/venv/bin/litellm",
+            "LITELLM_VENV_ACTIVATE": "/opt/hls_llm_stack/venv/bin/activate",
+            "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
             "VLLM_HOST": "localhost",
@@ -608,7 +609,7 @@ class TestAppConfig(unittest.TestCase):
 
         config = AppConfig.from_env()
 
-        self.assertEqual(config.litellm_config, "/opt/litellm/config/config.yaml")
+        self.assertEqual(config.litellm_config, "/opt/hls_llm_stack/config/config.yaml")
         self.assertEqual(config.model_root, "/models")
         self.assertEqual(config.env_file, str(INSTALLED_BASE / "config" / "env"))
         self.assertEqual(config.litellm_port, 4000)
@@ -680,10 +681,10 @@ class TestLLMStackInit(unittest.TestCase):
     def setUp(self):
         """Set up test configuration."""
         self.env_vars = {
-            "LITELLM_CONFIG": "/opt/litellm/config/config.yaml",
+            "LITELLM_CONFIG": "/opt/hls_llm_stack/config/config.yaml",
             "MODEL_ROOT": "/models",
-            "LITELLM_VENV_ACTIVATE": "/opt/litellm/venv/bin/activate",
-            "LITELLM_BIN": "/opt/litellm/venv/bin/litellm",
+            "LITELLM_VENV_ACTIVATE": "/opt/hls_llm_stack/venv/bin/activate",
+            "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
             "VLLM_HOST": "localhost",
@@ -859,14 +860,15 @@ class TestLLMStackInit(unittest.TestCase):
             command = stack._build_vllm_command(
                 model, Path("/models/Qwen4-35B-A3B-FP8"), model.api_base_port, runtime
             )
-            image_index = command.index(
+            image = (
                 "docker.io/vllm/vllm-openai:qwen4@sha256:"
                 "63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286"
             )
+            image_index = command.index(image)
             self.assertIn("--pull=never", command[:image_index])
-            timeout_index = command.index("VLLM_ENGINE_READY_TIMEOUT_S=7200")
-            self.assertLess(timeout_index, image_index)
-            self.assertEqual(command[timeout_index - 1], "-e")
+            self.assertFalse(
+                any(arg.startswith("VLLM_ENGINE_READY_TIMEOUT_S=") for arg in command)
+            )
             self.assertEqual(model.api_base_port, 8019)
             self.assertNotIn("--privileged", command[:image_index])
             for flag in (
@@ -921,7 +923,7 @@ class TestLLMStackInit(unittest.TestCase):
                 "Rust frontend:             True",
                 "Tensor parallel size:      1",
                 "Disable FlashInfer autotune: True",
-                "Engine ready timeout:      7200 seconds (configured)",
+                "Engine ready timeout:      not set (vLLM default)",
                 "Max num seqs:              1 (configured)",
                 "Trust remote code:         False (configured; flag not passed",
             ):
@@ -949,13 +951,18 @@ class TestLLMStackInit(unittest.TestCase):
                             model.api_base_port,
                             runtime,
                         )
-            model.model_info.pop("engine_ready_timeout_s")
+            configured_model = replace(
+                model, model_info={**model.model_info, "engine_ready_timeout_s": 300}
+            )
             command = stack._build_vllm_command(
-                model, Path("/models/Qwen4-35B-A3B-FP8"), model.api_base_port, runtime
+                configured_model,
+                Path("/models/Qwen4-35B-A3B-FP8"),
+                model.api_base_port,
+                runtime,
             )
-            self.assertFalse(
-                any(arg.startswith("VLLM_ENGINE_READY_TIMEOUT_S=") for arg in command)
-            )
+            timeout_index = command.index("VLLM_ENGINE_READY_TIMEOUT_S=300")
+            self.assertLess(timeout_index, command.index(image))
+            self.assertEqual(command[timeout_index - 1], "-e")
 
     def test_standalone_coding_profiles_preserve_native_precision_and_context(self):
         with patch.dict(os.environ, clear=True):
@@ -1040,10 +1047,10 @@ class _StackEnvironmentTestCase(unittest.TestCase):
         root_patch.start()
         self.addCleanup(root_patch.stop)
         self.env_vars = {
-            "LITELLM_CONFIG": "/opt/litellm/config/config.yaml",
+            "LITELLM_CONFIG": "/opt/hls_llm_stack/config/config.yaml",
             "MODEL_ROOT": "/models",
-            "LITELLM_VENV_ACTIVATE": "/opt/litellm/venv/bin/activate",
-            "LITELLM_BIN": "/opt/litellm/venv/bin/litellm",
+            "LITELLM_VENV_ACTIVATE": "/opt/hls_llm_stack/venv/bin/activate",
+            "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
             "VLLM_HOST": "localhost",
@@ -2050,14 +2057,14 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             patch.object(Path, "is_dir", return_value=False),
             patch.object(Path, "open") as mock_open,
             patch.object(Path, "mkdir") as mock_mkdir,
-            patch.dict(os.environ, {"INSTALL_ROOT": "/opt/litellm"}, clear=True),
+            patch.dict(os.environ, {"INSTALL_ROOT": "/opt/hls_llm_stack"}, clear=True),
             patch("builtins.print") as mock_print,
         ):
             with self.assertRaises(SystemExit) as caught:
                 runpy.run_path(str(SCRIPT_DIR / "harinezumigel-llm-stack.py"))
             self.assertEqual(caught.exception.code, 1)
             mock_print.assert_called_once_with(
-                "ERROR: LiteLLM deployment directory does not exist: /opt/litellm"
+                "ERROR: LiteLLM deployment directory does not exist: /opt/hls_llm_stack"
             )
             mock_open.assert_not_called()
             mock_mkdir.assert_not_called()
@@ -2071,14 +2078,14 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             patch.object(Path, "open") as mock_open,
             patch.object(Path, "mkdir") as mock_mkdir,
             patch.object(sys.stdout, "isatty", return_value=False),
-            patch.dict(os.environ, {"INSTALL_ROOT": "/opt/litellm"}),
+            patch.dict(os.environ, {"INSTALL_ROOT": "/opt/hls_llm_stack"}),
             patch("builtins.print") as mock_print,
         ):
             with self.assertRaises(SystemExit) as caught:
                 runpy.run_path(str(SCRIPT_DIR / "harinezumigel-llm-stack.py"))
             self.assertEqual(caught.exception.code, 1)
             mock_print.assert_called_once_with(
-                "ERROR: INSTALLED_BASE must be an absolute path: /opt/litellm"
+                "ERROR: INSTALLED_BASE must be an absolute path: /opt/hls_llm_stack"
             )
             mock_is_dir.assert_not_called()
             mock_open.assert_not_called()
@@ -2089,14 +2096,14 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
     ) -> None:
         source = (SCRIPT_DIR / "harinezumigel-llm-stack.py").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "litellm"
+            root = Path(directory) / "hls_llm_stack"
             script = root / "src" / "launcher.py"
             script.parent.mkdir(parents=True)
             (root / "config").mkdir()
             script.write_text(source, encoding="utf-8")
-            for base in ("/litellm", "/opt/../litellm", "/opt/harinezumi"):
+            for base in ("/hls_llm_stack", "/opt/../hls_llm_stack", "/opt/harinezumi"):
                 expected = (
-                    "must end with 'litellm'"
+                    "must end with 'hls_llm_stack'"
                     if base == "/opt/harinezumi"
                     else "at least two path components"
                 )
@@ -2332,10 +2339,10 @@ class TestLLMStackModelResolution(unittest.TestCase):
     def setUp(self):
         """Set up test configuration."""
         self.env_vars = {
-            "LITELLM_CONFIG": "/opt/litellm/config/config.yaml",
+            "LITELLM_CONFIG": "/opt/hls_llm_stack/config/config.yaml",
             "MODEL_ROOT": "/models",
-            "LITELLM_VENV_ACTIVATE": "/opt/litellm/venv/bin/activate",
-            "LITELLM_BIN": "/opt/litellm/venv/bin/litellm",
+            "LITELLM_VENV_ACTIVATE": "/opt/hls_llm_stack/venv/bin/activate",
+            "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
             "VLLM_HOST": "localhost",
@@ -3324,6 +3331,27 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
 
 
 class TestCLIProgramName(unittest.TestCase):
+    def test_configured_models_help_shows_banner_without_loading_configuration(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_DIR / "src" / "test_configured_models.py"),
+                "--help",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "INSTALL_ROOT": "/invalid"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "* harinezumigel-llm-stack / test_configured_models.py *", result.stdout
+        )
+        self.assertLess(
+            result.stdout.index("harinezumigel-llm-stack"),
+            result.stdout.index("usage:"),
+        )
+
     """Keep user-facing commands consistent with the invoked filename."""
 
     def setUp(self) -> None:
@@ -3760,8 +3788,8 @@ class TestStackStatus(unittest.TestCase):
             containers.append({**containers[0], "Names": name})
         config_path = self.stack.config.litellm_config
         processes = (
-            f"123 /opt/litellm/venv/bin/litellm --config {config_path}\n"
-            "456 /opt/litellm/venv/bin/litellm --config /other/config.yaml\n"
+            f"123 /opt/hls_llm_stack/venv/bin/litellm --config {config_path}\n"
+            "456 /opt/hls_llm_stack/venv/bin/litellm --config /other/config.yaml\n"
         )
         output = io.StringIO()
         with (
@@ -4154,7 +4182,7 @@ class TestCLIParseArgs(unittest.TestCase):
         original_open = Path.open
         original_is_dir = Path.is_dir
         original_exists = Path.exists
-        base = Path("/opt/litellm")
+        base = Path("/opt/hls_llm_stack")
 
         def _open(path: Path, *args: Any, **kwargs: Any) -> Any:
             if path in (base / "config" / "env", base / "config" / "config.yaml"):
@@ -4169,7 +4197,7 @@ class TestCLIParseArgs(unittest.TestCase):
 
         output = io.StringIO()
         with (
-            patch.dict(os.environ, {"INSTALL_ROOT": "/opt/litellm"}, clear=True),
+            patch.dict(os.environ, {"INSTALL_ROOT": "/opt/hls_llm_stack"}, clear=True),
             patch.object(Path, "resolve", autospec=True, side_effect=_example_resolve),
             patch.object(sys, "argv", ["llm", "--check-config"]),
             patch.object(

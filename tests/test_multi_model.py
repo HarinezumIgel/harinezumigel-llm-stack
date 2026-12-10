@@ -637,10 +637,69 @@ class TestMultiModel(unittest.TestCase):
                     self.assertIn("PLAN model_b:", stdout.getvalue())
                     self.assertNotIn("PLAN model_a:", stdout.getvalue())
 
+    def test_model_check_summary_colors_names_and_outcomes(self):
+        models = {
+            **self.stack.models,
+            "Snowflake/model": replace(
+                self.stack.models["model_b"],
+                name="Snowflake/model",
+                model_info={"model_dir": "missing"},
+            ),
+        }
+        launcher = SimpleNamespace(APP=None, LLMStack=Mock(return_value=self.stack))
+        for interactive, no_color in ((True, False), (False, False), (True, True)):
+            output = io.StringIO()
+            environment = {"TERM": "xterm", "LITELLM_MASTER_KEY": "test-key"}
+            if no_color:
+                environment["NO_COLOR"] = "1"
+            with (
+                self.subTest(interactive=interactive, no_color=no_color),
+                patch.dict(os.environ, environment, clear=True),
+                patch.object(sys, "argv", ["test_configured_models.py"]),
+                patch.object(model_checker, "_load_launcher", return_value=launcher),
+                patch.object(
+                    self.stack, "check_config", return_value=app.ConfigCheck([], [], [])
+                ),
+                patch.object(self.stack, "load_models"),
+                patch.object(self.stack, "models", models),
+                patch.object(
+                    model_checker,
+                    "_missing_files",
+                    side_effect=[None, None, "model directory missing"],
+                ),
+                patch.object(model_checker, "_running_backends", return_value=[]),
+                patch.object(model_checker, "_run_launcher"),
+                patch.object(model_checker, "_wait_for_proxy"),
+                patch.object(
+                    model_checker,
+                    "_test_model",
+                    side_effect=["CHECK_OK", ValueError("check failed")],
+                ),
+                patch.object(output, "isatty", return_value=interactive),
+                redirect_stdout(output),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(getattr(model_checker, "_main")(), 1)
+            summary = output.getvalue().split("=== Model check summary ===", 1)[1]
+            expected = (
+                ("LiteLLM", "PASS", "32"),
+                ("model_a", "PASS", "32"),
+                ("model_b", "FAIL", "31"),
+                ("Snowflake/model", "SKIP: model directory missing", "33"),
+            )
+            for name, status, code in expected:
+                if interactive and not no_color:
+                    self.assertIn(
+                        f"\033[35m{name}\033[0m: \033[{code}m{status}\033[0m", summary
+                    )
+                else:
+                    self.assertIn(f"{name}: {status}", summary)
+                    self.assertNotIn("\033[", summary)
+
     def test_model_checker_validates_install_root_before_loading_launcher(self):
         with patch.dict(os.environ, {"INSTALL_ROOT": "/opt/harinezumi"}):
             with self.assertRaisesRegex(
-                app.InstallationPathError, "must end with 'litellm'"
+                app.InstallationPathError, "must end with 'hls_llm_stack'"
             ):
                 model_checker._load_launcher()
 
@@ -3355,17 +3414,19 @@ class TestMultiModel(unittest.TestCase):
         for block in readme.split("```yaml\n")[1:]:
             sample = cast(dict[str, Any], yaml.safe_load(block.split("```", 1)[0]))
             if "model_list" in sample:
-                mistral = sample["model_list"][0]
-                self.assertEqual(mistral["model_name"], "mistral_7b")
-                self.assertEqual(mistral["model_info"]["generation_config"], "vllm")
+                qwen4 = sample["model_list"][0]
+                self.assertEqual(qwen4["model_name"], "qwen4-35b-a3b-fp8")
                 self.assertEqual(
-                    mistral["model_info"]["override_generation_config"],
-                    expected["mistral_7b"],
+                    qwen4,
+                    next(
+                        entry
+                        for entry in example["model_list"]
+                        if entry["model_name"] == qwen4["model_name"]
+                    ),
                 )
-                self.assertFalse(sampling_keys.intersection(mistral["litellm_params"]))
                 break
         else:
-            self.fail("README Mistral YAML sample not found")
+            self.fail("README Qwen4 YAML sample not found")
 
     def test_example_rag_groups_route_pooling_models(self):
         root = Path(__file__).resolve().parents[1]

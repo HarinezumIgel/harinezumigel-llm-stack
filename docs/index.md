@@ -165,11 +165,12 @@ see [project-specific mitigations](https://github.com/HarinezumIgel/harinezumige
 ## Get started
 
 1. Read the [requirements and installation guide](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/INSTALL.md),
-   choose `INSTALL_ROOT` in `config/env.example` (default `/opt/litellm`), then
-   run the combined installer/wizard from the repository root as your normal user:
+   then run the combined installer/wizard from the repository root as your normal user:
    ```bash
    python3 setup.py
    ```
+   Choose `INSTALL_ROOT` at the prompt (default `/opt/hls_llm_stack`).
+   Use an absolute path ending in `hls_llm_stack`, at least two directories deep.
 2. **Before starting, manually download the configured Docker image(s) and
    complete LLM checkpoint.** Review and accept their license terms and any
    required access agreements. Setup reports image availability but does not
@@ -194,7 +195,7 @@ is needed; its loaded value must match the launcher's installation location.
 To change settings without reinstalling, use the installed wizard:
 
 ```bash
-/opt/litellm/venv/bin/python /opt/litellm/src/setup.py --configure-only
+/opt/hls_llm_stack/venv/bin/python /opt/hls_llm_stack/src/setup.py --configure-only
 ```
 
 Substitute your chosen root if different. Reinstalling instead requires typing

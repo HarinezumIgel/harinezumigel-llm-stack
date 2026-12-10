@@ -15,7 +15,12 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from hls_litellm_security import validate_install_dir
-from hls_terminal import style_status_line, terminal_print as print, terminal_style
+from hls_terminal import (
+    print_banner,
+    style_status_line,
+    terminal_print as print,
+    terminal_style,
+)
 
 
 def _load_launcher() -> Any:
@@ -195,6 +200,7 @@ def _test_model(base: str, key: str, model: Any, max_tokens: int) -> str:
 
 
 def _main() -> int:
+    print_banner("harinezumigel-llm-stack / test_configured_models.py")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--preview",
@@ -367,8 +373,13 @@ def _main() -> int:
         print("\nStopping LiteLLM and model backends.")
         _run_launcher("all", "--stop")
         print("\n=== Model check summary ===")
+        status_colors = {"PASS": "32", "FAIL": "31", "SKIP": "33"}
         for name, status in results:
-            print(f"{name}: {status}")
+            label = terminal_style(name, code="35")
+            outcome = terminal_style(
+                status, code=status_colors[status.partition(":")[0]]
+            )
+            print(f"{label}: {outcome}")
         print("LiteLLM and configured model backends were stopped.")
     return 1 if failed else 0
 

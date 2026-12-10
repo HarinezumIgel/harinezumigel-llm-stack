@@ -52,7 +52,7 @@ class InstallationPathError(ValueError):
 
 
 def validate_install_dir(path: Path) -> None:
-    """Require a safe absolute installation path ending in ``litellm``."""
+    """Require a safe absolute installation path ending in ``hls_llm_stack``."""
     if not path.is_absolute() or ".." in path.parts or len(path.parts) < 3:
         raise InstallationPathError(
             f"Installation directory must have at least two path components: {path}"
@@ -67,9 +67,9 @@ def validate_install_dir(path: Path) -> None:
         raise InstallationPathError(
             f"Installation directory resolves to an unsafe path: {resolved}"
         )
-    if path.name != "litellm" or resolved.name != "litellm":
+    if path.name != "hls_llm_stack" or resolved.name != "hls_llm_stack":
         raise InstallationPathError(
-            f"Installation directory must end with 'litellm': {path}"
+            f"Installation directory must end with 'hls_llm_stack': {path}"
         )
 
 

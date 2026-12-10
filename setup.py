@@ -80,13 +80,6 @@ def _configured_install_root(repository: Path) -> Path:
     return install_root
 
 
-try:
-    INSTALL_DIR = _configured_install_root(REPOSITORY)
-except (OSError, UnicodeError, ValueError) as exc:
-    print(f"ERROR: Cannot determine installation root: {exc}", file=sys.stderr)
-    raise SystemExit(1) from None
-
-
 def _validate_example_venv_paths(repository: Path, install_dir: Path) -> None:
     example = repository / "config" / "env.example"
     expected = {
@@ -590,13 +583,18 @@ class Installer:
         env = self.config / "env"
         text = env.read_text(encoding="utf-8")
         values = {
+            "INSTALL_ROOT": str(self.install_dir),
             "LITELLM_VENV_ACTIVATE": str(self.venv / "bin" / "activate"),
             "LITELLM_BIN": str(self.venv / "bin" / "litellm"),
         }
         lines = text.splitlines(keepends=True)
         for key, value in values.items():
             replacement = f"{key}={shlex.quote(value)}\n"
-            matches = [i for i, line in enumerate(lines) if line.startswith(f"{key}=")]
+            matches = [
+                i
+                for i, line in enumerate(lines)
+                if re.match(rf"^\s*(?:export\s+)?{re.escape(key)}=", line)
+            ]
             if len(matches) > 1:
                 raise InstallError(f"Duplicate {key} assignments in {env}.")
             if matches:
@@ -684,7 +682,9 @@ class Installer:
         validate_install_dir(self.install_dir)
         print(_heading("Checking prerequisites"))
         self.validate_sources()
-        _validate_example_venv_paths(self.repository, self.install_dir)
+        _validate_example_venv_paths(
+            self.repository, _configured_install_root(self.repository)
+        )
         self.check_prerequisites()
         print(_heading("Preparing the installation directory"))
         self.create_install_dir()
@@ -759,15 +759,40 @@ def _install_main() -> int:
         )
         return 1
     try:
-        validate_install_dir(INSTALL_DIR)
-        _validate_example_venv_paths(REPOSITORY, INSTALL_DIR)
-        with install_log(REPOSITORY, INSTALL_DIR) as log:
-            installer = Installer(REPOSITORY, INSTALL_DIR, Path.home(), log)
+        default_root = _configured_install_root(REPOSITORY)
+        _validate_example_venv_paths(REPOSITORY, default_root)
+        print(
+            "Choose an absolute installation root with at least two directory "
+            "components below '/', ending in 'hls_llm_stack'."
+        )
+
+        def _valid_install_root(value: str) -> bool:
+            path = Path(value)
+            try:
+                validate_install_dir(path)
+            except InstallationPathError as exc:
+                print(f"ERROR: {exc}")
+                return False
+            if path.is_symlink() or path.resolve() != path:
+                print("ERROR: Installation root must not use symlinks.")
+                return False
+            return True
+
+        install_dir = Path(
+            _ask_value(
+                "Installation root directory", str(default_root), _valid_install_root
+            )
+        )
+        validate_install_dir(install_dir)
+        print(f"Installation destination: {install_dir}")
+        with install_log(REPOSITORY, install_dir) as log:
+            installer = Installer(REPOSITORY, install_dir, Path.home(), log)
             installer.run()
         installer.offer_config_views()
     except (
         InstallError,
         InstallationPathError,
+        ValueError,
         LiteLLMSecurityError,
         OSError,
         UnicodeError,
@@ -1230,7 +1255,7 @@ def _backup_and_write(path: Path, text: str, backup_dir: Path) -> Path:
     return backup_path
 
 
-def run_setup(install_dir: Path = INSTALL_DIR) -> None:
+def run_setup(install_dir: Path) -> None:
     """Run the interactive wizard and write a private, secret-free setup log."""
     import yaml
 
@@ -1482,35 +1507,37 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     print(f"Environment: {env_path}")
 
 
-def main() -> int:
+def _main() -> int:
     if sys.argv[1:] == ["--configure-only"]:
         try:
-            validate_install_dir(INSTALL_DIR)
-            mode = INSTALL_DIR.stat().st_mode
-        except InstallationPathError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
+            install_dir = _configured_install_root(REPOSITORY)
+            validate_install_dir(install_dir)
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f"ERROR: Cannot determine installation root: {exc}", file=sys.stderr)
             return 1
+        try:
+            mode = install_dir.stat().st_mode
         except FileNotFoundError:
             print(
-                f"ERROR: {INSTALL_DIR} does not exist. Run ./setup.py without "
+                f"ERROR: {install_dir} does not exist. Run ./setup.py without "
                 "--configure-only to install first.",
                 file=sys.stderr,
             )
             return 1
         except OSError as exc:
-            print(f"ERROR: Cannot inspect {INSTALL_DIR}: {exc}", file=sys.stderr)
+            print(f"ERROR: Cannot inspect {install_dir}: {exc}", file=sys.stderr)
             return 1
         if not stat.S_ISDIR(mode):
-            print(f"ERROR: {INSTALL_DIR} is not a directory.", file=sys.stderr)
+            print(f"ERROR: {install_dir} is not a directory.", file=sys.stderr)
             return 1
         try:
-            current = _is_current_installation(INSTALL_DIR)
+            current = _is_current_installation(install_dir)
         except (InstallError, OSError, UnicodeError) as exc:
             print(f"ERROR: Cannot verify installation format: {exc}", file=sys.stderr)
             return 1
         if not current:
             print(
-                f"ERROR: {INSTALL_DIR} is an old or incomplete installation. "
+                f"ERROR: {install_dir} is an old or incomplete installation. "
                 "Run ./setup.py without --configure-only and confirm a fresh install.",
                 file=sys.stderr,
             )
@@ -1524,7 +1551,7 @@ def main() -> int:
             return 1
 
         try:
-            run_setup(INSTALL_DIR)
+            run_setup(install_dir)
         except (
             OSError,
             ValueError,
@@ -1541,6 +1568,34 @@ def main() -> int:
         print("Usage: python3 setup.py [--configure-only]", file=sys.stderr)
         return 2
     return _install_main()
+
+
+def main() -> int:
+    status = _main()
+    if status:
+        install_command = terminal_style("python3 setup.py", code="32", file=sys.stderr)
+        clone_command = terminal_style(
+            "git clone https://github.com/HarinezumIgel/"
+            'harinezumigel-llm-stack.git "$HOME/hls-llm-stack-fresh"',
+            code="32",
+            file=sys.stderr,
+        )
+        retry_command = terminal_style(
+            'cd "$HOME/hls-llm-stack-fresh" && python3 setup.py',
+            code="32",
+            file=sys.stderr,
+        )
+        print(
+            "\nTo recover, run a fresh installation from a repository checkout:\n"
+            f"  {install_command}\n"
+            "Reinstallation replaces installation contents after confirmation; "
+            "configuration is backed up.\n"
+            "If the error persists, get a fresh checkout including config from GitHub:\n"
+            f"  {clone_command}\n"
+            f"  {retry_command}",
+            file=sys.stderr,
+        )
+    return status
 
 
 if __name__ == "__main__":

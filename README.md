@@ -42,7 +42,8 @@ Since the last GitHub update:
   `harinezumigel-llm-stack` and `test_configured_models.py` in `~/.local/bin`.
   Reinstallation requires `DELETE`, backs up configuration, retains log/backup
   directories, and always creates a new venv.
-- **Installation paths:** choose `INSTALL_ROOT` in `config/env.example`.
+- **Installation paths:** choose `INSTALL_ROOT` at setup's prompt (default
+  `/opt/hls_llm_stack`); the final directory must be `hls_llm_stack`.
   The installed launcher loads its own `config/env` without a shell export
   and rejects a configured root that differs from its resolved location.
 - **Configuration diagnostics:** `--check-config` validates configuration and
@@ -223,13 +224,20 @@ Review [Docker and UFW security](SECURITY.md#critical-security-note-on-docker--u
 
 ## Installation
 
-Choose `INSTALL_ROOT` in `config/env.example` before installing; it defaults
-to `/opt/litellm` and must be an absolute path ending in `litellm`, with at least
-two components below `/`. From the repository root, run as your normal user:
+From the repository root, run as your normal user:
 
 ```bash
 python3 setup.py
 ```
+
+At the installation-root prompt, accept `/opt/hls_llm_stack` or enter an absolute
+path ending in `hls_llm_stack`, at least two directories below `/`. The example's
+`INSTALL_ROOT` provides the suggestion; setup saves your selection and venv
+paths in the installed environment without editing the checkout's examples.
+Invalid paths are rejected before installation changes and checked again before
+deletion. `--configure-only` validates the existing root but cannot relocate it.
+Existing `/opt/litellm` installations are not moved or deleted automatically;
+see [installation-root guidance](INSTALL.md#choose-the-installation-directory).
 
 This installs the stack and guides you through configuration in one run, but
 does not download Docker images/model checkpoints or start services.
@@ -255,8 +263,8 @@ substitute your chosen root if different.
 
 ## Configure the deployment
 
-The installer initializes `/opt/litellm/config/env` and
-`/opt/litellm/config/config.yaml` from the
+The installer initializes `/opt/hls_llm_stack/config/env` and
+`/opt/hls_llm_stack/config/config.yaml` from the
 [env.example](config/env.example) and
 [config.yaml example](config/config.yaml.example), then runs the configuration
 wizard. Review and edit the installed files as needed before starting anything;
@@ -279,7 +287,7 @@ checkout. See [configuration discovery](INSTALL.md#how-the-launcher-finds-config
 
 ### env guide: URLs, ports, secrets, and host settings
 
-Edit `/opt/litellm/config/env`:
+Edit `/opt/hls_llm_stack/config/env`:
 
 - Keep `INSTALL_ROOT` equal to the installation's location. It is not a way
   to redirect the launcher to another installation.
@@ -384,11 +392,11 @@ hf download Qwen/Qwen4-35B-A3B-FP8 \
 
 The launcher does not download models. Keep weights and other persistent data
 on mounted host storage. The deployment base is the configured `INSTALL_ROOT`
-(default `/opt/litellm`); `LITELLM_CONFIG` is not used.
+(default `/opt/hls_llm_stack`); `LITELLM_CONFIG` is not used.
 
 ### config.yaml guide: models, groups, and runtime settings
 
-Use `/opt/litellm/config/config.yaml` to define model entries, reusable groups,
+Use `/opt/hls_llm_stack/config/config.yaml` to define model entries, reusable groups,
 and proxy settings. The following sections explain these parts together.
 
 #### The Qwen4 entry
@@ -622,7 +630,7 @@ model_info:
 ```
 
 These settings are **active defaults used by vLLM**. Set `generation_config`
-under the model's `model_info` in `/opt/litellm/config/config.yaml`, alongside
+under the model's `model_info` in `/opt/hls_llm_stack/config/config.yaml`, alongside
 `override_generation_config`, as shown above. `auto` and `vllm` are literal
 values defined by vLLM, not names of models or groups. The launcher passes
 this setting as `--generation-config`; if omitted, the launcher explicitly
@@ -833,7 +841,8 @@ or unidentifiable logs result in `unknown`.
 ### Check all configured models
 
 Use `test_configured_models.py` to make sequential API smoke tests through the
-local LiteLLM proxy. Setup installs its command symlink in `~/.local/bin`,
+local LiteLLM proxy. It displays the stack banner, including with `--help`.
+Setup installs its command symlink in `~/.local/bin`,
 pointing to `$INSTALL_ROOT/src/test_configured_models.py`. With `~/.local/bin`
 on `PATH`, run it from any directory, not the checkout copy:
 
@@ -871,6 +880,8 @@ The same diagnostics run in preview mode.
 Add `--recreate` to rebuild each selected model container
 before testing; the script prompts for confirmation unless `--preview` is used.
 It reports each model's outcome, stops that model, and only then starts the next.
+On color terminals, summary names are pink, PASS is green, FAIL is red, and SKIP
+is yellow; redirected output and `NO_COLOR` remain plain.
 Failed starts or API checks are reported and processing continues after cleanup;
 if a backend cannot be stopped, the script aborts rather than overlapping models.
 Recreation deletes container-local data; it does not download or regenerate model
@@ -904,7 +915,7 @@ the latest container run, using Docker's `StartedAt` timestamp, then follows new
 output. `--show-log` without following shows the complete saved history by
 default; use `--tail N` to limit it. Logs are not deleted by either operation.
 
-Proxy logs are timestamped under `/opt/litellm/logs`; this directory is created
+Proxy logs are timestamped under `/opt/hls_llm_stack/logs`; this directory is created
 when needed, except during dry runs or cleanup. Proxy cleanup removes only
 `.log` files inside that directory, without following symlinks. Backend/all
 `--clean-log` can truncate Docker logs: inspect paths and preview with
@@ -932,7 +943,7 @@ harinezumigel-llm-stack all --clean-log
   again on later runs; empty logs are reported as `Already empty`. Checking
   and truncating them requires sudo, including for a dry run. Cleanup
   stops on symlinks in the log path or its parent directories.
-- **LiteLLM:** remove managed `.log` files under `/opt/litellm/logs`, without
+- **LiteLLM:** remove managed `.log` files under `/opt/hls_llm_stack/logs`, without
   following symlinks; cleanup stops if it encounters a symlink in a log path or
   parent directory. If the
   directory exists but contains no managed log files,
@@ -968,7 +979,7 @@ usage or full help. Use `harinezumigel-llm-stack --help` when you want the guide
 
 | Symptom | Check / action |
 |---|---|
-| CLI fails before showing help | Ensure `/opt/litellm`, `config/env`, and required env settings exist; use the installer. |
+| CLI fails before showing help | Ensure `/opt/hls_llm_stack`, `config/env`, and required env settings exist; use the installer. |
 | Command or imports not found | Check `~/.local/bin` is on `PATH` and both command symlinks point to their installed scripts under `$INSTALL_ROOT/src`, with the `hls_*.py` helpers alongside them. |
 | `INSTALL_ROOT` missing or does not match the located installation | Check `config/env` under the installed launcher's root. Set `INSTALL_ROOT` there to that root; do not point the command at the checkout or another installation. |
 | Unknown CLI model | Use the exact `model_name` or `model_info.alias`, shown by `--list` (Qwen4: `qwen4-35b-a3b-fp8` or `coder`). The `model_dir` directory name is not a CLI name; this error is separate from missing downloads. |
@@ -980,7 +991,7 @@ usage or full help. Use `harinezumigel-llm-stack --help` when you want the guide
 | Request authentication failure | Use `LITELLM_MASTER_KEY` for clients; verify `litellm_params.api_key` references `LOCAL_VLLM_API_KEY` for backends. Recreate/restart affected services after key changes. |
 | API model not found / invalid model | Use YAML `model_name` or a configured `router_settings.model_group_alias`, not a CLI-only alias. For BGE embeddings use `bge-m3-embedder` (or `bge-m3`), not `BAAI/bge-m3`. Keep `litellm_params.model` consistent with the backend's served name. |
 | Configuration changes ignored | Stop/start only LiteLLM for proxy routing or API-alias changes. Recreate affected vLLM containers only when their startup settings change. |
-| Proxy venv has dependency conflicts | Run `/opt/litellm/venv/bin/pip check`; if reinstallation is needed, follow the stop/backup/`DELETE` flow in [INSTALL.md](INSTALL.md#reinstall-or-update). Setup always creates a new venv. |
+| Proxy venv has dependency conflicts | Run `/opt/hls_llm_stack/venv/bin/pip check`; if reinstallation is needed, follow the stop/backup/`DELETE` flow in [INSTALL.md](INSTALL.md#reinstall-or-update). Setup always creates a new venv. |
 
 For startup failures, inspect the relevant model's `--show-log --tail 100`
 and preview `--start --recreate --dry-run` before changing the deployment.
@@ -1048,7 +1059,7 @@ temporary fixtures or the checked-in examples, not the installed configuration.
 Standard library discovery and pytest also work:
 `.venv/bin/python -m unittest discover -s tests` or
 `.venv/bin/python -m pytest tests/ -q`.
-The development `.venv` is separate from the proxy's `/opt/litellm/venv`.
+The development `.venv` is separate from the proxy's `/opt/hls_llm_stack/venv`.
 
 Run automated tests from the checkout; use an installed deployment for manual
 CLI checks. To install updated runtime code, follow
@@ -1086,6 +1097,18 @@ technologies, and the people behind them:
 - [Hugging Face](https://huggingface.co/) and the upstream model authors for
   model distribution, weights, tokenizers, and configurations, subject to each
   model's license and access conditions.
+
+For the models and variants in the example configuration, we also thank:
+
+- [Qwen](https://huggingface.co/Qwen) for the Qwen inference and coding models.
+- [Meta](https://huggingface.co/meta-llama) for Llama and Llama Guard.
+- [Mistral AI](https://huggingface.co/mistralai) for Mistral.
+- [DeepSeek](https://huggingface.co/deepseek-ai) for DeepSeek Coder.
+- [BAAI](https://huggingface.co/BAAI) for BGE embeddings and rerankers.
+- [Snowflake](https://huggingface.co/Snowflake) for Arctic embeddings.
+- [Cross-Encoder contributors](https://huggingface.co/cross-encoder) for the
+  multilingual mMARCO reranker.
+- [Intel](https://huggingface.co/Intel) for the AutoRound-quantized Qwen variant.
 
 Thank you to their maintainers and communities. Naming these projects does not
 imply affiliation, sponsorship, or endorsement.

@@ -48,6 +48,13 @@ _STATUS_COLORS = {
 }
 
 
+def print_banner(title: str) -> None:
+    """Print the shared stack command banner."""
+    message = f" {title} "
+    border = "*" * (len(message) + 2)
+    terminal_print(f"\n{border}\n*{message}*\n{border}\n")
+
+
 def _configured_color(variable: str, default: str) -> str:
     value = os.environ.get(variable, default).strip().lower()
     if value not in _COLORS:

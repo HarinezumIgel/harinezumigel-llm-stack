@@ -30,10 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add Qwen4 and RAG demo video links to the README and documentation page.
 
 ### Changed
+- Prompt for the installation root before installation changes. Default to
+  `/opt/hls_llm_stack` and require that final directory name; preserve the
+  existing deletion guards and validate roots in `--configure-only` too.
+  Save the selected root and venv paths in the installed environment.
+  Existing `/opt/litellm` installations are not moved automatically, and command
+  names remain unchanged.
 - Replace `install.sh` and the separate setup script with one `setup.py` that
   installs the stack and runs the configuration wizard; `--configure-only`
   reruns the wizard on a current installation.
-- Move concise setup steps to `INSTALL.md` and make `/opt/litellm/config/` the
+- Move concise setup steps to `INSTALL.md` and make `/opt/hls_llm_stack/config/` the
   explicit location for deployment-specific changes.
 - Expand `INSTALL.md` with a quick-start path and detailed Qwen4 instructions
   using its `coder` alias. Document manual image/checkpoint downloads before

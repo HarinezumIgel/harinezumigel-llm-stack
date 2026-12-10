@@ -33,7 +33,7 @@ class TestSetup(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "litellm"
+        self.root = Path(directory.name) / "hls_llm_stack"
         self.root.mkdir()
         self.config = self.root / "config"
         self.config.mkdir()
@@ -141,10 +141,10 @@ class TestSetup(unittest.TestCase):
         for root in (
             "/",
             "/opt",
-            "/litellm",
+            "/hls_llm_stack",
             "/opt/xx",
-            "relative/litellm",
-            "/opt/../litellm",
+            "relative/hls_llm_stack",
+            "/opt/../hls_llm_stack",
             "",
         ):
             with self.subTest(root=root):
@@ -174,7 +174,7 @@ class TestSetup(unittest.TestCase):
         )
         error = io.StringIO()
         with (
-            patch.object(setup, "INSTALL_DIR", self.root),
+            patch.object(setup, "_configured_install_root", return_value=self.root),
             patch.object(sys, "argv", ["setup.py", "--configure-only"]),
             patch("builtins.input") as prompt,
             redirect_stderr(error),
@@ -581,14 +581,171 @@ class TestInstaller(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.install = self.root / "litellm"
+        self.install = self.root / "hls_llm_stack"
         self.install.mkdir()
         self.home = self.root / "home"
         self.log = io.StringIO()
         self.installer = setup.Installer(PROJECT, self.install, self.home, self.log)
 
+    def test_setup_errors_show_recovery_commands(self) -> None:
+        for args in (["setup.py"], ["setup.py", "--configure-only"]):
+            with self.subTest(args=args):
+                error = io.StringIO()
+                with (
+                    patch.object(sys, "argv", args),
+                    patch.object(setup, "_install_main", return_value=1),
+                    patch.object(
+                        setup, "_configured_install_root", return_value=Path("/")
+                    ),
+                    redirect_stderr(error),
+                ):
+                    self.assertEqual(setup.main(), 1)
+                self.assertIn("python3 setup.py", error.getvalue())
+                self.assertIn(
+                    "git clone https://github.com/HarinezumIgel/"
+                    "harinezumigel-llm-stack.git",
+                    error.getvalue(),
+                )
+                self.assertIn("after confirmation", error.getvalue())
+
+    def test_successful_setup_does_not_show_recovery_commands(self) -> None:
+        error = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["setup.py"]),
+            patch.object(setup, "_install_main", return_value=0),
+            redirect_stderr(error),
+        ):
+            self.assertEqual(setup.main(), 0)
+        self.assertNotIn("git clone", error.getvalue())
+
+    def test_recovery_commands_use_stderr_terminal_colors(self) -> None:
+        for no_color in (False, True):
+            with self.subTest(no_color=no_color):
+                error = io.StringIO()
+                environment = {"TERM": "xterm"}
+                if no_color:
+                    environment["NO_COLOR"] = "1"
+                with (
+                    patch.object(sys, "argv", ["setup.py"]),
+                    patch.object(setup, "_install_main", return_value=1),
+                    patch.object(error, "isatty", return_value=True),
+                    patch.dict(os.environ, environment, clear=True),
+                    redirect_stderr(error),
+                ):
+                    self.assertEqual(setup.main(), 1)
+                self.assertEqual(
+                    error.getvalue().count("\033[32m"), 0 if no_color else 3
+                )
+                if not no_color:
+                    self.assertIn("\033[32mpython3 setup.py\033[0m", error.getvalue())
+                    self.assertIn("\033[32mgit clone ", error.getvalue())
+                    self.assertIn('\033[32mcd "$HOME/', error.getvalue())
+                self.assertIn(
+                    "Reinstallation replaces installation contents", error.getvalue()
+                )
+
+    def test_installation_prompt_validates_before_logs_and_uses_selected_root(self):
+        selected = self.root / "services" / "hls_llm_stack"
+        old_installation = self.root / "litellm"
+        old_installation.mkdir()
+        sentinel = old_installation / "keep"
+        sentinel.write_text("unchanged")
+        symlink = self.root / "linked" / "hls_llm_stack"
+        symlink.parent.mkdir()
+        symlink.symlink_to(self.install, target_is_directory=True)
+        unsafe = [
+            "/",
+            "/opt",
+            "/opt/litellm",
+            "/opt/xx",
+            "relative/hls_llm_stack",
+            "/opt/../hls_llm_stack",
+            str(symlink),
+        ]
+        output = io.StringIO()
+        with (
+            patch("setup.os.geteuid", return_value=1000),
+            patch("builtins.input", side_effect=unsafe + [str(selected)]),
+            patch("setup.install_log") as log,
+            patch("setup.Installer") as installer,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(setup._install_main(), 0)
+        log.assert_called_once_with(PROJECT, selected)
+        installer.assert_called_once_with(
+            PROJECT, selected, Path.home(), log.return_value.__enter__.return_value
+        )
+        installer.return_value.run.assert_called_once()
+        installer.return_value.offer_config_views.assert_called_once()
+        self.assertEqual(output.getvalue().count("Invalid value;"), len(unsafe))
+        self.assertIn(f"Installation destination: {selected}", output.getvalue())
+        self.assertEqual(sentinel.read_text(), "unchanged")
+        self.assertFalse(selected.exists())
+
+    def test_installation_prompt_accepts_example_default_and_aborts_before_logs(self):
+        for answer in ("", EOFError()):
+            with self.subTest(answer=answer):
+                with (
+                    patch("setup.os.geteuid", return_value=1000),
+                    patch("builtins.input", side_effect=[answer]),
+                    patch("setup.install_log") as log,
+                    patch("setup.Installer"),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    status = setup._install_main()
+                if isinstance(answer, EOFError):
+                    self.assertEqual(status, 1)
+                    log.assert_not_called()
+                else:
+                    self.assertEqual(status, 0)
+                    self.assertEqual(
+                        log.call_args.args,
+                        (PROJECT, Path("/opt/hls_llm_stack")),
+                    )
+
+    def test_configure_only_validates_installation_root_without_prompt(self):
+        for root in ("/", "/opt", "/opt/litellm", "/opt/xx", "relative/hls_llm_stack"):
+            with self.subTest(root=root):
+                with (
+                    patch.object(
+                        setup, "_configured_install_root", return_value=Path(root)
+                    ),
+                    patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+                    patch("builtins.input") as prompt,
+                    patch("setup.run_setup") as wizard,
+                    redirect_stderr(io.StringIO()) as error,
+                ):
+                    self.assertEqual(setup.main(), 1)
+                self.assertIn("Cannot determine installation root", error.getvalue())
+                prompt.assert_not_called()
+                wizard.assert_not_called()
+
+    def test_selected_installation_root_and_venv_paths_are_written_to_env(self):
+        self.installer.config.mkdir()
+        env = self.installer.config / "env"
+        original = (
+            "export INSTALL_ROOT=/opt/hls_llm_stack\n"
+            "LITELLM_VENV_ACTIVATE=${INSTALL_ROOT}/venv/bin/activate\n"
+            "LITELLM_BIN=${INSTALL_ROOT}/venv/bin/litellm\n"
+            "LOCAL_VLLM_API_KEY=keep-key\n"
+        )
+        env.write_text(original)
+        self.installer.update_venv_paths()
+        values = setup._read_environment(
+            env.read_text(),
+            keys=("INSTALL_ROOT", "LITELLM_VENV_ACTIVATE", "LITELLM_BIN"),
+        )
+        self.assertEqual(values["INSTALL_ROOT"], str(self.install))
+        self.assertEqual(
+            values["LITELLM_VENV_ACTIVATE"], str(self.install / "venv/bin/activate")
+        )
+        self.assertEqual(values["LITELLM_BIN"], str(self.install / "venv/bin/litellm"))
+        self.assertIn("LOCAL_VLLM_API_KEY=keep-key", env.read_text())
+        self.assertEqual(self.installer.backups[env].read_text(), original)
+
     def test_create_install_dir_uses_terminal_sudo_prompt(self) -> None:
-        missing = self.root / "new-install" / "litellm"
+        missing = self.root / "new-install" / "hls_llm_stack"
         installer = setup.Installer(PROJECT, missing, self.home, self.log)
         with (
             patch.object(installer, "ask", return_value=True),
@@ -652,15 +809,15 @@ class TestInstaller(unittest.TestCase):
         with self.assertRaisesRegex(setup.InstallationPathError, "unsafe path"):
             setup.validate_install_dir(link)
 
-    def test_installation_root_must_end_in_litellm(self) -> None:
-        setup.validate_install_dir(Path("/opt/harinezumi/litellm"))
+    def test_installation_root_must_end_in_hls_llm_stack(self) -> None:
+        setup.validate_install_dir(Path("/opt/harinezumi/hls_llm_stack"))
         with self.assertRaisesRegex(
-            setup.InstallationPathError, "must end with 'litellm'"
+            setup.InstallationPathError, "must end with 'hls_llm_stack'"
         ):
             setup.validate_install_dir(Path("/opt/harinezumi"))
 
     def test_example_venv_paths_match_install_dir(self) -> None:
-        setup._validate_example_venv_paths(PROJECT, Path("/opt/litellm"))
+        setup._validate_example_venv_paths(PROJECT, Path("/opt/hls_llm_stack"))
         repository = self.root / "repository"
         config = repository / "config"
         config.mkdir(parents=True)
@@ -701,22 +858,23 @@ class TestInstaller(unittest.TestCase):
                 create.assert_not_called()
                 self.assertTrue(marker.exists())
 
-    def test_configured_install_root_must_end_in_litellm(self) -> None:
+    def test_configured_install_root_must_end_in_hls_llm_stack(self) -> None:
         repository = self.root / "repository"
         config = repository / "config"
         config.mkdir(parents=True)
         example = config / "env.example"
-        example.write_text("INSTALL_ROOT=/srv/services/litellm\n")
+        example.write_text("INSTALL_ROOT=/srv/services/hls_llm_stack\n")
         self.assertEqual(
-            setup._configured_install_root(repository), Path("/srv/services/litellm")
+            setup._configured_install_root(repository),
+            Path("/srv/services/hls_llm_stack"),
         )
 
         for root in (
             "/",
             "/opt",
-            "/litellm",
-            "relative/litellm",
-            "/opt/../litellm",
+            "/hls_llm_stack",
+            "relative/hls_llm_stack",
+            "/opt/../hls_llm_stack",
             "/opt/xx",
             "/srv/services/llm-stack",
         ):
@@ -730,7 +888,7 @@ class TestInstaller(unittest.TestCase):
         config = repository / "config"
         config.mkdir(parents=True)
         example = config / "env.example"
-        link = repository / "litellm"
+        link = repository / "hls_llm_stack"
         for target in (Path("/"), Path("/opt"), self.root / "other"):
             with self.subTest(target=target):
                 link.symlink_to(target, target_is_directory=True)
@@ -742,12 +900,12 @@ class TestInstaller(unittest.TestCase):
                     link.unlink()
 
     def test_fix_settings_uses_install_root_and_rejects_other_names(self) -> None:
-        install_root = self.root / "litellm"
+        install_root = self.root / "hls_llm_stack"
         with patch.dict(os.environ, {"INSTALL_ROOT": str(install_root)}):
             self.assertEqual(fix_settings._install_root(), install_root)
         with patch.dict(os.environ, {"INSTALL_ROOT": "/srv/services/llm-stack"}):
             with self.assertRaisesRegex(
-                setup.InstallationPathError, "must end with 'litellm'"
+                setup.InstallationPathError, "must end with 'hls_llm_stack'"
             ):
                 fix_settings._install_root()
 
@@ -757,24 +915,27 @@ class TestInstaller(unittest.TestCase):
         config.mkdir(parents=True)
         example = config / "env.example"
         for content in (
-            "INSTALL_ROOT=/opt/litellm\n" "LITELLM_BIN=/opt/litellm/venv/bin/litellm\n",
-            "INSTALL_ROOT=/opt/litellm\n"
-            "LITELLM_BIN=/opt/litellm/venv/bin/litellm\n"
-            "LITELLM_BIN=/opt/litellm/venv/bin/litellm\n"
-            "LITELLM_VENV_ACTIVATE=/opt/litellm/venv/bin/activate\n",
+            "INSTALL_ROOT=/opt/hls_llm_stack\n"
+            "LITELLM_BIN=/opt/hls_llm_stack/venv/bin/litellm\n",
+            "INSTALL_ROOT=/opt/hls_llm_stack\n"
+            "LITELLM_BIN=/opt/hls_llm_stack/venv/bin/litellm\n"
+            "LITELLM_BIN=/opt/hls_llm_stack/venv/bin/litellm\n"
+            "LITELLM_VENV_ACTIVATE=/opt/hls_llm_stack/venv/bin/activate\n",
         ):
             with self.subTest(content=content):
                 example.write_text(content)
                 with self.assertRaisesRegex(setup.InstallError, "Cannot validate"):
-                    setup._validate_example_venv_paths(repository, Path("/opt/litellm"))
+                    setup._validate_example_venv_paths(
+                        repository, Path("/opt/hls_llm_stack")
+                    )
 
     def test_configure_only_reports_missing_installation_before_running_wizard(
         self,
     ) -> None:
-        missing = self.root / "missing" / "litellm"
+        missing = self.root / "missing" / "hls_llm_stack"
         error = io.StringIO()
         with (
-            patch.object(setup, "INSTALL_DIR", missing),
+            patch.object(setup, "_configured_install_root", return_value=missing),
             patch.object(sys, "argv", ["setup.py", "--configure-only"]),
             patch.object(setup, "run_setup") as wizard,
             redirect_stderr(error),
@@ -791,7 +952,7 @@ class TestInstaller(unittest.TestCase):
     ) -> None:
         error = io.StringIO()
         with (
-            patch.object(setup, "INSTALL_DIR", self.install),
+            patch.object(setup, "_configured_install_root", return_value=self.install),
             patch.object(sys, "argv", ["setup.py", "--configure-only"]),
             patch.object(Path, "stat", side_effect=PermissionError("access denied")),
             redirect_stderr(error),
@@ -812,7 +973,9 @@ class TestInstaller(unittest.TestCase):
                     marker.write_text(value)
                 error = io.StringIO()
                 with (
-                    patch.object(setup, "INSTALL_DIR", self.install),
+                    patch.object(
+                        setup, "_configured_install_root", return_value=self.install
+                    ),
                     patch.object(sys, "argv", ["setup.py", "--configure-only"]),
                     patch.object(setup, "run_setup") as wizard,
                     redirect_stderr(error),
@@ -826,7 +989,7 @@ class TestInstaller(unittest.TestCase):
     def test_configure_only_allows_current_installation(self) -> None:
         self.installer.write_install_format()
         with (
-            patch.object(setup, "INSTALL_DIR", self.install),
+            patch.object(setup, "_configured_install_root", return_value=self.install),
             patch.object(sys, "argv", ["setup.py", "--configure-only"]),
             patch.object(setup, "run_setup") as wizard,
         ):
@@ -965,7 +1128,7 @@ class TestInstaller(unittest.TestCase):
         ):
             self.installer.remove_existing_installation()
         self.assertTrue((config / "keep").exists())
-        link = self.root / "link" / "litellm"
+        link = self.root / "link" / "hls_llm_stack"
         link.parent.mkdir()
         link.symlink_to(self.install, target_is_directory=True)
         installer = setup.Installer(PROJECT, link, self.home, self.log)

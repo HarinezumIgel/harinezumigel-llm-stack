@@ -2,13 +2,13 @@
 
 ## Quick start
 
-1. Check the [requirements](#requirements). In the checkout's
-   `config/env.example`, keep `INSTALL_ROOT=/opt/litellm` or choose another
-   absolute path ending in `litellm`.
+1. Check the [requirements](#requirements).
 2. From the repository root, run as your normal user and complete the wizard:
    ```bash
    python3 setup.py
    ```
+   Accept `/opt/hls_llm_stack` at the installation-root prompt or enter another
+   absolute path ending in `hls_llm_stack`, at least two directories below `/`.
    **Existing installation?** Stop services first. Typing `DELETE` authorizes
    a fresh install, including a new venv; configuration is backed up and logs
    are retained. See [reinstall or update](#reinstall-or-update).
@@ -45,24 +45,33 @@ Use the installed command, not the checkout's launcher. No shell export of
 
 ### Choose the installation directory
 
-Set `INSTALL_ROOT` in the checkout's `config/env.example` before installing.
-The default is `/opt/litellm`; the installer reads this value, not a shell
-export or a hardcoded setting in `setup.py`.
+Choose the installation root in `setup.py` before installation begins.
+The prompt suggests `INSTALL_ROOT` from the checkout's `config/env.example`,
+which defaults to `/opt/hls_llm_stack`. Press Enter to accept it or enter your
+own path; no example-file edit or shell export is required.
 
 ```dotenv
-INSTALL_ROOT=/opt/litellm
+INSTALL_ROOT=/opt/hls_llm_stack
 LITELLM_VENV_ACTIVATE=${INSTALL_ROOT}/venv/bin/activate
 LITELLM_BIN=${INSTALL_ROOT}/venv/bin/litellm
 ```
 
-Use an absolute path ending in `litellm`, with at least two components below
-`/`, such as `/opt/litellm` or `/srv/services/litellm`. Relative paths, `..`,
+Use an absolute path ending in `hls_llm_stack`, with at least two components below
+`/`, such as `/opt/hls_llm_stack` or `/srv/services/hls_llm_stack`. Relative paths, `..`,
 shallow paths such as `/` and `/opt`, and a different final directory name are
 rejected. Use a real directory, not a symlink.
-The installer checks that the two virtual-environment paths above resolve
-beneath the chosen root before making installation changes.
+The installer validates the suggested root and template venv paths, then
+checks your selection before creating installation logs or changing files.
+It checks again before deletion, retaining the existing mount, symlink,
+backup, and `DELETE` safeguards. The installed environment records the chosen
+`INSTALL_ROOT` and corresponding venv paths; the checkout's examples are unchanged.
 
-All `/opt/litellm` paths below assume the default; substitute your chosen root
+The previous `/opt/litellm` installation is not moved or deleted automatically.
+Stop its services before installing at the new root. Review and transfer any
+needed settings manually; command symlinks are retargeted to the new installation.
+The command names remain `harinezumigel-llm-stack` and `test_configured_models.py`.
+
+All `/opt/hls_llm_stack` paths below assume the default; substitute your chosen root
 if you change it. `MODEL_ROOT` is separate and controls where model files live.
 Set it through the setup wizard; its default is `/opt/models`. The installation
 root's depth and final-name restrictions do not apply to `MODEL_ROOT`.
@@ -122,19 +131,20 @@ For configuration details, see
 [Configure the deployment in the README](README.md#configure-the-deployment).
 
 The wizard runs automatically during installation and updates
-`/opt/litellm/config/`, not the checkout's examples. Manually entered API keys
+`/opt/hls_llm_stack/config/`, not the checkout's examples. Manually entered API keys
 are masked with `*` on a terminal. To change settings later without reinstalling,
 rerun just the wizard on an existing current installation:
 
 ```bash
-/opt/litellm/venv/bin/python /opt/litellm/src/setup.py --configure-only
+/opt/hls_llm_stack/venv/bin/python /opt/hls_llm_stack/src/setup.py --configure-only
 ```
 
 This does not reinstall dependencies or recreate the virtual environment.
 Before creating a setup log or asking questions, it checks `INSTALL_ROOT` in
 the installed `config/env`: the path must be absolute, have at least two
-directory components below `/`, and end in `litellm`, including after resolution.
+directory components below `/`, and end in `hls_llm_stack`, including after resolution.
 Invalid values stop setup with an error.
+This mode also checks the located installation root and does not offer relocation.
 It suggests existing settings that you can accept or override, lets you keep or
 enter your own API keys (regenerating the master key means updating every
 caller), and reports per-model settings declared in
@@ -144,8 +154,18 @@ after reviewing the model code and assessing the risks, or use setup's per-model
 choice: `1` = keep current (default), `2` = enable, `3` = disable.
 Starts never prompt and stop if the declared requirement is not met.
 These declarations are not an exhaustive safety audit. Changed files
-are backed up in `/opt/litellm/old_configs`; existing containers must be
+are backed up in `/opt/hls_llm_stack/old_configs`; existing containers must be
 recreated to apply backend key or remote-code changes.
+
+After a setup error, run a fresh installation from a checkout with `python3 setup.py`.
+Reinstalling replaces installation contents after confirmation, with configuration
+backups retained. If the error persists, obtain a fresh checkout, including its
+`config` directory, without overwriting the existing checkout:
+
+```bash
+git clone https://github.com/HarinezumIgel/harinezumigel-llm-stack.git "$HOME/hls-llm-stack-fresh"
+cd "$HOME/hls-llm-stack-fresh" && python3 setup.py
+```
 
 `VLLM_DOCKER_IMAGE` is the shared image for models without a
 `model_info.docker_image` override. The wizard reports local availability for
@@ -158,8 +178,8 @@ or download model files.
 Review and complete deployment-specific changes as needed:
 
 ```bash
-nano /opt/litellm/config/env
-nano /opt/litellm/config/config.yaml
+nano /opt/hls_llm_stack/config/env
+nano /opt/hls_llm_stack/config/config.yaml
 ```
 
 - `env` — Keep `INSTALL_ROOT` consistent with the installed location. Set
@@ -184,7 +204,7 @@ nano /opt/litellm/config/config.yaml
 Fresh installation and reinstallation initialize configuration from
 `config/env.example` and `config/config.yaml.example`. The configuration-only
 wizard edits the installed files and backs up each changed file in
-`/opt/litellm/old_configs`. Review the configuration before starting services;
+`/opt/hls_llm_stack/old_configs`. Review the configuration before starting services;
 see the [README configuration guide](README.md#configure-the-deployment).
 
 ## Example: Qwen4
@@ -317,7 +337,7 @@ Paths under the chosen installation root:
 - `logs/` — private `setup_*.log` files and LiteLLM proxy logs.
 
 Installer logs are written to `install_logs/` in the checkout and copied to
-`/opt/litellm/install_logs/` when possible. Setup writes a private
-`setup_*.log` under `/opt/litellm/logs/`; answers and secrets are not logged.
+`/opt/hls_llm_stack/install_logs/` when possible. Setup writes a private
+`setup_*.log` under `/opt/hls_llm_stack/logs/`; answers and secrets are not logged.
 Keep configuration backups and service logs private; they can contain sensitive
 data.
