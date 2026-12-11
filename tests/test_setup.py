@@ -40,7 +40,10 @@ class TestSetup(unittest.TestCase):
         self.env = self.config / "env"
         self.yaml = self.config / "config.yaml"
         self.env.write_text(
-            (PROJECT / "config" / "env.example").read_text(encoding="utf-8"),
+            setup._update_environment(
+                (PROJECT / "config" / "env.example").read_text(encoding="utf-8"),
+                {"INSTALL_ROOT": str(self.root)},
+            ),
             encoding="utf-8",
         )
         self.yaml.write_text(
@@ -61,8 +64,16 @@ class TestSetup(unittest.TestCase):
                 return False, None
 
             image_presence = _missing_image
+        remaining = iter(answers)
+
+        def _answer(prompt: str) -> str:
+            answer = next(remaining)
+            if "LiteLLM bind host" in prompt and not answer:
+                return "127.0.0.1"
+            return answer
+
         with (
-            patch("builtins.input", side_effect=answers),
+            patch("builtins.input", side_effect=_answer),
             patch("setup._masked_secret", side_effect=secrets or []),
             patch("setup._docker_image_presence", side_effect=image_presence),
             redirect_stdout(output),
@@ -185,6 +196,56 @@ class TestSetup(unittest.TestCase):
         prompt.assert_not_called()
         self.assertFalse((self.root / "logs").exists())
 
+    def test_configure_only_rejects_mismatched_valid_install_root(self) -> None:
+        self.env.write_text(
+            setup._update_environment(
+                self.env.read_text(), {"INSTALL_ROOT": "/srv/other/hls_llm_stack"}
+            )
+        )
+        (self.root / setup.INSTALL_FORMAT_FILE).write_text(
+            setup.INSTALL_FORMAT_VERSION, encoding="ascii"
+        )
+        old_env = self.env.read_bytes()
+        error = io.StringIO()
+        with (
+            patch.object(setup, "_configured_install_root", return_value=self.root),
+            patch.object(sys, "argv", ["setup.py", "--configure-only"]),
+            patch("builtins.input") as prompt,
+            redirect_stderr(error),
+        ):
+            self.assertEqual(setup.main(), 1)
+        self.assertIn("does not match the located installation", error.getvalue())
+        prompt.assert_not_called()
+        self.assertFalse((self.root / "logs").exists())
+        self.assertEqual(self.env.read_bytes(), old_env)
+
+    def test_setup_rejects_unsafe_stored_model_root_before_prompts(self) -> None:
+        original = self.env.read_text()
+        link = self.root / "root-link"
+        link.symlink_to("/", target_is_directory=True)
+        for root in ("/", "/opt/..", str(link), ""):
+            with self.subTest(root=root):
+                self.env.write_text(
+                    setup._update_environment(original, {"MODEL_ROOT": root})
+                )
+                old_env = self.env.read_bytes()
+                with (
+                    patch("builtins.input") as prompt,
+                    self.assertRaisesRegex(ValueError, "Invalid MODEL_ROOT"),
+                ):
+                    setup.run_setup(self.root)
+                prompt.assert_not_called()
+                self.assertFalse((self.root / "logs").exists())
+                self.assertEqual(self.env.read_bytes(), old_env)
+
+    def test_model_root_prompt_rejects_root_and_accepts_other_absolute_path(
+        self,
+    ) -> None:
+        output = self.run_wizard(["/", "/opt/..", "/models"] + [""] * 11)
+        self.assertEqual(output.count("Invalid value;"), 2)
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["MODEL_ROOT"], "/models")
+
     def test_defaults_generate_private_secrets_and_decline_remote_code(self) -> None:
         old_env = self.env.read_bytes()
         old_yaml = self.yaml.read_bytes()
@@ -218,6 +279,80 @@ class TestSetup(unittest.TestCase):
         for secret in (values["LITELLM_MASTER_KEY"], values["LOCAL_VLLM_API_KEY"]):
             self.assertNotIn(secret, output)
             self.assertNotIn(secret, log.read_text(encoding="utf-8"))
+
+    def test_bind_host_prompt_highlights_external_address(self) -> None:
+        original_env = self.env.read_text()
+        for no_color in (False, True):
+            with self.subTest(no_color=no_color):
+                self.env.write_text(original_env)
+                output = io.StringIO()
+                environment = {"TERM": "xterm"}
+                if no_color:
+                    environment["NO_COLOR"] = "1"
+                with (
+                    patch(
+                        "builtins.input", side_effect=["", "127.0.0.1"] + [""] * 10
+                    ) as prompt,
+                    patch("setup._docker_image_presence", return_value=(False, None)),
+                    patch.object(output, "isatty", return_value=True),
+                    patch.dict(os.environ, environment, clear=True),
+                    redirect_stdout(output),
+                ):
+                    setup.run_setup(self.root)
+                host_prompt = next(
+                    args.args[0]
+                    for args in prompt.call_args_list
+                    if "External IP of this host" in args.args[0]
+                )
+                self.assertNotIn("[127.0.0.1]", host_prompt)
+                if no_color:
+                    self.assertNotIn("\033[", host_prompt)
+                else:
+                    self.assertIn(
+                        "\033[33mExternal IP of this host\033[0m", host_prompt
+                    )
+
+    def test_bind_host_requires_explicit_valid_ip(self) -> None:
+        output = io.StringIO()
+        with (
+            patch(
+                "builtins.input",
+                side_effect=["", "", "localhost", "300.1.1.1", "192.0.2.5"] + [""] * 10,
+            ) as prompt,
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        host_prompts = [
+            item.args[0]
+            for item in prompt.call_args_list
+            if "LiteLLM bind host" in item.args[0]
+        ]
+        self.assertEqual(len(host_prompts), 4)
+        self.assertTrue(all("[" not in item for item in host_prompts))
+        self.assertEqual(output.getvalue().count("Invalid value;"), 3)
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["LITELLM_BIND_HOST"], "192.0.2.5")
+
+    def test_existing_bind_host_is_not_used_when_entry_is_blank(self) -> None:
+        self.env.write_text(
+            setup._update_environment(
+                self.env.read_text(), {"LITELLM_BIND_HOST": "192.0.2.7"}
+            )
+        )
+        output = io.StringIO()
+        with (
+            patch(
+                "builtins.input",
+                side_effect=["", "", "2001:db8::1"] + [""] * 10,
+            ),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        self.assertIn("Invalid value;", output.getvalue())
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["LITELLM_BIND_HOST"], "2001:db8::1")
 
     def test_image_prompt_shows_pull_commands_for_suggested_and_selected_images(
         self,
@@ -327,7 +462,7 @@ class TestSetup(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
             patch.object(output, "isatty", return_value=True),
-            patch("builtins.input", side_effect=[""] * 12),
+            patch("builtins.input", side_effect=["", "127.0.0.1"] + [""] * 10),
             patch("setup._docker_image_presence", return_value=(False, None)),
             redirect_stdout(output),
         ):
@@ -452,7 +587,7 @@ class TestSetup(unittest.TestCase):
     def test_setup_uses_colors_only_on_supported_terminals(self) -> None:
         output = io.StringIO()
         with (
-            patch("builtins.input", side_effect=[""] * 12),
+            patch("builtins.input", side_effect=["", "127.0.0.1"] + [""] * 10),
             patch.object(output, "isatty", return_value=True),
             patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
             redirect_stdout(output),
@@ -552,8 +687,8 @@ class TestSetup(unittest.TestCase):
 
     def test_declined_placeholder_or_interruption_does_not_change_config(self) -> None:
         for answers, secret_answers in (
-            ([""] * 9 + ["no"], [""]),
-            ([""] * 3, []),
+            (["", "127.0.0.1"] + [""] * 7 + ["no"], [""]),
+            (["", "127.0.0.1", ""], []),
         ):
             with self.subTest(answers=answers):
                 old_env = self.env.read_bytes()
@@ -601,6 +736,7 @@ class TestInstaller(unittest.TestCase):
                 ):
                     self.assertEqual(setup.main(), 1)
                 self.assertIn("python3 setup.py", error.getvalue())
+                self.assertIn("To recover if the error persists", error.getvalue())
                 self.assertIn(
                     "git clone https://github.com/HarinezumIgel/"
                     "harinezumigel-llm-stack.git",
@@ -616,6 +752,17 @@ class TestInstaller(unittest.TestCase):
             redirect_stderr(error),
         ):
             self.assertEqual(setup.main(), 0)
+        self.assertNotIn("git clone", error.getvalue())
+
+    def test_invalid_parameters_do_not_show_recovery_commands(self) -> None:
+        error = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["setup.py", "--invalid"]),
+            redirect_stderr(error),
+        ):
+            self.assertEqual(setup.main(), 2)
+        self.assertIn("Usage: python3 setup.py", error.getvalue())
+        self.assertNotIn("To recover", error.getvalue())
         self.assertNotIn("git clone", error.getvalue())
 
     def test_recovery_commands_use_stderr_terminal_colors(self) -> None:
@@ -1384,10 +1531,36 @@ class TestInstaller(unittest.TestCase):
             launcher.read_bytes(), (PROJECT / "src" / launcher.name).read_bytes()
         )
         self.assertTrue(os.access(launcher, os.X_OK))
+        checker = self.install / "src/test_configured_models.py"
+        self.assertEqual(
+            checker.read_bytes(), (PROJECT / "src" / checker.name).read_bytes()
+        )
+        self.assertTrue(os.access(checker, os.X_OK))
         self.assertFalse((self.install / "src/fix_settings.py").exists())
         self.assertTrue((config / "installer-pyyaml-requirements.txt").is_file())
         self.assertEqual(env.stat().st_mode & 0o077, 0)
         self.assertEqual(marker.read_text(), "existing environment")
+
+    def test_local_helper_makes_copied_commands_executable(self) -> None:
+        repository = self.root / "checkout"
+        source_dir = repository / "src"
+        source_dir.mkdir(parents=True)
+        config_dir = repository / "config"
+        config_dir.mkdir()
+        commands = ("harinezumigel-llm-stack.py", "test_configured_models.py")
+        for name in commands:
+            source = source_dir / name
+            source.write_text("#!/usr/bin/env python3\n")
+            source.chmod(0o644)
+        for name in ("env", "config.yaml"):
+            (config_dir / f"{name}.example").write_text("")
+        with redirect_stdout(io.StringIO()):
+            fix_settings.copy_deployment(repository, self.install)
+        for name in commands:
+            installed = self.install / "src" / name
+            self.assertEqual(installed.read_bytes(), (source_dir / name).read_bytes())
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((source_dir / name).stat().st_mode & 0o777, 0o644)
 
     def test_local_helper_backup_failure_prevents_copying(self) -> None:
         config = self.install / "config"

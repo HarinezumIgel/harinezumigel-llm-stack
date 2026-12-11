@@ -91,8 +91,8 @@ Before submitting, test:
 - [ ] Starting a model (new container)
 - [ ] Reusing an existing container
 - [ ] `--recreate` flag works
-- [ ] `--dry-run` shows correct commands without executing
-- [ ] Log viewing (`--logs`)
+- [ ] `--dry-run` previews changes without modifying services (Docker/GPU probes still run)
+- [ ] Log viewing (`--show-log`, `--stream-log`)
 - [ ] Stopping containers (`--stop`)
 - [ ] LiteLLM start/stop
 - [ ] Port conflict detection
@@ -104,16 +104,20 @@ Before submitting, test:
 ```bash
 # Test basic functionality
 harinezumigel-llm-stack --list
-harinezumigel-llm-stack test-model --dry-run
+harinezumigel-llm-stack inference_old --start --dry-run
 
 # Test error handling
-harinezumigel-llm-stack nonexistent-model
 harinezumigel-llm-stack nonexistent-model --start
 
 # Test safety features
-harinezumigel-llm-stack model-name --recreate --dry-run
-harinezumigel-llm-stack --stop all --dry-run
+harinezumigel-llm-stack inference_old --start --recreate --dry-run
+harinezumigel-llm-stack all --stop --dry-run
+test_configured_models.py --preview
 ```
+
+Use a configured model with its image and checkpoint downloaded for start previews.
+`test_configured_models.py` is installed by setup; actual tests stop configured
+services. Keep `--preview` for non-disruptive checks.
 
 ## Safety Considerations
 
@@ -122,10 +126,10 @@ This script manages Docker containers and system processes. When contributing:
 ### Critical Safety Rules
 
 1. **Always respect `dry_run` flag**: Any destructive operation must check `dry_run`
-2. **Container scoping**: Only operate on containers matching `vllm-{model_name}-*` pattern
+2. **Container scoping**: Match a configured model's Docker-safe name and numeric port suffix; do not use broad prefix matching
 3. **Explicit flags**: Destructive operations require explicit user flags (`--recreate`, `--stop`)
-4. **No file modifications**: Script should only read files, never write/delete
-5. **Process safety**: When killing processes, use specific pattern matching
+4. **Scoped file changes**: Configuration edits require explicit setup consent; log writes and cleanup must stay within managed paths and preserve symlink safeguards
+5. **Process safety**: Scope LiteLLM processes to the configured path and signal specific PIDs
 
 ### Before Adding Destructive Operations
 
@@ -156,7 +160,7 @@ Ask yourself:
 ### Features outside scope
 
 - Automatic model downloading (security risk)
-- Modifying config files programmatically (user should control)
+- Unrequested configuration rewrites outside the explicit setup workflow
 - Silent destructive operations (always require explicit flags)
 - Hardcoding configuration values
 
@@ -215,7 +219,7 @@ Any other relevant information
 
 ### Advanced Contributions
 
-- Implement subcommand-based CLI (see ARGS_SUGGESTIONS.md)
+- Implement subcommand-based CLI
 - Add Docker Compose support
 - Add Kubernetes deployment templates
 - Implement model status dashboard
@@ -235,12 +239,12 @@ Any other relevant information
 
 ### Bug Report Template
 
-```markdown
+````markdown
 **Description**
 Brief description of the bug
 
 **Steps to Reproduce**
-1. Run command: `python setupllm.py ...`
+1. Run command: `harinezumigel-llm-stack inference_old --start`
 2. Observe behavior
 
 **Expected Behavior**
@@ -265,7 +269,7 @@ Paste relevant logs here
 ```yaml
 Relevant config.yaml snippet
 ```
-```
+````
 
 ## Questions and Support
 

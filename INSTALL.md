@@ -73,8 +73,8 @@ The command names remain `harinezumigel-llm-stack` and `test_configured_models.p
 
 All `/opt/hls_llm_stack` paths below assume the default; substitute your chosen root
 if you change it. `MODEL_ROOT` is separate and controls where model files live.
-Set it through the setup wizard; its default is `/opt/models`. The installation
-root's depth and final-name restrictions do not apply to `MODEL_ROOT`.
+Its default is `/opt/models`. It must be absolute and must not resolve to `/`.
+The installation root's depth and final-name restrictions do not apply.
 
 ### Run setup
 
@@ -139,12 +139,12 @@ rerun just the wizard on an existing current installation:
 /opt/hls_llm_stack/venv/bin/python /opt/hls_llm_stack/src/setup.py --configure-only
 ```
 
-This does not reinstall dependencies or recreate the virtual environment.
-Before creating a setup log or asking questions, it checks `INSTALL_ROOT` in
-the installed `config/env`: the path must be absolute, have at least two
-directory components below `/`, and end in `hls_llm_stack`, including after resolution.
+This does not reinstall dependencies or relocate the installation.
+Before logging or prompting, setup validates the stored `INSTALL_ROOT`.
+It must resolve to the located installation root.
+`MODEL_ROOT` must be absolute, must not contain `:`, and must not resolve to `/`.
 Invalid values stop setup with an error.
-This mode also checks the located installation root and does not offer relocation.
+Enter a valid LiteLLM bind IP explicitly, even when reconfiguring.
 It suggests existing settings that you can accept or override, lets you keep or
 enter your own API keys (regenerating the master key means updating every
 caller), and reports per-model settings declared in
@@ -157,10 +157,10 @@ These declarations are not an exhaustive safety audit. Changed files
 are backed up in `/opt/hls_llm_stack/old_configs`; existing containers must be
 recreated to apply backend key or remote-code changes.
 
-After a setup error, run a fresh installation from a checkout with `python3 setup.py`.
-Reinstalling replaces installation contents after confirmation, with configuration
-backups retained. If the error persists, obtain a fresh checkout, including its
-`config` directory, without overwriting the existing checkout:
+If an error persists, run `python3 setup.py` from a checkout.
+Reinstalling replaces installation contents after confirmation.
+Configuration backups are retained.
+If the error persists after reinstalling, use a fresh checkout:
 
 ```bash
 git clone https://github.com/HarinezumIgel/harinezumigel-llm-stack.git "$HOME/hls-llm-stack-fresh"
@@ -185,8 +185,9 @@ nano /opt/hls_llm_stack/config/config.yaml
 - `env` — Keep `INSTALL_ROOT` consistent with the installed location. Set
   `MODEL_ROOT`, choose a digest-pinned `VLLM_DOCKER_IMAGE` compatible with your
   NVIDIA driver, and set `LITELLM_BIND_HOST` to `127.0.0.1` or your trusted
-  LAN IP. For local vLLM backends, keep `VLLM_HOST` and `VLLM_BIND_HOST` at
-  `127.0.0.1` to keep backend ports private. See the [network architecture and
+  LAN IP. Fresh setup suggests `127.0.0.1` for `VLLM_HOST` and `VLLM_BIND_HOST`;
+  both can be changed through the wizard. Keep them on loopback for private
+  local backends. See the [network architecture and
   security isolation guidance](SECURITY.md#network-architecture--security-isolation).
 - **Before starting services, replace both `sk-change-me` placeholders with
   strong, randomly generated secrets.** The wizard allows blank or matching
@@ -298,7 +299,7 @@ test_configured_models.py --recreate --preview
 
 Without `--preview`, actual tests stop configured services. Recreation requires
 confirmation and deletes container-local data. See the
-[test_configured_models.py guide](README.md#check-all-configured-models).
+[test_configured_models.py guide](README.md#test_configured_modelspy).
 
 ## Reinstall or update
 

@@ -2211,11 +2211,26 @@ class TestMultiModel(unittest.TestCase):
             reuse_existing=True,
             recreate=False,
         )
-        for state, configured, actual, expected in (
-            (None, (True, True), (False, False), (True, True)),
-            (None, (False, False), (True, True), (False, False)),
-            ("exited", (False, False), (True, True), (True, True)),
-            ("running", (True, True), (False, False), (False, False)),
+        for state, configured, actual, expected, inactive in (
+            (None, (True, True), (False, False), (True, True), None),
+            (None, (False, False), (True, True), (False, False), None),
+            ("exited", (False, False), (True, True), (True, True), None),
+            ("running", (True, True), (True, True), (True, True), None),
+            (
+                "running",
+                (True, True),
+                (False, False),
+                (True, True),
+                "privileged, trust_remote_code",
+            ),
+            ("exited", (True, False), (False, False), (True, False), "privileged"),
+            (
+                "exited",
+                (False, True),
+                (True, False),
+                (True, True),
+                "trust_remote_code",
+            ),
         ):
             with self.subTest(state=state, configured=configured, actual=actual):
                 model.model_info.update(
@@ -2239,6 +2254,67 @@ class TestMultiModel(unittest.TestCase):
                 self.assertEqual(
                     "enables trust_remote_code" in output.getvalue(), expected[1]
                 )
+                if inactive is None:
+                    self.assertNotIn("NOTE: Existing container", output.getvalue())
+                else:
+                    text = output.getvalue()
+                    self.assertIn(f"still disabled in it: {inactive}.", text)
+                    self.assertIn(
+                        "Recreating it with the current configuration will enable "
+                        "them and introduce the risks described above.",
+                        text,
+                    )
+                    self.assertLess(
+                        text.index("*** Assess the risks ***"),
+                        text.index("NOTE: Existing container"),
+                    )
+                    self.assertIn("(configuration)", text)
+
+    def test_security_recommends_recreation_for_retained_enabled_flags(self):
+        model = self.stack.models["model_a"]
+        for configured, actual, retained in (
+            ((False, False), (True, False), "privileged"),
+            ((False, False), (False, True), "trust_remote_code"),
+            ((False, False), (True, True), "privileged, trust_remote_code"),
+            ((True, False), (True, True), "trust_remote_code"),
+            ((False, True), (True, False), "privileged"),
+            ((True, True), (True, True), None),
+            ((False, False), (False, False), None),
+        ):
+            model.model_info.update(
+                privileged=configured[0], trust_remote_code=configured[1]
+            )
+            with (
+                self.subTest(configured=configured, actual=actual),
+                patch.object(
+                    self.stack, "_docker_security_settings", return_value=actual
+                ),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.stack._warn_model_security_settings(
+                    model, "vllm-model_a-8101", reuse=True
+                )
+            text = output.getvalue()
+            if retained is None:
+                self.assertNotIn("RECOMMENDATION:", text)
+            else:
+                self.assertIn(f"disabled in configuration: {retained}.", text)
+                self.assertIn(
+                    "Recreate it with the current configuration to disable "
+                    "these capabilities.",
+                    text,
+                )
+                self.assertIn(
+                    "Recreation removes container-local data; "
+                    "mounted model files are retained.",
+                    text,
+                )
+                self.assertLess(
+                    text.index("*** Assess the risks ***"),
+                    text.index("RECOMMENDATION:"),
+                )
+                if configured == (False, True) and actual == (True, False):
+                    self.assertIn("still disabled in it: trust_remote_code.", text)
 
     def test_required_setting_blocks_untrusted_start_and_allows_explicit_opt_in(self):
         model = self.stack.models["model_a"]
@@ -2317,6 +2393,7 @@ class TestMultiModel(unittest.TestCase):
             ("exited", False, True, None),
             ("running", False, True, None),
             ("exited", False, True, True),
+            ("running", True, False, None),
             ("exited", True, False, True),
             ("exited", None, True, False),
         ):
@@ -2348,6 +2425,11 @@ class TestMultiModel(unittest.TestCase):
                     ),
                     patch.object(
                         self.stack,
+                        "_docker_security_settings",
+                        return_value=(False, actual),
+                    ),
+                    patch.object(
+                        self.stack,
                         "_compare_reused_model_settings",
                         side_effect=partial(
                             app.LLMStack._compare_reused_model_settings, self.stack
@@ -2372,6 +2454,25 @@ class TestMultiModel(unittest.TestCase):
                     rf"trust_remote_code\s+{configured if configured is not None else False}\s+{actual}",
                 )
                 self.assertIn("ERROR: Cannot reuse container", output.getvalue())
+                if actual and not configured:
+                    text = output.getvalue()
+                    self.assertIn("disabled in configuration: trust_remote_code.", text)
+                    self.assertLess(
+                        text.index("RECOMMENDATION:"),
+                        text.index("Model settings differ"),
+                    )
+                if configured is True and not actual:
+                    text = output.getvalue()
+                    self.assertIn("enables trust_remote_code", text)
+                    self.assertIn("still disabled in it: trust_remote_code.", text)
+                    self.assertLess(
+                        text.index("*** Assess the risks ***"),
+                        text.index("NOTE: Existing container"),
+                    )
+                    self.assertLess(
+                        text.index("NOTE: Existing container"),
+                        text.index("Model settings differ"),
+                    )
                 self.assertIn(
                     "\nReview the configuration.\n"
                     "*** Assess the risks and recreate the container if appropriate. ***\n",
@@ -2379,6 +2480,114 @@ class TestMultiModel(unittest.TestCase):
                 )
                 start.assert_not_called()
                 stop.assert_not_called()
+
+    def test_privileged_mismatch_blocks_reuse(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=False,
+            reuse_existing=True,
+            recreate=False,
+        )
+        for state, configured, actual in (
+            ("exited", True, False),
+            ("running", True, False),
+            ("exited", False, True),
+            ("running", False, True),
+        ):
+            model.model_info["privileged"] = configured
+            docker_data = {
+                "HostConfig": {"Privileged": actual},
+                "Config": {"Cmd": ["hls-request-logging"]},
+            }
+            with (
+                self.subTest(state=state, configured=configured, actual=actual),
+                patch.object(self.stack, "_docker_container_state", return_value=state),
+                patch.object(
+                    self.stack,
+                    "_docker_security_settings",
+                    return_value=(actual, False),
+                ),
+                patch.object(
+                    self.stack,
+                    "_compare_reused_model_settings",
+                    side_effect=partial(
+                        app.LLMStack._compare_reused_model_settings, self.stack
+                    ),
+                ),
+                patch.object(
+                    app,
+                    "run_command",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps(docker_data), ""
+                    ),
+                ),
+                patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+                patch.object(
+                    self.stack.preflight_checks, "check_image_update", return_value=None
+                ),
+                patch.object(self.stack, "_docker_start_container") as start,
+                patch.object(self.stack, "_docker_stop_container") as stop,
+                patch.object(self.stack, "_docker_remove_container") as remove,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit) as error,
+            ):
+                app.LLMStack.start_vllm(self.stack, model, options)
+            self.assertEqual(error.exception.code, 1)
+            text = output.getvalue()
+            self.assertRegex(text, rf"privileged\s+{configured}\s+{actual}")
+            self.assertIn("ERROR: Cannot reuse container", text)
+            self.assertIn("uses Docker --privileged", text)
+            start.assert_not_called()
+            stop.assert_not_called()
+            remove.assert_not_called()
+
+    def test_privileged_reuse_requires_verifiable_settings(self):
+        model = self.stack.models["model_a"]
+        model.model_info["privileged"] = False
+        for result in (
+            subprocess.CompletedProcess([], 1, "", "inspection failed"),
+            subprocess.CompletedProcess(
+                [],
+                0,
+                json.dumps(
+                    {
+                        "HostConfig": {},
+                        "Config": {"Cmd": ["hls-request-logging"]},
+                    }
+                ),
+                "",
+            ),
+        ):
+            with (
+                self.subTest(result=result),
+                patch.object(app, "run_command", return_value=result),
+                redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(
+                    RuntimeError, "critical.*privileged|Reuse is blocked"
+                ),
+            ):
+                app.LLMStack._compare_reused_model_settings(
+                    self.stack, model, "vllm-model_a-8101"
+                )
+
+    def test_batch_warns_about_enabled_settings_before_unmet_requirements(self):
+        info = self.data["model_list"][0]["model_info"]
+        info.update(
+            privileged=True,
+            trust_remote_code=True,
+            required_settings={"trust_remote_code": {"value": False}},
+        )
+        self.write_config()
+        with self.assertRaises(SystemExit) as error:
+            self.run_command("--group", "rag", "--start", "--dry-run")
+        self.assertEqual(error.exception.code, 1)
+        text = self.output.getvalue()
+        self.assertIn("uses Docker --privileged", text)
+        self.assertIn("enables trust_remote_code", text)
+        self.assertLess(text.index("*** Assess the risks ***"), text.index("ERROR:"))
+        self.start.assert_not_called()
 
     def test_reuse_failure_risk_advice_is_bright_red(self):
         model = self.stack.models["model_a"]
@@ -2488,6 +2697,7 @@ class TestMultiModel(unittest.TestCase):
     def test_reuse_allows_matching_required_setting(self):
         model = self.stack.models["model_a"]
         model.model_info.update(
+            privileged=False,
             trust_remote_code=True,
             required_settings={
                 "trust_remote_code": {
@@ -2504,7 +2714,7 @@ class TestMultiModel(unittest.TestCase):
             recreate=False,
         )
         docker_data: dict[str, Any] = {
-            "HostConfig": {},
+            "HostConfig": {"Privileged": False},
             "Config": {"Cmd": ["hls-request-logging", "--trust-remote-code"]},
         }
         with (
@@ -2534,6 +2744,7 @@ class TestMultiModel(unittest.TestCase):
     def test_explicit_recreation_does_not_reuse_critical_settings(self):
         model = self.stack.models["model_a"]
         model.model_info.update(
+            privileged=True,
             trust_remote_code=True,
             required_settings={
                 "trust_remote_code": {
@@ -2551,12 +2762,18 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(self.stack, "_docker_security_settings") as inspect_security,
             patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
             patch.object(self.stack, "_docker_remove_container") as remove,
-            redirect_stdout(io.StringIO()),
+            redirect_stdout(io.StringIO()) as output,
         ):
             app.LLMStack.start_vllm(self.stack, model, options)
         self.stack._compare_reused_model_settings.assert_not_called()
+        inspect_security.assert_not_called()
+        self.assertIn("enables trust_remote_code", output.getvalue())
+        self.assertIn("uses Docker --privileged", output.getvalue())
+        self.assertNotIn("NOTE: Existing container", output.getvalue())
+        self.assertNotIn("RECOMMENDATION:", output.getvalue())
         remove.assert_called_once()
 
     def test_reused_container_security_inspection_and_failure(self):
@@ -2576,6 +2793,8 @@ class TestMultiModel(unittest.TestCase):
                     app.LLMStack._docker_security_settings(self.stack, "example"),
                     expected,
                 )
+        model = self.stack.models["model_a"]
+        model.model_info.update(privileged=True, trust_remote_code=True)
         with (
             patch.object(
                 self.stack,
@@ -2584,10 +2803,12 @@ class TestMultiModel(unittest.TestCase):
             ),
             redirect_stdout(io.StringIO()) as output,
         ):
-            self.stack._warn_model_security_settings(
-                self.stack.models["model_a"], "example", reuse=True
-            )
+            self.stack._warn_model_security_settings(model, "example", reuse=True)
         self.assertIn("Cannot determine security settings", output.getvalue())
+        self.assertIn("uses Docker --privileged", output.getvalue())
+        self.assertIn("enables trust_remote_code", output.getvalue())
+        self.assertNotIn("NOTE: Existing container", output.getvalue())
+        self.assertNotIn("RECOMMENDATION:", output.getvalue())
 
     def test_reused_model_settings_compare_docker_configuration(self):
         model = self.stack.models["model_a"]
@@ -2650,9 +2871,15 @@ class TestMultiModel(unittest.TestCase):
                     ),
                     redirect_stdout(output),
                 ):
-                    app.LLMStack._compare_reused_model_settings(
-                        self.stack, model, "example"
-                    )
+                    if different:
+                        with self.assertRaisesRegex(RuntimeError, "privileged"):
+                            app.LLMStack._compare_reused_model_settings(
+                                self.stack, model, "example"
+                            )
+                    else:
+                        app.LLMStack._compare_reused_model_settings(
+                            self.stack, model, "example"
+                        )
                 text = output.getvalue()
                 warning = (
                     "WARNING: Container settings differ from config: "

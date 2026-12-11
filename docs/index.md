@@ -18,24 +18,25 @@ title: Home
 [![Built with LiteLLM](https://img.shields.io/badge/Built%20with-LiteLLM-FF6F61)](https://github.com/BerriAI/litellm)
 [![Built with PyYAML](https://img.shields.io/badge/Built%20with-PyYAML-2C8EBB)](https://github.com/yaml/pyyaml)
 
-> **New: Qwen4 support** — [Watch the live-command demo](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/videos/qwen4-live-demo.mp4).
-
 Manage a host-based [LiteLLM](https://github.com/BerriAI/litellm) proxy and
 [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
 Select models or groups, check configuration, monitor startup, and inspect logs.
+Setup also installs [test_configured_models.py](#test_configured_modelspy) for
+sequential API smoke tests through LiteLLM.
 
 ## Contents
 
 - [Recent changes](#recent-changes)
 - [Quick commands](#quick-commands)
 - [Screenshots](#screenshots)
-- [Videos](#videos)
 - [RAG use case](#use-case-experiment-with-rag-encoders-and-rerankers)
 - [How the components fit together](#how-the-components-fit-together)
 - [LiteLLM security incident](#litellm-october-2026-incident)
 - [Get started](#get-started)
   - [Qwen4 example](#qwen4-example)
+- [Supported configuration](#supported-configuration)
 - [Day-to-day commands](#day-to-day-commands)
+- [test_configured_models.py](#test_configured_modelspy)
 - [Preflight checks](#preflight-checks)
 - [Project resources](#project-resources)
 - [Credits](#credits)
@@ -47,8 +48,8 @@ Select models or groups, check configuration, monitor startup, and inspect logs.
   the Rust frontend. Its CLI alias is `coder`. The supplied checkpoint requires
   a reviewed
   `trust_remote_code: true` opt-in; full-context memory fit is unverified.
-- **Installation:** choose `INSTALL_ROOT` in `config/env.example`, then run
-  `python3 setup.py` to install and configure in one step. It links the command
+- **Installation:** run `python3 setup.py` and choose `INSTALL_ROOT` at the
+  prompt. Setup installs and configures in one step. It links the command
   to the installed launcher and provides a separate `test_configured_models.py`
   command. Reinstalls require
   `DELETE`, preserve logs and configuration backups, and create a fresh venv.
@@ -60,12 +61,15 @@ Select models or groups, check configuration, monitor startup, and inspect logs.
   Missing images include `docker pull` guidance preceded by a license-acceptance
   reminder; no-newer-tag messages explain the applied filters.
 - **Container reuse:** startup compares configured settings with stored Docker
-  settings and provides a recreate command for differences. Privileged and
-  remote-code settings trigger security warnings.
+  settings. Reuse is blocked when a required setting or a configured security
+  setting (`privileged`, `trust_remote_code`) differs or cannot be verified.
+  Risk warnings distinguish configured from retained settings and explain
+  whether recreation would enable or disable them.
+- **Startup status:** `--status` recognizes Uvicorn and Rust frontend completion
+  messages, including colored logs. This reports startup completion, not API health.
 - **Preflight and cleanup:** image updates are reported without pulling.
   Docker log cleanup, including dry-run, requires sudo and rejects symlink paths.
-- **Model loading:** `load_format` is now forwarded to vLLM when configured.
-  Example models use `load_format: auto`.
+- **Added new config fields:** see [README.md: configuration field descriptions](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/README.md#additional-configuration-keys).
 - **`test_configured_models.py`:** `test_configured_models.py --recreate --preview`
   shows the plan without confirmation or service changes; actual tests stop
   configured services.
@@ -90,9 +94,7 @@ test_configured_models.py --recreate --preview
 Docker, GPU, and potentially network checks. Setup installs the
 `test_configured_models.py` command in `~/.local/bin`, pointing to the installed
 script; run it from any directory, not the checkout copy.
-Use `test_configured_models.py --preview` to preview tests without recreating
-containers, or `test_configured_models.py --recreate --preview` to preview
-recreation and tests. Neither preview changes services.
+See [test_configured_models.py](#test_configured_modelspy) for preview and execution options.
 
 `coder` is the configured alias for `qwen4-35b-a3b-fp8`.
 **Before starting, download both its Docker image and the complete Qwen4 LLM
@@ -116,12 +118,6 @@ enabling the required `trust_remote_code` setting.
 
 ### Checking configuration
 ![Configuration check](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/pics/Config_Check.png)
-
-## Videos
-
-- [Qwen4 live-command demo](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/videos/qwen4-live-demo.mp4)
-- [Qwen4 live-command demo (security copy)](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/videos/qwen4-live-demo-security.mp4)
-- [RAG group live-command demo](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/videos/rag-group-live-demo.mp4)
 
 ## Use case: experiment with RAG encoders and rerankers
 
@@ -192,6 +188,9 @@ see [project-specific mitigations](https://github.com/HarinezumIgel/harinezumige
 Run the installed command from any directory. Active configuration is under
 `$INSTALL_ROOT/config/`, not the checkout. No shell export of `INSTALL_ROOT`
 is needed; its loaded value must match the launcher's installation location.
+`MODEL_ROOT` must be absolute and must not resolve to `/`.
+Fresh setup suggests `127.0.0.1` for both vLLM addresses; change them through
+`setup.py` if needed. LiteLLM's bind IP must be entered explicitly.
 To change settings without reinstalling, use the installed wizard:
 
 ```bash
@@ -225,6 +224,31 @@ harinezumigel-llm-stack coder --start
 Starting a group does not stop other groups or unselected models. Stop the old
 workload explicitly before switching if both cannot fit in memory.
 
+## Supported configuration
+
+Edit the installed `$INSTALL_ROOT/config/env` for deployment values and
+`$INSTALL_ROOT/config/config.yaml` for models, groups, and proxy settings.
+See [README.md: configuration field descriptions](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/README.md#additional-configuration-keys)
+for types, defaults, and supported startup requirements.
+
+| Area | Keys / accepted values |
+|---|---|
+| Required `model_info` | Positive `context_length`, `max_input_tokens`, `max_output_tokens`; `gpu_memory_utilization` greater than 0 and at most 1; `model_dir` for startup |
+| Images and containers | `docker_image`, `privileged`, `ipc`, `use_rust_frontend`, `tensor_parallel_size`, `engine_ready_timeout_s`, `disable_flashinfer_autotune` |
+| Loading and capacity | `dtype`, `quantization`, `load_format`, `kv_cache_dtype`, `max_num_seqs`, `max_num_batched_tokens`; `max_model_len` accepts a positive integer or `auto` |
+| Execution and generation | `enforce_eager`, `trust_remote_code`, `enable_prefix_caching`, `enable_chunked_prefill`, `generation_config`, `override_generation_config` |
+| Attention and decoding | `attention_backend`, `attention_config`, `compilation_config`, `structured_outputs_config`, `speculative_config` |
+| Tools and reasoning | `enable_auto_tool_choice`, `tool_call_parser`, `reasoning_parser`, `reasoning_config` |
+| Metadata and requirements | `mode`, `alias`, descriptions, licenses, token/cost metadata, and `required_settings` |
+| Model-entry settings | `model_name`, `litellm_params`, `model_info`, and top-level `rebuild` permission |
+| Groups and proxy | `model_groups`, `router_settings.model_group_alias`, `general_settings.master_key`, and `litellm_settings` |
+
+Boolean model options accept `true`/`false`, 0/1, or recognized boolean strings;
+prefer YAML booleans. Config objects must be JSON-compatible; accepted vLLM
+values depend on the selected image. Unknown metadata does not automatically
+become a vLLM option. See also
+[proxy settings](https://github.com/Harinezumigel/harinezumigel-llm-stack#yaml-structure-and-proxy-settings).
+
 ## Day-to-day commands
 
 Select individual models by name or alias, or use a group. For status and log
@@ -241,7 +265,25 @@ harinezumigel-llm-stack --group rag --start --recreate
 Save diagnostics before cleaning logs. Recreation requires `rebuild: true` for
 each selected backend and deletes container-local data; mounted model files
 remain. Reused containers retain their original settings; comparison inspects
-Docker configuration, not the live process.
+Docker configuration, not the live process. Reuse stops when required or
+configured security settings differ or cannot be verified; recreation is never
+automatic.
+
+## test_configured_models.py
+
+`test_configured_models.py` tests chat, embedding, and reranking models through
+LiteLLM. Preview without service changes:
+
+```bash
+test_configured_models.py --preview
+```
+
+Run `test_configured_models.py` without `--preview` to execute the tests.
+**Actual tests stop LiteLLM and all configured backends**, then start, test,
+and stop selected models sequentially. Add `--models NAME_OR_ALIAS` to select
+models, or `--recreate` to rebuild their containers after confirmation.
+`--recreate --preview` previews recreation without confirmation or service changes.
+See the [full test-script guide](https://github.com/Harinezumigel/harinezumigel-llm-stack#test_configured_modelspy).
 
 ## Preflight checks
 

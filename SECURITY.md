@@ -8,7 +8,10 @@ Only the latest release receives security fixes.
 
 `HarinezumIgel` uses a hybrid deployment model: **LiteLLM runs directly on the Docker host**, while **vLLM backends run inside isolated Docker containers** on the same machine.
 
-This design ensures that only the LiteLLM proxy port is exposed to your network, keeping the internal vLLM backend ports strictly bound to loopback (`127.0.0.1`).
+Fresh setup defaults both `VLLM_BIND_HOST` and `VLLM_HOST` to `127.0.0.1`,
+keeping backends on loopback. These values can be changed through `setup.py`,
+including its installed `--configure-only` mode; loopback binding is not enforced.
+LiteLLM's bind IP must be entered explicitly.
 
 ### Architecture Overview
 
@@ -33,7 +36,8 @@ This design ensures that only the LiteLLM proxy port is exposed to your network,
 ### Security Rationale & Configuration Guidelines
 
 1. **Expose Only LiteLLM:**
-   Clients (such as IDE extensions or client applications) connect exclusively to the LiteLLM proxy (`LITELLM_BIND_HOST` and `LITELLM_PORT`). They never communicate directly with vLLM.
+   In the recommended layout, clients connect to LiteLLM (`LITELLM_BIND_HOST`
+   and `LITELLM_PORT`), not directly to vLLM.
 
 2. **Isolate vLLM Backends:**
    * `VLLM_BIND_HOST` and `VLLM_HOST` **should remain set to `127.0.0.1`** when both LiteLLM and Docker reside on the same target host.
@@ -52,7 +56,8 @@ route at a reverse proxy, and verify the resulting access controls.
 
 ### Firewall Rules (`ufw`)
 
-Since vLLM stays bound to `127.0.0.1`, you only need to manage firewall access for the LiteLLM proxy port (`4000` by default).
+With vLLM bound to `127.0.0.1`, only the LiteLLM proxy port (`4000` by default)
+needs inbound client access.
 
 #### Standard UFW Setup
 
@@ -68,7 +73,8 @@ Since vLLM stays bound to `127.0.0.1`, you only need to manage firewall access f
   ```
 
 * **Allow access from anywhere (Use with caution):**
-  Only recommended if LiteLLM is protected by a strong `LITELLM_MASTER_KEY` or additional authentication layers:
+
+  If this option is choosen, protect LiteLLM by a strong `LITELLM_MASTER_KEY` or additional authentication layers:
   ```bash
   sudo ufw allow 4000/tcp comment 'Allow public LiteLLM access'
   ```
@@ -78,11 +84,14 @@ Since vLLM stays bound to `127.0.0.1`, you only need to manage firewall access f
 > **❗ Docker iptables Bypass:**
 > By default, Docker manages its own `iptables` rules and published container ports may bypass expected `ufw` filtering. As a result, a service exposed with a generic port mapping such as `-p 8000:8000` can become reachable even when `ufw` is configured to deny inbound access.
 >
-> This setup mitigates that risk by enforcing `VLLM_BIND_HOST=127.0.0.1` in `.env`. Docker therefore publishes all vLLM ports **exclusively on the loopback interface** (for example `127.0.0.1:8001->8000/tcp`), preventing external network access to the model endpoints through Docker's port publishing mechanism.
+> The factory default is `VLLM_BIND_HOST=127.0.0.1` in `config/env`. With that
+> setting, Docker publishes backend ports on loopback, for example
+> `127.0.0.1:8001->8000/tcp`. Changing it through `setup.py` or editing the
+> installed environment can expose backends; recreate affected containers to
+> apply a bind change.
 >
-> Docker still creates its normal `iptables` rules, but because the published ports are bound only to `127.0.0.1`, they are accessible only from the local host and are not exposed on external network interfaces.
->
-> Always ensure `VLLM_BIND_HOST` is explicitly set to `127.0.0.1` when containerizing backend models that should remain locally accessible only. For this deployment, where LiteLLM and vLLM run on the same host, `VLLM_HOST` is also intentionally set to `127.0.0.1`. `VLLM_BIND_HOST` restricts Docker port publication to the loopback interface, while `VLLM_HOST` ensures LiteLLM connects to the backend models through that same local interface. Changing one without considering the other may break backend connectivity or unintentionally alter the network exposure model.
+> `VLLM_BIND_HOST` controls port publication; `VLLM_HOST` controls how LiteLLM
+> reaches the backends. Keep both at `127.0.0.1` for the recommended local layout.
 
 > After deployment, verify with `docker ps` that all published ports appear as `127.0.0.1:<port>` rather than `0.0.0.0:<port>` or `<host-ip>:<port>`.
 
@@ -115,14 +124,24 @@ Containers may also have host resources, such as writable mounts or host IPC,
 available independently of these flags. Review the image and the complete
 container configuration before trusting a model or deployment.
 
-The launcher warns when either setting is enabled, displays the risk assessment
+The launcher warns when either setting is enabled in configuration or a reused
+container, independently of `required_settings`, and identifies the source.
+It displays the risk assessment
 on a separate red line in color-capable terminals, and highlights enabled
-settings in startup summaries. Reused containers retain their original
+settings in startup summaries. If a configured setting is still disabled in an
+existing container, a separate note explains that recreation with the current
+configuration will enable it and introduce those risks. The warning concerns
+the enabled capability, not merely a configuration mismatch.
+If the container retains an enabled setting that configuration disables,
+the launcher recommends recreation to disable it. Recreation removes
+container-local data; mounted model files are retained.
+Reused containers retain their original
 settings. For reused containers, the launcher uses `docker inspect` to read
 the privileged setting and look for `--trust-remote-code` in the stored
 container command. It also shows a side-by-side table of configured settings
-that differ. Reuse is blocked if a model-declared required setting or a
-configured `trust_remote_code` differs or cannot be verified; an already-running
+that differ. Reuse is blocked if a model-declared required setting or a configured
+security setting (`privileged` or `trust_remote_code`) differs or cannot be
+verified; an already-running
 container is not stopped automatically. Other inspection failures are warnings.
 Metadata not stored in Docker
 is omitted, and structured values are hidden except for common
@@ -147,18 +166,18 @@ Here are the LiteLLM resources related to this security incident:
 
 ## NVIDIA backend image pinning
 
-The example `VLLM_DOCKER_IMAGE` selects
-`nvcr.io/nvidia/vllm:26.05.post1-py3@sha256:94e21552f644e0c1627464ba89d2f7a4ce7442e196f72afa0bb5d7fba23cbb03`.
-This is the multi-platform manifest index, covering Linux amd64 and arm64.
-The tag is descriptive; the digest determines the content Docker selects.
-Both backend launches and the compatibility probe use this exact reference.
+As of version `1.7.0/160 12/11/2026`, the example `VLLM_DOCKER_IMAGE` is pinned to:
 
-The digest was compared with NVIDIA's registry and the local image's
-`RepoDigests`. To inspect the release without starting it:
+`nvcr.io/nvidia/vllm:26.11-py3@sha256:d773319054eae41f5eea626da6fd72bbdb747b39deaabcae36f62cae9453a0ae`
+
+The tag is descriptive; the digest determines the selected content. Models can
+override this shared image with `model_info.docker_image`, as Qwen4 does.
+Backend launches and compatibility probes use each model's effective image.
+Inspect the registry manifest and local `RepoDigests` without starting a container:
 
 ```bash
-docker buildx imagetools inspect nvcr.io/nvidia/vllm:26.05.post1-py3
-docker image inspect nvcr.io/nvidia/vllm:26.05.post1-py3 --format '{{json .RepoDigests}}'
+docker buildx imagetools inspect nvcr.io/nvidia/vllm:26.11-py3
+docker image inspect nvcr.io/nvidia/vllm:26.11-py3 --format '{{json .RepoDigests}}'
 ```
 
 Docker verifies downloaded manifests and layers against their content digests;

@@ -3614,9 +3614,26 @@ class TestCLIProgramName(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
             self.assertTrue(output.getvalue().startswith("ERROR: llm: "))
             self.assertIn(message, output.getvalue())
-            self.assertEqual(len(output.getvalue().splitlines()), 1)
+            self.assertEqual(len(output.getvalue().splitlines()), 2)
+            self.assertEqual(
+                output.getvalue().splitlines()[1], "For help, run llm --help"
+            )
             self.assertNotIn("usage:", output.getvalue())
-            self.assertNotIn("harinezumigel-llm-stack", output.getvalue())
+
+    def test_parser_error_shows_full_help_command(self) -> None:
+        output = io.StringIO()
+        with (
+            patch.object(
+                sys, "argv", ["/usr/local/bin/harinezumigel-llm-stack", "--invalid"]
+            ),
+            redirect_stderr(output),
+            self.assertRaises(SystemExit),
+        ):
+            harinezumigel_llm_stack.parse_args()
+        self.assertEqual(
+            output.getvalue().splitlines()[-1],
+            "For help, run harinezumigel-llm-stack --help",
+        )
 
     def test_banner_uses_invoked_filename(self) -> None:
         output = io.StringIO()
@@ -3994,6 +4011,53 @@ class TestStackStatus(unittest.TestCase):
     def test_vllm_readiness_uses_logs_since_current_container_start(self) -> None:
         for text, code, expected in (
             ("INFO: Application startup complete.\n", 0, "ready"),
+            (
+                "\033[32mINFO\033[0m:     "
+                "\033[1mApplication startup complete.\033[0m\n",
+                0,
+                "ready",
+            ),
+            (
+                "\033[0;36m(RustFrontend pid=164)\033[0m "
+                "\033[32mINFO\033[0m \033[90m12-11 09:44:47\033[0m "
+                "\033[90m[server/src/lib.rs:485]\033[0m "
+                "OpenAI server is ready to accept requests "
+                '\033[3mbind_address\033[0m\033[2m=\033[0m"0.0.0.0:8000"\n',
+                0,
+                "ready",
+            ),
+            (
+                "\033[33mWARNING\033[0m 12-11 09:44:47 "
+                "[server/src/lib.rs:485] OpenAI server is ready to accept requests\n",
+                0,
+                "starting",
+            ),
+            (
+                "(RustFrontend pid=164) INFO 12-11 09:44:47 "
+                "[server/src/lib.rs:485] OpenAI server is ready to accept requests "
+                'bind_address="0.0.0.0:8000" scheme="http" model="qwen4"\n',
+                0,
+                "ready",
+            ),
+            (
+                "(RustFrontend pid=164) INFO 12-11 09:44:47 "
+                '[server/src/lib.rs:362] starting vLLM server model="qwen4"\n',
+                0,
+                "starting",
+            ),
+            (
+                "(RustFrontend pid=164) WARNING 12-11 09:44:47 "
+                "[server/src/lib.rs:485] OpenAI server is ready to accept requests\n",
+                0,
+                "starting",
+            ),
+            (
+                "(RustFrontend pid=164) INFO 12-11 09:44:47 "
+                "[server/src/lib.rs:485] OpenAI server is ready to accept requests "
+                'bind_address="0.0.0.0:8000"\n',
+                1,
+                "unknown",
+            ),
             ("loading model\n", 0, "starting"),
             ("INFO: Application startup complete.\n", 1, "unknown"),
         ):

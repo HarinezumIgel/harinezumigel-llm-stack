@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import os
 import re
 import secrets
@@ -1097,12 +1098,22 @@ def _required_model_settings(text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def _ask_value(label: str, default: str, valid: Callable[[str], bool]) -> str:
-    while True:
-        answer = (
-            input(terminal_style(f"{label} [{default}]: ", code="36")).strip()
-            or default
+def _ask_value(
+    label: str, default: str, valid: Callable[[str], bool], *, highlight: str = ""
+) -> str:
+    suffix = f" [{default}]" if default else ""
+    prompt = f"{label}{suffix}: "
+    if highlight:
+        before, _, after = prompt.partition(highlight)
+        prompt = (
+            terminal_style(before, code="36")
+            + terminal_style(highlight, code="33")
+            + terminal_style(after, code="36")
         )
+    else:
+        prompt = terminal_style(prompt, code="36")
+    while True:
+        answer = input(prompt).strip() or default
         if (
             "\n" not in answer
             and "\r" not in answer
@@ -1255,19 +1266,51 @@ def _backup_and_write(path: Path, text: str, backup_dir: Path) -> Path:
     return backup_path
 
 
+def _valid_model_root(value: str) -> bool:
+    path = Path(value)
+    if not path.is_absolute() or ":" in value or any(c in value for c in "\n\r\0"):
+        return False
+    try:
+        return path.resolve() != Path("/")
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _valid_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def run_setup(install_dir: Path) -> None:
     """Run the interactive wizard and write a private, secret-free setup log."""
     import yaml
 
     validate_install_dir(install_dir)
     env_path = install_dir / "config" / "env"
+    env_text = env_path.read_text(encoding="utf-8")
     try:
-        values = _read_environment(
-            env_path.read_text(encoding="utf-8"), keys=("INSTALL_ROOT",)
-        )
-        validate_install_dir(Path(values["INSTALL_ROOT"]))
+        values = _read_environment(env_text, keys=("INSTALL_ROOT",))
+        configured_root = Path(values["INSTALL_ROOT"])
+        validate_install_dir(configured_root)
     except ValueError as exc:
         raise ValueError(f"Invalid INSTALL_ROOT in {env_path}: {exc}") from exc
+    if configured_root.resolve() != install_dir.resolve():
+        raise ValueError(
+            f"INSTALL_ROOT in {env_path} does not match the located installation "
+            f"directory {install_dir}."
+        )
+    try:
+        model_root = _read_environment(env_text, keys=("MODEL_ROOT",))["MODEL_ROOT"]
+    except ValueError as exc:
+        raise ValueError(f"Invalid MODEL_ROOT in {env_path}: {exc}") from exc
+    if not _valid_model_root(model_root):
+        raise ValueError(
+            f"Invalid MODEL_ROOT in {env_path}: use an absolute path that does not "
+            "resolve to / and does not contain ':'."
+        )
     log_dir = install_dir / "logs"
     log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -1307,8 +1350,9 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     values = current.copy()
     print(_heading("Every value below can be overridden."))
     print(
-        "Press Enter to accept the suggested value shown in brackets, or type "
-        "your own value to override it. Everything can also be changed later "
+        "Press Enter to accept a suggested value shown in brackets, or type "
+        "your own value. The LiteLLM bind host must be entered explicitly. "
+        "Everything can also be changed later "
         f"in {install_dir / 'config'}."
     )
     print()
@@ -1316,11 +1360,8 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     values["MODEL_ROOT"] = _ask_value(
         "Model root directory",
         current["MODEL_ROOT"],
-        lambda value: Path(value).is_absolute() and ":" not in value,
+        _valid_model_root,
     )
-    host_default = current["LITELLM_BIND_HOST"]
-    if host_default == EXAMPLE_BIND_HOST:
-        host_default = "127.0.0.1"
     print()
     print(_heading("LiteLLM bind address (deployment specific)"))
     print(
@@ -1334,12 +1375,14 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
         print(
             _warn(
                 f"The example value {EXAMPLE_BIND_HOST} is a placeholder, not "
-                "your address. Enter this host's IP (see: ip -brief addr) or "
-                "accept 127.0.0.1 for host-only access."
+                "your address. Enter this host's IP (see: ip -brief addr)."
             )
         )
     values["LITELLM_BIND_HOST"] = _ask_value(
-        "LiteLLM bind host (IP of this host or 127.0.0.1)", host_default, bool
+        "LiteLLM bind host (127.0.0.1 or External IP of this host)",
+        "",
+        _valid_ip_address,
+        highlight="127.0.0.1 or External IP of this host",
     )
     for key, label in (
         ("LITELLM_PORT", "LiteLLM port"),
@@ -1572,7 +1615,7 @@ def _main() -> int:
 
 def main() -> int:
     status = _main()
-    if status:
+    if status and status != 2:
         install_command = terminal_style("python3 setup.py", code="32", file=sys.stderr)
         clone_command = terminal_style(
             "git clone https://github.com/HarinezumIgel/"
@@ -1586,11 +1629,13 @@ def main() -> int:
             file=sys.stderr,
         )
         print(
-            "\nTo recover, run a fresh installation from a repository checkout:\n"
+            "\nTo recover if the error persists, run a fresh installation "
+            "from a repository checkout:\n"
             f"  {install_command}\n"
             "Reinstallation replaces installation contents after confirmation; "
             "configuration is backed up.\n"
-            "If the error persists, get a fresh checkout including config from GitHub:\n"
+            "If the error persists after reinstalling, get a fresh checkout "
+            "including config from GitHub:\n"
             f"  {clone_command}\n"
             f"  {retry_command}",
             file=sys.stderr,

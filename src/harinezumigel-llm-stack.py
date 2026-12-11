@@ -156,7 +156,7 @@ from hls_terminal import (
     terminal_print as print,
 )
 
-__version__ = "1.7.0/157 12/10/2026"
+__version__ = "1.7.0/160 12/11/2026"
 
 
 def style_help(text: str, program: str) -> str:
@@ -184,6 +184,17 @@ def style_help(text: str, program: str) -> str:
 
 LITELLM_TARGETS = ("litellm", "llm-lite", "lite-llm")
 VLLM_CONTAINER_PREFIX = "vllm-"
+MODEL_SECURITY_WARNINGS = {
+    "privileged": "uses Docker --privileged, granting broad host access.",
+    "trust_remote_code": (
+        "enables trust_remote_code, allowing model-provided code to execute."
+    ),
+}
+ANSI_STYLE_PATTERN = re.compile(r"\x1b\[[0-9;:]*m")
+VLLM_STARTUP_COMPLETE_PATTERNS = (
+    re.compile(r"\bINFO:\s+Application startup complete\.\s*$"),
+    re.compile(r"\bINFO\s+.*?\s+OpenAI server is ready to accept requests(?:\s|$)"),
+)
 try:
     INSTALLED_BASE = Path(__file__).resolve().parent.parent
 except (OSError, RuntimeError) as exc:
@@ -768,6 +779,12 @@ def validate_model_requirements(model_name: str, model_info: dict[str, Any]) -> 
     if errors:
         print(f"ERROR: {errors[0]}")
         sys.exit(1)
+
+
+def critical_model_settings(model_info: dict[str, Any]) -> set[str]:
+    """Find declared requirements and configured security-sensitive settings."""
+    requirements = cast(dict[str, Any], model_info.get("required_settings", {}))
+    return set(requirements) | (model_info.keys() & MODEL_SECURITY_WARNINGS.keys())
 
 
 # ---------------------------------------------------------------------------
@@ -1614,11 +1631,20 @@ class LLMStack:
     def _warn_model_security_settings(
         self, model: ModelDeployment, container_name: str, *, reuse: bool
     ) -> None:
+        configured = {
+            setting: as_bool(model.model_info.get(setting, False))
+            for setting in MODEL_SECURITY_WARNINGS
+        }
+        actual: dict[str, bool] | None = None
         if reuse:
             try:
                 privileged, trust_remote_code = self._docker_security_settings(
                     container_name
                 )
+                actual = {
+                    "privileged": privileged,
+                    "trust_remote_code": trust_remote_code,
+                }
             except RuntimeError as exc:
                 print(
                     terminal_style(
@@ -1627,41 +1653,54 @@ class LLMStack:
                         code="33",
                     )
                 )
-                return
-        else:
-            privileged = as_bool(model.model_info.get("privileged", False))
-            trust_remote_code = as_bool(
-                model.model_info.get("trust_remote_code", False)
-            )
-        if privileged:
+        for setting, warning in MODEL_SECURITY_WARNINGS.items():
+            sources: list[str] = []
+            if configured[setting]:
+                sources.append("configuration")
+            if actual is not None and actual[setting]:
+                sources.append("reused container")
+            if not sources:
+                continue
             print(
                 terminal_style(
-                    f"WARNING: Model '{model.name}' uses Docker --privileged, "
-                    "granting broad host access.",
+                    f"WARNING: Model '{model.name}' ({' and '.join(sources)}) {warning}",
                     code="33",
                 )
             )
             print(terminal_style(RISK_WARNING, code="0;91"))
-        if trust_remote_code:
-            print(
-                terminal_style(
-                    f"WARNING: Model '{model.name}' enables trust_remote_code, "
-                    "allowing model-provided code to execute.",
-                    code="33",
+        if actual is not None:
+            inactive = [
+                setting
+                for setting, enabled in configured.items()
+                if enabled and not actual[setting]
+            ]
+            if inactive:
+                print(
+                    f"NOTE: Existing container '{container_name}' was not recreated. "
+                    f"These configured settings are still disabled in it: "
+                    f"{', '.join(inactive)}. Recreating it with the current "
+                    "configuration will enable them and introduce the risks "
+                    "described above."
                 )
-            )
-            print(terminal_style(RISK_WARNING, code="0;91"))
+            retained = [
+                setting
+                for setting, enabled in actual.items()
+                if enabled and not configured[setting]
+            ]
+            if retained:
+                print(
+                    f"RECOMMENDATION: Existing container '{container_name}' still "
+                    "has these settings enabled although disabled in configuration: "
+                    f"{', '.join(retained)}. Recreate it with the current "
+                    "configuration to disable these capabilities. Recreation "
+                    "removes container-local data; mounted model files are retained."
+                )
 
     def _compare_reused_model_settings(
         self, model: ModelDeployment, container_name: str
     ) -> None:
         """Compare model settings with Docker's stored container configuration."""
-        requirements = cast(
-            dict[str, Any], model.model_info.get("required_settings", {})
-        )
-        critical = set(requirements)
-        if "trust_remote_code" in model.model_info:
-            critical.add("trust_remote_code")
+        critical = critical_model_settings(model.model_info)
         result = run_command(
             ["docker", "inspect", "-f", "{{json .}}", container_name], capture=True
         )
@@ -1769,8 +1808,8 @@ class LLMStack:
         mismatches: list[tuple[str, str, str]] = []
         unknown: list[str] = []
         settings = dict(model.model_info)
-        if "trust_remote_code" in critical:
-            settings.setdefault("trust_remote_code", False)
+        for setting in critical & MODEL_SECURITY_WARNINGS.keys():
+            settings.setdefault(setting, False)
         for key, configured in settings.items():
             comparable = True
             known = True
@@ -2157,7 +2196,11 @@ class LLMStack:
             ) as logs:
                 assert logs.stdout is not None
                 for line in logs.stdout:
-                    if re.search(r"\bINFO:\s+Application startup complete\.\s*$", line):
+                    line = ANSI_STYLE_PATTERN.sub("", line)
+                    if any(
+                        pattern.search(line)
+                        for pattern in VLLM_STARTUP_COMPLETE_PATTERNS
+                    ):
                         ready = True
                 returncode = logs.wait()
         except OSError as exc:
@@ -4472,6 +4515,14 @@ Examples:
                 for model in selected_models:
                     errors = required_setting_errors(model.name, model.model_info)
                     if errors:
+                        for selected_model in selected_models:
+                            container = (
+                                f"vllm-{docker_safe_name(selected_model.name)}-"
+                                f"{selected_model.api_base_port}"
+                            )
+                            self._warn_model_security_settings(
+                                selected_model, container, reuse=False
+                            )
                         raise ValueError(errors[0])
             plan = self._batch_start_plan(args, selected_models) if args.start else []
         except (ValueError, RuntimeError) as exc:
@@ -4869,6 +4920,7 @@ def program_name() -> str:
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         print(f"ERROR: {self.prog}: {message}", file=sys.stderr)
+        print(f"For help, run {self.prog} --help", file=sys.stderr)
         self.exit(2)
 
 

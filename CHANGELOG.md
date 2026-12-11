@@ -27,9 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for supported Docker Hub and NVIDIA NGC images without pulling them.
 - Warn when models use Docker privileged mode or trust remote model code,
   including when inspecting reused containers.
-- Add Qwen4 and RAG demo video links to the README and documentation page.
 
 ### Changed
+- Reject mismatched installation roots and model roots resolving to `/` in setup.
+- Show recovery commands when setup exits with an error.
 - Prompt for the installation root before installation changes. Default to
   `/opt/hls_llm_stack` and require that final directory name; preserve the
   existing deletion guards and validate roots in `--configure-only` too.
@@ -60,10 +61,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires a reviewed `trust_remote_code: true` opt-in.
 - Use standard yellow for warnings by default and apply
   `HLS_WARNING_COLOR` consistently, including to previously hard-coded warnings.
-- Move screenshots to `assets/pics` and videos to `assets/videos`; streamline
+- Remove permanently retired demo-video links from the README and landing page.
+- Move screenshots to `assets/pics`; streamline
   the README and landing page with recent changes and command overviews.
 
 ### Fixed
+- Warn about configured security-sensitive settings even when a reused container
+  still has them disabled or startup requirements fail. Preserve risk-assessment
+  messages and explain when recreation would enable the risky capabilities.
+- Recommend recreation to disable security-sensitive settings retained by reused
+  containers when configuration disables them, with a container-local data warning.
 - Keep CLI parameter and model errors concise instead of appending usage or
   full help; explicit `--help` still shows the complete guide.
 - Locate runtime configuration from the resolved installed launcher path before
@@ -72,9 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Document installed `test_configured_models.py` commands and separate
   checkout-based tests from installed runtime use. Clarify that `--check-config` reports missing
   images, while start/dry-run checks report missing model directories.
-- Refuse container reuse when a required setting or configured
-  `trust_remote_code` differs from Docker's stored configuration or cannot be
-  verified; leave already-running containers untouched.
+- Refuse container reuse when a required setting or configured security setting
+  (`privileged` or `trust_remote_code`) differs from Docker's stored configuration
+  or cannot be verified. Use a shared security-setting registry for warnings and
+  critical reuse checks; leave already-running containers untouched.
 - Forward configured `model_info.load_format` to vLLM as `--load-format` and
   compare it with reused container settings.
 - Correct the RAG group examples, coder aliases, ports, and memory budgets in
