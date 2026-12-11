@@ -49,6 +49,7 @@ RUNTIME_MODULES = (
     "hls_selection.py",
     "hls_startup.py",
     "hls_terminal.py",
+    "hls_version.py",
     "harinezumigel-llm-stack.py",
     "test_configured_models.py",
 )
@@ -61,21 +62,20 @@ class InstallError(RuntimeError):
 def _configured_install_root(repository: Path) -> Path:
     example = repository / "config" / "env.example"
     if not example.is_file():
-        install_root = Path(__file__).resolve().parent.parent
-    else:
-        assignments = [
-            line.partition("=")[2].strip()
-            for line in example.read_text(encoding="utf-8").splitlines()
-            if re.match(r"^\s*(?:export\s+)?INSTALL_ROOT=", line)
-        ]
-        if len(assignments) != 1:
-            raise ValueError(
-                f"{example} must contain exactly one INSTALL_ROOT assignment."
-            )
-        values = shlex.split(assignments[0], comments=True)
-        if len(values) != 1 or not values[0]:
-            raise ValueError(f"Cannot safely read INSTALL_ROOT in {example}.")
-        install_root = Path(values[0])
+        raise InstallError(
+            f"Missing {example}; run setup.py from a complete repository checkout."
+        )
+    assignments = [
+        line.partition("=")[2].strip()
+        for line in example.read_text(encoding="utf-8").splitlines()
+        if re.match(r"^\s*(?:export\s+)?INSTALL_ROOT=", line)
+    ]
+    if len(assignments) != 1:
+        raise ValueError(f"{example} must contain exactly one INSTALL_ROOT assignment.")
+    values = shlex.split(assignments[0], comments=True)
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"Cannot safely read INSTALL_ROOT in {example}.")
+    install_root = Path(values[0])
 
     validate_install_dir(install_root)
     return install_root
@@ -540,20 +540,13 @@ class Installer:
                 continue
             shutil.copyfile(source, target)
             target.chmod(0o644)
-        setup_source = self.repository / "setup.py"
-        setup_target = target_dir / "setup.py"
-        if not setup_target.exists() or not os.path.samefile(
-            setup_source, setup_target
-        ):
-            shutil.copyfile(setup_source, setup_target)
-            setup_target.chmod(0o644)
         for name in ("harinezumigel-llm-stack.py", "test_configured_models.py"):
             (target_dir / name).chmod(0o755)
         bin_dir = self.home / ".local" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         for command, script in (
             ("harinezumigel-llm-stack", "harinezumigel-llm-stack.py"),
-            ("test_configured_models.py", "test_configured_models.py"),
+            ("test_configured_models", "test_configured_models.py"),
         ):
             link = bin_dir / command
             if link.is_symlink():
@@ -630,8 +623,10 @@ class Installer:
         subprocess.run(
             [
                 str(self.venv / "bin" / "python"),
-                str(self.install_dir / "src" / "setup.py"),
+                str(self.repository / "setup.py"),
                 "--configure-only",
+                "--install-root",
+                str(self.install_dir),
             ],
             stdout=sys.stdout.terminal if isinstance(sys.stdout, _Tee) else sys.stdout,
             stderr=sys.stderr.terminal if isinstance(sys.stderr, _Tee) else sys.stderr,
@@ -1551,11 +1546,19 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
 
 
 def _main() -> int:
-    if sys.argv[1:] == ["--configure-only"]:
+    arguments = sys.argv[1:]
+    if arguments[:1] == ["--configure-only"] and (
+        len(arguments) == 1
+        or (len(arguments) == 3 and arguments[1] == "--install-root")
+    ):
         try:
-            install_dir = _configured_install_root(REPOSITORY)
+            install_dir = (
+                Path(arguments[2])
+                if len(arguments) == 3
+                else _configured_install_root(REPOSITORY)
+            )
             validate_install_dir(install_dir)
-        except (OSError, UnicodeError, ValueError) as exc:
+        except (InstallError, OSError, UnicodeError, ValueError) as exc:
             print(f"ERROR: Cannot determine installation root: {exc}", file=sys.stderr)
             return 1
         try:
@@ -1607,8 +1610,11 @@ def _main() -> int:
             print(f"ERROR: Setup did not complete: {exc}", file=sys.stderr)
             return 1
         return 0
-    if sys.argv[1:]:
-        print("Usage: python3 setup.py [--configure-only]", file=sys.stderr)
+    if arguments:
+        print(
+            "Usage: python3 setup.py [--configure-only [--install-root PATH]]",
+            file=sys.stderr,
+        )
         return 2
     return _install_main()
 

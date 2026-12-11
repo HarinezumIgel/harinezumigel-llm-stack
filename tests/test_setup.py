@@ -280,7 +280,7 @@ class TestSetup(unittest.TestCase):
             self.assertNotIn(secret, output)
             self.assertNotIn(secret, log.read_text(encoding="utf-8"))
 
-    def test_bind_host_prompt_highlights_external_address(self) -> None:
+    def test_bind_host_prompt_highlights_address_choices(self) -> None:
         original_env = self.env.read_text()
         for no_color in (False, True):
             with self.subTest(no_color=no_color):
@@ -309,7 +309,8 @@ class TestSetup(unittest.TestCase):
                     self.assertNotIn("\033[", host_prompt)
                 else:
                     self.assertIn(
-                        "\033[33mExternal IP of this host\033[0m", host_prompt
+                        "\033[33m127.0.0.1 or External IP of this host\033[0m",
+                        host_prompt,
                     )
 
     def test_bind_host_requires_explicit_valid_ip(self) -> None:
@@ -1046,6 +1047,22 @@ class TestInstaller(unittest.TestCase):
                 finally:
                     link.unlink()
 
+    def test_missing_checkout_examples_fail_before_installation_changes(self) -> None:
+        repository = self.root / "incomplete-checkout"
+        repository.mkdir()
+        error = io.StringIO()
+        with (
+            patch.object(setup, "REPOSITORY", repository),
+            patch("setup.os.geteuid", return_value=1000),
+            patch("builtins.input") as prompt,
+            patch("setup.install_log") as log,
+            redirect_stderr(error),
+        ):
+            self.assertEqual(setup._install_main(), 1)
+        self.assertIn("complete repository checkout", error.getvalue())
+        prompt.assert_not_called()
+        log.assert_not_called()
+
     def test_fix_settings_uses_install_root_and_rejects_other_names(self) -> None:
         install_root = self.root / "hls_llm_stack"
         with patch.dict(os.environ, {"INSTALL_ROOT": str(install_root)}):
@@ -1142,6 +1159,40 @@ class TestInstaller(unittest.TestCase):
         ):
             self.assertEqual(setup.main(), 0)
         wizard.assert_called_once_with(self.install)
+
+    def test_configure_only_uses_explicit_root_instead_of_checkout_default(
+        self,
+    ) -> None:
+        self.installer.write_install_format()
+        with (
+            patch.object(setup, "_configured_install_root") as default_root,
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "setup.py",
+                    "--configure-only",
+                    "--install-root",
+                    str(self.install),
+                ],
+            ),
+            patch.object(setup, "run_setup") as wizard,
+        ):
+            self.assertEqual(setup.main(), 0)
+        default_root.assert_not_called()
+        wizard.assert_called_once_with(self.install)
+
+    def test_configure_only_rejects_unsafe_explicit_root(self) -> None:
+        with (
+            patch.object(
+                sys, "argv", ["setup.py", "--configure-only", "--install-root", "/"]
+            ),
+            patch.object(setup, "run_setup") as wizard,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            self.assertEqual(setup.main(), 1)
+        self.assertIn("Cannot determine installation root", error.getvalue())
+        wizard.assert_not_called()
 
     def test_old_installations_cannot_be_reused_if_cleanup_is_declined(self) -> None:
         marker = self.install / setup.INSTALL_FORMAT_FILE
@@ -1437,20 +1488,7 @@ class TestInstaller(unittest.TestCase):
             link.resolve(), self.install / "src/harinezumigel-llm-stack.py"
         )
         self.installer.install_launcher()
-        self.assertEqual(
-            (self.install / "src/setup.py").read_bytes(),
-            (PROJECT / "setup.py").read_bytes(),
-        )
-        result = subprocess.run(
-            [sys.executable, str(self.install / "src/setup.py"), "--invalid"],
-            cwd=self.root,
-            env={**os.environ, "PYTHONPATH": ""},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("Usage: python3 setup.py", result.stderr)
+        self.assertFalse((self.install / "src/setup.py").exists())
 
     def test_unrelated_directory_at_launcher_path_is_not_removed(self) -> None:
         link = self.home / ".local/bin/harinezumigel-llm-stack"
@@ -1464,7 +1502,7 @@ class TestInstaller(unittest.TestCase):
     def test_installer_links_both_commands_and_retargets_test_script(self) -> None:
         bin_dir = self.home / ".local/bin"
         bin_dir.mkdir(parents=True)
-        test_command = bin_dir / "test_configured_models.py"
+        test_command = bin_dir / "test_configured_models"
         test_command.symlink_to(self.root / "missing-script")
         self.installer.install_launcher()
         self.assertEqual(
@@ -1485,9 +1523,10 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--preview", result.stdout)
         self.assertIn("--recreate", result.stdout)
+        self.assertIn("* test_configured_models ", result.stdout)
 
     def test_test_script_link_preserves_regular_file_until_confirmed(self) -> None:
-        link = self.home / ".local/bin/test_configured_models.py"
+        link = self.home / ".local/bin/test_configured_models"
         link.parent.mkdir(parents=True)
         link.write_text("keep this file")
         with patch.object(self.installer, "ask", return_value=False):
@@ -1552,6 +1591,8 @@ class TestInstaller(unittest.TestCase):
             source = source_dir / name
             source.write_text("#!/usr/bin/env python3\n")
             source.chmod(0o644)
+        setup_source = source_dir / "setup.py"
+        setup_source.write_text("checkout only\n")
         for name in ("env", "config.yaml"):
             (config_dir / f"{name}.example").write_text("")
         with redirect_stdout(io.StringIO()):
@@ -1561,6 +1602,8 @@ class TestInstaller(unittest.TestCase):
             self.assertEqual(installed.read_bytes(), (source_dir / name).read_bytes())
             self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
             self.assertEqual((source_dir / name).stat().st_mode & 0o777, 0o644)
+        self.assertFalse((self.install / "src/setup.py").exists())
+        self.assertEqual(setup_source.read_text(), "checkout only\n")
 
     def test_local_helper_backup_failure_prevents_copying(self) -> None:
         config = self.install / "config"
@@ -1683,7 +1726,16 @@ class TestInstaller(unittest.TestCase):
         ):
             self.installer.run_wizard()
         check.assert_called_once_with(self.installer.venv, require_pinned=True)
-        self.assertIn("--configure-only", run.call_args.args[0])
+        self.assertEqual(
+            run.call_args.args[0],
+            [
+                str(self.installer.venv / "bin/python"),
+                str(PROJECT / "setup.py"),
+                "--configure-only",
+                "--install-root",
+                str(self.install),
+            ],
+        )
         self.assertIn("not included", self.log.getvalue())
 
     def test_wizard_output_goes_to_terminal_not_install_log(self) -> None:

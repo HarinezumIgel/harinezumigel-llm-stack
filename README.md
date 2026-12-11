@@ -41,7 +41,7 @@ Since the last GitHub update:
 
 - **One-step installation:** `python3 setup.py` installs the stack and runs the
   interactive configuration wizard. It creates command symlinks for
-  `harinezumigel-llm-stack` and `test_configured_models.py` in `~/.local/bin`.
+  `harinezumigel-llm-stack` and `test_configured_models` in `~/.local/bin`.
   Reinstallation requires `DELETE`, backs up configuration, retains log/backup
   directories, and always creates a new venv.
 - **Installation paths:** choose `INSTALL_ROOT` at setup's prompt (default
@@ -62,7 +62,7 @@ Since the last GitHub update:
 - **Image checks:** images must already be present locally; registry and
   platform-aware tag checks suggest updates without pulling them. Pull guidance
   includes license-acceptance reminders; no-newer-tag messages explain filters.
-- **`test_configured_models.py` and logs:** `test_configured_models.py --recreate --preview`
+- **`test_configured_models.py` and logs:** `test_configured_models --recreate --preview`
   previews sequential model tests; actual tests stop configured services.
   Log cleanup rejects symlink paths and requires sudo for Docker logs, even in dry-run.
 - **Concise errors:** parameter, model, and configuration errors do not append
@@ -84,8 +84,8 @@ See the [changelog](CHANGELOG.md) for details.
 | Inspect or follow Qwen4 logs | `harinezumigel-llm-stack coder --show-log --tail 100`<br>`harinezumigel-llm-stack coder --stream-log` |
 | Stop Qwen4 | `harinezumigel-llm-stack coder --stop` |
 | Start the alternative RAG workload | `harinezumigel-llm-stack --group rag --start` |
-| Preview model smoke tests | `test_configured_models.py --preview` |
-| Preview model recreation and smoke tests | `test_configured_models.py --recreate --preview` |
+| Preview model smoke tests | `test_configured_models --preview` |
+| Preview model recreation and smoke tests | `test_configured_models --recreate --preview` |
 
 `--check-config` and `--status` are standalone commands. Dry-runs still perform
 Docker, GPU, and potentially network checks. Recreation requires `rebuild: true`
@@ -240,6 +240,17 @@ paths in the installed environment without editing the checkout's examples.
 Invalid paths are rejected before installation changes and checked again before
 deletion. `--configure-only` rejects invalid or mismatched installation roots.
 It cannot relocate an installation.
+`setup.py` stays in the checkout; only runtime scripts are copied into the
+installation. To reconfigure, run from the repository root:
+
+```bash
+/opt/hls_llm_stack/venv/bin/python ./setup.py --configure-only \
+  --install-root /opt/hls_llm_stack
+```
+
+Substitute your installation root in both places. The wizard suggests current
+installed settings, not checkout defaults. Without `--install-root`,
+`--configure-only` uses `INSTALL_ROOT` from the checkout's `config/env.example`.
 Setup requires an explicitly entered LiteLLM bind IP.
 Existing `/opt/litellm` installations are not moved or deleted automatically;
 see [installation-root guidance](INSTALL.md#choose-the-installation-directory).
@@ -255,7 +266,7 @@ See [INSTALL.md](INSTALL.md) for requirements, prompts, and reinstall safety.
 Setup creates two symlinks under `~/.local/bin`:
 
 - `harinezumigel-llm-stack` → `$INSTALL_ROOT/src/harinezumigel-llm-stack.py`
-- `test_configured_models.py` → `$INSTALL_ROOT/src/test_configured_models.py`
+- `test_configured_models` → `$INSTALL_ROOT/src/test_configured_models.py`
 
 Both use installed scripts, not the checkout. Symlink creation failures abort
 installation; existing regular files require confirmation before
@@ -343,7 +354,7 @@ to LiteLLM's `/ui` admin route.
 `VLLM_BIND_HOST` controls where Docker publishes backend ports; `VLLM_HOST`
 is the address LiteLLM uses to reach them. Prefer `127.0.0.1` for both when
 only the local proxy needs access. Both default to `127.0.0.1` in fresh setup
-and can be changed through `setup.py` (or its installed `--configure-only` mode).
+and can be changed through the checkout's `setup.py --configure-only` mode.
 For direct access, use the same reachable
 interface IP for both and restrict access with firewall rules. A loopback
 address cannot reach a container bound only to a LAN IP. Avoid `0.0.0.0`
@@ -875,7 +886,7 @@ Readiness is inferred from startup logs, not current API health; inaccessible
 or unidentifiable logs result in `unknown`. vLLM recognizes both Uvicorn and
 Rust frontend startup-complete messages, including ANSI-colored logs.
 
-| Check | `--check-config` | `--start` | `--start --recreate` | `test_configured_models.py` |
+| Check | `--check-config` | `--start` | `--start --recreate` | `test_configured_models` |
 |---|---|---|---|---|
 | Configuration | All models | All models | All models | All models |
 | Effective image exists | Each distinct image | Selected image if launching | Selected image | Selected images |
@@ -976,16 +987,17 @@ complete RAG workflow.
 
 ## test_configured_models.py
 
-Use `test_configured_models.py` to check configured models end to end through
+Use `test_configured_models` to check configured models end to end through
 LiteLLM: chat completions, embeddings, or reranking, depending on the model.
 Setup installs it in `~/.local/bin`, linked to
 `$INSTALL_ROOT/src/test_configured_models.py`. Run the installed command from
 any directory, not the checkout copy.
+Its startup banner shows the invoked script name and the shared stack version.
 
 Start with a preview:
 
 ```bash
-test_configured_models.py --preview
+test_configured_models --preview
 ```
 
 Preview validates configuration, checks selected images and basic checkpoint
@@ -1000,14 +1012,14 @@ services. Stop client traffic before running:
 
 ```bash
 # Test all configured models with available checkpoint files.
-test_configured_models.py
+test_configured_models
 
 # Test selected models by configured name or alias.
-test_configured_models.py --models guard bge-m3-embedder
+test_configured_models --models guard bge-m3-embedder
 
 # Preview recreation, then recreate and test after confirmation.
-test_configured_models.py --recreate --preview
-test_configured_models.py --recreate
+test_configured_models --recreate --preview
+test_configured_models --recreate
 ```
 
 | Option | Purpose |
@@ -1021,7 +1033,7 @@ test_configured_models.py --recreate
 Recreation deletes container-local data, not mounted model files.
 Results are reported as PASS, FAIL, or SKIP. Failed tests continue after cleanup;
 if a backend cannot be stopped, testing aborts to avoid overlapping models.
-These options belong to `test_configured_models.py`, not the launcher.
+These options belong to `test_configured_models`, not the launcher.
 
 ## Troubleshooting and safety
 

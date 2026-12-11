@@ -50,7 +50,7 @@ sequential API smoke tests through LiteLLM.
   `trust_remote_code: true` opt-in; full-context memory fit is unverified.
 - **Installation:** run `python3 setup.py` and choose `INSTALL_ROOT` at the
   prompt. Setup installs and configures in one step. It links the command
-  to the installed launcher and provides a separate `test_configured_models.py`
+  to the installed launcher and provides a separate `test_configured_models`
   command. Reinstalls require
   `DELETE`, preserve logs and configuration backups, and create a fresh venv.
 - **Configuration discovery:** the installed launcher loads its own `config/env`
@@ -70,7 +70,7 @@ sequential API smoke tests through LiteLLM.
 - **Preflight and cleanup:** image updates are reported without pulling.
   Docker log cleanup, including dry-run, requires sudo and rejects symlink paths.
 - **Added new config fields:** see [README.md: configuration field descriptions](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/README.md#additional-configuration-keys).
-- **`test_configured_models.py`:** `test_configured_models.py --recreate --preview`
+- **`test_configured_models.py`:** `test_configured_models --recreate --preview`
   shows the plan without confirmation or service changes; actual tests stop
   configured services.
 
@@ -87,12 +87,12 @@ harinezumigel-llm-stack coder --start --dry-run
 harinezumigel-llm-stack coder --start
 harinezumigel-llm-stack coder --stream-log
 harinezumigel-llm-stack coder --stop
-test_configured_models.py --recreate --preview
+test_configured_models --recreate --preview
 ```
 
 `--check-config` and `--status` must each be used alone. Dry-runs still perform
 Docker, GPU, and potentially network checks. Setup installs the
-`test_configured_models.py` command in `~/.local/bin`, pointing to the installed
+`test_configured_models` command in `~/.local/bin`, pointing to the installed
 script; run it from any directory, not the checkout copy.
 See [test_configured_models.py](#test_configured_modelspy) for preview and execution options.
 
@@ -191,13 +191,16 @@ is needed; its loaded value must match the launcher's installation location.
 `MODEL_ROOT` must be absolute and must not resolve to `/`.
 Fresh setup suggests `127.0.0.1` for both vLLM addresses; change them through
 `setup.py` if needed. LiteLLM's bind IP must be entered explicitly.
-To change settings without reinstalling, use the installed wizard:
+`setup.py` remains checkout-only. To change settings without reinstalling, run
+the wizard from the repository root using the installed virtualenv:
 
 ```bash
-/opt/hls_llm_stack/venv/bin/python /opt/hls_llm_stack/src/setup.py --configure-only
+/opt/hls_llm_stack/venv/bin/python ./setup.py --configure-only \
+  --install-root /opt/hls_llm_stack
 ```
 
-Substitute your chosen root if different. Reinstalling instead requires typing
+Substitute your chosen root in both places if different. Suggestions come
+from the installed configuration. Reinstalling instead requires typing
 `DELETE`: setup backs up configuration, retains `logs/`, `install_logs/`, and
 `old_configs/`, and replaces everything else, including the venv. Stop running
 services first. Updated examples initialize the new configuration; backups are
@@ -271,14 +274,14 @@ automatic.
 
 ## test_configured_models.py
 
-`test_configured_models.py` tests chat, embedding, and reranking models through
+`test_configured_models` tests chat, embedding, and reranking models through
 LiteLLM. Preview without service changes:
 
 ```bash
-test_configured_models.py --preview
+test_configured_models --preview
 ```
 
-Run `test_configured_models.py` without `--preview` to execute the tests.
+Run `test_configured_models` without `--preview` to execute the tests.
 **Actual tests stop LiteLLM and all configured backends**, then start, test,
 and stop selected models sequentially. Add `--models NAME_OR_ALIAS` to select
 models, or `--recreate` to rebuild their containers after confirmation.

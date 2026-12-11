@@ -21,6 +21,7 @@ from hls_terminal import (
     terminal_print as print,
     terminal_style,
 )
+from hls_version import __version__
 
 
 def _load_launcher() -> Any:
@@ -200,7 +201,7 @@ def _test_model(base: str, key: str, model: Any, max_tokens: int) -> str:
 
 
 def _main() -> int:
-    print_banner("harinezumigel-llm-stack / test_configured_models.py")
+    print_banner(f"{Path(sys.argv[0]).name} {__version__}")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--preview",

@@ -69,7 +69,7 @@ backup, and `DELETE` safeguards. The installed environment records the chosen
 The previous `/opt/litellm` installation is not moved or deleted automatically.
 Stop its services before installing at the new root. Review and transfer any
 needed settings manually; command symlinks are retargeted to the new installation.
-The command names remain `harinezumigel-llm-stack` and `test_configured_models.py`.
+The command names are `harinezumigel-llm-stack` and `test_configured_models`.
 
 All `/opt/hls_llm_stack` paths below assume the default; substitute your chosen root
 if you change it. `MODEL_ROOT` is separate and controls where model files live.
@@ -96,7 +96,7 @@ The installer installs hash-verified LiteLLM **1.108.28 LTS**, Prisma
 under `~/.local/bin`:
 
 - `harinezumigel-llm-stack` → `INSTALL_ROOT/src/harinezumigel-llm-stack.py`
-- `test_configured_models.py` → `INSTALL_ROOT/src/test_configured_models.py`
+- `test_configured_models` → `INSTALL_ROOT/src/test_configured_models.py`
 
 Both point to installed scripts, not the checkout. Existing symlinks are
 replaced; replacing a regular file requires confirmation. Failure to create
@@ -132,13 +132,20 @@ For configuration details, see
 
 The wizard runs automatically during installation and updates
 `/opt/hls_llm_stack/config/`, not the checkout's examples. Manually entered API keys
-are masked with `*` on a terminal. To change settings later without reinstalling,
-rerun just the wizard on an existing current installation:
+are masked with `*` on a terminal. The installer remains in the checkout; it
+is not copied into the installation. To change settings later without
+reinstalling, run just the wizard from the repository root:
 
 ```bash
-/opt/hls_llm_stack/venv/bin/python /opt/hls_llm_stack/src/setup.py --configure-only
+/opt/hls_llm_stack/venv/bin/python ./setup.py --configure-only \
+  --install-root /opt/hls_llm_stack
 ```
 
+Substitute your installation root in both places. During installation, setup
+passes the selected root to the checkout's wizard automatically.
+Without `--install-root`, reconfiguration uses `INSTALL_ROOT` from the
+checkout's `config/env.example` to locate the installation. Suggested values
+come from the installed configuration, not the checkout's examples.
 This does not reinstall dependencies or relocate the installation.
 Before logging or prompting, setup validates the stored `INSTALL_ROOT`.
 It must resolve to the located installation root.
@@ -289,12 +296,12 @@ harinezumigel-llm-stack coder --start
 
 ## test_configured_models.py
 
-The installer also provides `test_configured_models.py` on your `PATH` through
+The installer also provides `test_configured_models` on your `PATH` through
 its `~/.local/bin` symlink. It tests configured models sequentially through
 LiteLLM; preview without service changes:
 
 ```bash
-test_configured_models.py --recreate --preview
+test_configured_models --recreate --preview
 ```
 
 Without `--preview`, actual tests stop configured services. Recreation requires
@@ -323,7 +330,7 @@ Mounted paths and symlinked installation directories are refused.
 A missing or outdated `.hls-install-format` requires a fresh install;
 `--configure-only` also refuses such installations. The marker is written after
 the virtual environment is installed, before the configuration wizard.
-Run the new checkout's `setup.py` when updating: older installed copies cannot
+Run the new checkout's `setup.py` when updating: older checkout versions cannot
 enforce a guard they do not contain. Every install creates a new virtual
 environment without a separate reuse/recreate prompt. Dependencies use the
 updated checkout's reviewed, hash-pinned versions, not an unreviewed latest

@@ -112,11 +112,11 @@ harinezumigel-llm-stack nonexistent-model --start
 # Test safety features
 harinezumigel-llm-stack inference_old --start --recreate --dry-run
 harinezumigel-llm-stack all --stop --dry-run
-test_configured_models.py --preview
+test_configured_models --preview
 ```
 
 Use a configured model with its image and checkpoint downloaded for start previews.
-`test_configured_models.py` is installed by setup; actual tests stop configured
+`test_configured_models` is installed by setup; actual tests stop configured
 services. Keep `--preview` for non-disruptive checks.
 
 ## Safety Considerations

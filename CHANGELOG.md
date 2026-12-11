@@ -5,10 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [12/11/2026 Versin 165]
 
 ### Added
-- Install a `~/.local/bin/test_configured_models.py` symlink to the installed
+- Install a `~/.local/bin/test_configured_models` symlink to the installed
   test script, alongside the launcher command. Document the script by name
   and use its command directly from any working directory.
 - Show a license-review/acceptance reminder before image download commands in
@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including when inspecting reused containers.
 
 ### Changed
+- Keep `setup.py` checkout-only. Run its configuration wizard with the installed
+  virtualenv and an explicit `--install-root`; reconfiguration reads existing
+  installed settings without copying the installer into the deployment.
 - Reject mismatched installation roots and model roots resolving to `/` in setup.
 - Show recovery commands when setup exits with an error.
 - Prompt for the installation root before installation changes. Default to
@@ -47,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starting, explicit digest-pinned Docker pull and Hugging Face commands,
   upstream download URLs, and license/access acceptance requirements.
 - Refresh the landing page with `setup.py`, `--check-config`, installed
-  `test_configured_models.py` commands, and Qwen4 examples. Separate
+  `test_configured_models` commands, and Qwen4 examples. Separate
   checkout-based development tests from installed CLI use in the contributor guide.
 - Read the installation root from `INSTALL_ROOT` in `config/env.example`.
   Reinstallation requires `DELETE`, backs up configuration, preserves
@@ -76,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Locate runtime configuration from the resolved installed launcher path before
   requiring `INSTALL_ROOT`. Reject a configured root that resolves elsewhere
   instead of switching installations; normal use needs no shell export.
-- Document installed `test_configured_models.py` commands and separate
+- Document installed `test_configured_models` commands and separate
   checkout-based tests from installed runtime use. Clarify that `--check-config` reports missing
   images, while start/dry-run checks report missing model directories.
 - Refuse container reuse when a required setting or configured security setting

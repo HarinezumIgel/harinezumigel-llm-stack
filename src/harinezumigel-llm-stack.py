@@ -156,7 +156,7 @@ from hls_terminal import (
     terminal_print as print,
 )
 
-__version__ = "1.7.0/160 12/11/2026"
+from hls_version import __version__
 
 
 def style_help(text: str, program: str) -> str:

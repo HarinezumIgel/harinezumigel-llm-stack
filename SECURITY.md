@@ -9,8 +9,8 @@ Only the latest release receives security fixes.
 `HarinezumIgel` uses a hybrid deployment model: **LiteLLM runs directly on the Docker host**, while **vLLM backends run inside isolated Docker containers** on the same machine.
 
 Fresh setup defaults both `VLLM_BIND_HOST` and `VLLM_HOST` to `127.0.0.1`,
-keeping backends on loopback. These values can be changed through `setup.py`,
-including its installed `--configure-only` mode; loopback binding is not enforced.
+keeping backends on loopback. These values can be changed through the checkout's
+`setup.py --configure-only` mode; loopback binding is not enforced.
 LiteLLM's bind IP must be entered explicitly.
 
 ### Architecture Overview
@@ -166,7 +166,7 @@ Here are the LiteLLM resources related to this security incident:
 
 ## NVIDIA backend image pinning
 
-As of version `1.7.0/160 12/11/2026`, the example `VLLM_DOCKER_IMAGE` is pinned to:
+As of version `1.7.0/162 12/11/2026`, the example `VLLM_DOCKER_IMAGE` is pinned to:
 
 `nvcr.io/nvidia/vllm:26.11-py3@sha256:d773319054eae41f5eea626da6fd72bbdb747b39deaabcae36f62cae9453a0ae`
 

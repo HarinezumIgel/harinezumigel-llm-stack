@@ -3344,11 +3344,11 @@ class TestCLIProgramName(unittest.TestCase):
             env={**os.environ, "INSTALL_ROOT": "/invalid"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(
-            "* harinezumigel-llm-stack / test_configured_models.py *", result.stdout
-        )
+        title = f"* test_configured_models.py {harinezumigel_llm_stack.__version__} *"
+        border = "*" * len(title)
+        self.assertIn(f"{border}\n{title}\n{border}", result.stdout)
         self.assertLess(
-            result.stdout.index("harinezumigel-llm-stack"),
+            result.stdout.index(title),
             result.stdout.index("usage:"),
         )
 
