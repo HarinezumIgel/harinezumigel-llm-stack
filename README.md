@@ -106,12 +106,13 @@ A group is a named, ordered selection in `model_groups` in `config.yaml`.
 `--group rag` applies the command to that group's models and LiteLLM.
 The example defines two RAG groups: `rag` uses Qwen2.5-14B and BGE;
 `rag_old` uses Mistral, Snowflake, and mMARCO. Both include Guard, Judge,
-and LiteLLM:
+and LiteLLM. The `code_assistence` group selects Qwen4 (`coder`) and LiteLLM:
 
 ```yaml
 model_groups:
   rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
   rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
+  code_assistence: [coder, litellm]
 ```
 
 Download every selected model's checkpoint and effective Docker image first.
@@ -515,9 +516,10 @@ request `"model": "qwen4-35b-a3b-fp8"` even when it was started as `coder`.
 
 #### Define reusable groups
 
-Replace the top-level `model_groups` mapping in your installed YAML with this
-mapping, alongside `model_list`. The supplied example already has `rag` and
-`rag_old`; **add `coding` before using the switching commands**:
+The supplied example defines the following `model_groups` alongside
+`model_list`. If your installed configuration predates a group, add it to the
+existing mapping before using it. `--configure-only` does not import groups
+from the example:
 
 ```yaml
 model_groups:
@@ -535,7 +537,7 @@ model_groups:
     - mmarco-reranker
     - snowflake-embedder
     - litellm
-  coding:
+  code_assistence:
     - coder
     - litellm
 ```
@@ -744,12 +746,12 @@ Before switching, stop client traffic. Stop the old group **successfully**
 before starting the new one:
 
 ```bash
-# RAG -> coding (also stops/restarts the shared proxy)
+# RAG -> code assistance (also stops/restarts the shared proxy)
 harinezumigel-llm-stack --group rag --stop &&
-  harinezumigel-llm-stack --group coding --start
+  harinezumigel-llm-stack --group code_assistence --start
 
-# Coding -> RAG
-harinezumigel-llm-stack --group coding --stop &&
+# Code assistance -> RAG
+harinezumigel-llm-stack --group code_assistence --stop &&
   harinezumigel-llm-stack --group rag --start
 ```
 

@@ -121,13 +121,15 @@ enabling the required `trust_remote_code` setting.
 
 ## Use case: experiment with RAG encoders and rerankers
 
-The example defines two groups: `rag` uses Qwen2.5-14B and BGE; `rag_old`
+The example defines two RAG groups: `rag` uses Qwen2.5-14B and BGE; `rag_old`
 uses Mistral, Snowflake, and mMARCO. Both include Guard, Judge, and LiteLLM.
+`code_assistence` selects Qwen4 (`coder`) and LiteLLM.
 
 ```yaml
 model_groups:
   rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
   rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
+  code_assistence: [coder, litellm]
 ```
 
 `--start` creates missing containers and reuses existing ones; stopping does not

@@ -33,8 +33,9 @@ model_groups:
     - mmarco-reranker
     - snowflake-embedder
     - litellm
-
-
+  code_assistence:
+    - coder
+    - litellm
 
 model_list:
   # IMPORTANT:

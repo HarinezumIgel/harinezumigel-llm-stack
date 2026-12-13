@@ -216,8 +216,10 @@ nano /opt/hls_llm_stack/config/config.yaml
 Fresh installation and reinstallation initialize configuration from
 `config/env.example` and `config/config.yaml.example`. The configuration-only
 wizard edits the installed files and backs up each changed file in
-`/opt/hls_llm_stack/old_configs`. Review the configuration before starting services;
-see the [README configuration guide](README.md#configure-the-deployment).
+`/opt/hls_llm_stack/old_configs`; it does not import new groups from the example.
+Add any missing groups, such as `code_assistence`, to the installed `model_groups`
+mapping. Review the configuration before starting services; see the
+[README configuration guide](README.md#configure-the-deployment).
 
 ## Example: Qwen4
 
