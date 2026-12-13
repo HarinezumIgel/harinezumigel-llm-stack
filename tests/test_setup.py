@@ -723,6 +723,22 @@ class TestInstaller(unittest.TestCase):
         self.log = io.StringIO()
         self.installer = setup.Installer(PROJECT, self.install, self.home, self.log)
 
+    def test_docker_check_failure_suggests_permission_and_diagnostics(self) -> None:
+        failure = subprocess.CalledProcessError(
+            1, ["docker", "info"], stderr="permission denied"
+        )
+        with (
+            patch("setup._check_environment", return_value=None),
+            patch("setup.shutil.which", return_value="/usr/bin/docker"),
+            patch("setup._run", side_effect=failure) as run,
+            self.assertRaises(setup.InstallError) as raised,
+        ):
+            self.installer.check_prerequisites()
+        run.assert_called_once_with(["docker", "info"], capture=True)
+        self.assertIn("permission", str(raised.exception))
+        self.assertIn("docker info", str(raised.exception))
+        self.assertIs(raised.exception.__cause__, failure)
+
     def test_setup_errors_show_recovery_commands(self) -> None:
         for args in (["setup.py"], ["setup.py", "--configure-only"]):
             with self.subTest(args=args):

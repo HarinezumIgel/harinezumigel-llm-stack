@@ -325,7 +325,10 @@ class Installer:
         try:
             _run(["docker", "info"], capture=True)
         except subprocess.CalledProcessError as exc:
-            raise InstallError("Docker daemon is not available.") from exc
+            raise InstallError(
+                "Docker check failed. Ensure the Docker daemon is running and "
+                "your user has permission to access it; run 'docker info' for details."
+            ) from exc
         if shutil.which("nvidia-smi"):
             try:
                 info = _run(

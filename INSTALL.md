@@ -91,6 +91,10 @@ There is no separate `install.sh` or configuration command required for the
 initial installation. The installer may prompt for your sudo password in the
 terminal when creating the installation directory or installing system packages.
 
+If the Docker prerequisite check fails, run `docker info` as the same user to
+see whether the daemon is stopped or access is denied. Docker group membership
+grants root-equivalent privileges; do not run the installer as root.
+
 The installer installs hash-verified LiteLLM **1.108.28 LTS**, Prisma
 **0.15.0**, and pip-installed PyYAML **6.0.3**. It creates two command symlinks
 under `~/.local/bin`:
