@@ -6,47 +6,29 @@ Only the latest release receives security fixes.
 
 ## Network Architecture & Security Isolation
 
-`HarinezumIgel` uses a hybrid deployment model: **LiteLLM runs directly on the Docker host**, while **vLLM backends run inside isolated Docker containers** on the same machine.
+The deployment is migrating to per-model Unix sockets. New vLLM containers use
+Docker's `none` network, private IPC, and no published backend ports. Each
+container receives only its own socket directory; the parent socket directory
+is private to the launcher user. This does not isolate a model from data in
+its other mounts or from processes running as that user.
 
-Fresh setup defaults both `VLLM_BIND_HOST` and `VLLM_HOST` to `127.0.0.1`,
-keeping backends on loopback. These values can be changed through the checkout's
-`setup.py --configure-only` mode; loopback binding is not enforced.
-LiteLLM's bind IP must be entered explicitly.
+LiteLLM uses Docker's `none` network and its socket callback. A host listener
+forwards to its Unix socket, with no Docker-published port. It relies on UFW:
+if UFW is disabled or its rules are absent, the listener may be reachable.
+UFW filtering and restart/reload behavior have not been verified. Existing port-based
+containers are not stopped or migrated automatically; inspect and stop them
+explicitly when appropriate.
+The listener forwards raw TCP without TLS and does not preserve the client's
+source IP for LiteLLM. Do not rely on LiteLLM-side client-IP controls.
 
-### Architecture Overview
+Isolated tests using the LiteLLM proxy and socket callback reached stand-in
+backends through separate Unix sockets for chat, embeddings, streamed tool
+calls, and reranking. A loopback-only test also forwarded a request through
+the host ingress and LiteLLM to a socket backend. These tests do not validate
+real models, production configuration, resource management, or UFW filtering.
 
-```text
-[ Client / Copilot ] (e.g., LAN / External)
-         │
-         ▼ (Port specified by LITELLM_PORT, e.g., 4000)
-┌────────────────────────────────────────────────────────────┐
-│ HOST SYSTEM                                                │
-│                                                            │
-│  [ LiteLLM Proxy ] (Binds to LITELLM_BIND_HOST)            │
-│         │                                                  │
-│         │ (Internal loopback routing: http://127.0.0.1)    │
-│         ▼                                                  │
-│  [ Docker Engine ]                                         │
-│         │                                                  │
-│         └──────► [ vLLM Container ] (Port 8000)            │
-│                  (Binds ONLY to VLLM_BIND_HOST=127.0.0.1)  │
-└────────────────────────────────────────────────────────────┘
-```
-
-### Security Rationale & Configuration Guidelines
-
-1. **Expose Only LiteLLM:**
-   In the recommended layout, clients connect to LiteLLM (`LITELLM_BIND_HOST`
-   and `LITELLM_PORT`), not directly to vLLM.
-
-2. **Isolate vLLM Backends:**
-   * `VLLM_BIND_HOST` and `VLLM_HOST` **should remain set to `127.0.0.1`** when both LiteLLM and Docker reside on the same target host.
-   * This prevents backend vLLM ports from leaking onto your LAN or public network interfaces via Docker port publishing.
-   * **Warning:** Do not pair a LAN-facing `VLLM_HOST` with a loopback `VLLM_BIND_HOST`, as this will result in connection-refused errors.
-
-3. **Access Control:**
-   * Bind `LITELLM_BIND_HOST` carefully: use `127.0.0.1` for local-only access, a specific LAN IP (e.g., `192.168.100.50`) for trusted network access, or `0.0.0.0` with extreme caution.
-   * Always secure your LiteLLM instance with a strong master key (`LITELLM_MASTER_KEY`) when opening it up beyond localhost.
+Bind `LITELLM_BIND_HOST` carefully, use a
+strong `LITELLM_MASTER_KEY`, and restrict access to trusted clients.
 
 ### LiteLLM admin UI
 
@@ -56,8 +38,8 @@ route at a reverse proxy, and verify the resulting access controls.
 
 ### Firewall Rules (`ufw`)
 
-With vLLM bound to `127.0.0.1`, only the LiteLLM proxy port (`4000` by default)
-needs inbound client access.
+The following UFW examples apply to a host process. They do **not** establish
+adequate protection for a Docker-published proxy port.
 
 #### Standard UFW Setup
 
@@ -84,16 +66,9 @@ needs inbound client access.
 > **❗ Docker iptables Bypass:**
 > By default, Docker manages its own `iptables` rules and published container ports may bypass expected `ufw` filtering. As a result, a service exposed with a generic port mapping such as `-p 8000:8000` can become reachable even when `ufw` is configured to deny inbound access.
 >
-> The factory default is `VLLM_BIND_HOST=127.0.0.1` in `config/env`. With that
-> setting, Docker publishes backend ports on loopback, for example
-> `127.0.0.1:8001->8000/tcp`. Changing it through `setup.py` or editing the
-> installed environment can expose backends; recreate affected containers to
-> apply a bind change.
->
-> `VLLM_BIND_HOST` controls port publication; `VLLM_HOST` controls how LiteLLM
-> reaches the backends. Keep both at `127.0.0.1` for the recommended local layout.
-
-> After deployment, verify with `docker ps` that all published ports appear as `127.0.0.1:<port>` rather than `0.0.0.0:<port>` or `<host-ip>:<port>`.
+> Before enabling any Docker-published ingress, verify Docker-aware firewall
+> guards and fail-closed behavior across restarts. Ordinary UFW incoming rules
+> alone are not sufficient. New vLLM containers do not publish ports.
 
 ## Model remote code and container privileges
 
@@ -104,8 +79,8 @@ privileged: false
 trust_remote_code: false
 ```
 
-Both default to `false` when omitted. The launcher passes the corresponding
-flag only when the setting is enabled for a new container.
+Both default to `false` when omitted. The socket launcher rejects privileged
+containers and shared host IPC.
 
 - **`trust_remote_code`:** Enables vLLM's `--trust-remote-code`, allowing
   model-provided code to execute in the container. Review the checkpoint code
@@ -115,40 +90,19 @@ flag only when the setting is enabled for a new container.
   models before starting them and explains the required opt-in. Leaving it
   disabled does not make the container image or other dependencies inherently
   safe.
-- **`privileged`:** Enables Docker's `--privileged`, granting broad host device
-  access and weakening container isolation. Leave it disabled unless required
-  and you accept the risks. This setting is separate from the container user:
-  a non-privileged container can still run as root.
+- **`privileged`:** Docker's `--privileged` grants broad host access. The socket
+  launcher rejects this setting. A non-privileged container can still run as root.
 
-Containers may also have host resources, such as writable mounts or host IPC,
+Containers may also have host resources, such as writable mounts,
 available independently of these flags. Review the image and the complete
 container configuration before trusting a model or deployment.
 
-The launcher warns when either setting is enabled in configuration or a reused
-container, independently of `required_settings`, and identifies the source.
-It displays the risk assessment
-on a separate red line in color-capable terminals, and highlights enabled
-settings in startup summaries. If a configured setting is still disabled in an
-existing container, a separate note explains that recreation with the current
-configuration will enable it and introduce those risks. The warning concerns
-the enabled capability, not merely a configuration mismatch.
-If the container retains an enabled setting that configuration disables,
-the launcher recommends recreation to disable it. Recreation removes
-container-local data; mounted model files are retained.
-Reused containers retain their original
-settings. For reused containers, the launcher uses `docker inspect` to read
-the privileged setting and look for `--trust-remote-code` in the stored
-container command. It also shows a side-by-side table of configured settings
-that differ. Reuse is blocked if a model-declared required setting or a configured
-security setting (`privileged` or `trust_remote_code`) differs or cannot be
-verified; an already-running
-container is not stopped automatically. Other inspection failures are warnings.
-Metadata not stored in Docker
-is omitted, and structured values are hidden except for common
-speculative-decoding fields to avoid displaying arbitrary data. The launcher
-does not inspect the running process or verify its effective behavior. To apply
-a change, explicitly recreate the existing container with `--start --recreate`;
-the model entry must have `rebuild: true`.
+Reused containers retain their original settings. The launcher inspects
+socket-container isolation and configured security settings and blocks reuse
+if critical settings cannot be verified. It does not inspect the running
+process or prove its effective behavior. Recreating a container removes its
+container-local data; mounted model files are retained. The model entry must
+have `rebuild: true` to permit `--start --recreate`.
 
 ## LiteLLM October 2026 Incident
 

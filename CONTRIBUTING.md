@@ -32,7 +32,7 @@ python3 -m venv .venv
 .venv/bin/pip install pyyaml pylint
 
 # Tests use examples and temporary fixtures, not a live installation
-PYTHON=.venv/bin/python ./run_tests.sh
+PYTHON=.venv/bin/python ./run_tests.py
 ```
 
 For manual CLI testing, follow [INSTALL.md](INSTALL.md) to create a deployment

@@ -5,10 +5,12 @@ from __future__ import annotations
 import codecs
 import builtins
 import datetime
+import http.client
 import json
 import os
 import selectors
 import shlex
+import socket
 import subprocess
 import time
 from collections.abc import Callable
@@ -25,10 +27,15 @@ class StartupError(RuntimeError):
 
 @dataclass(frozen=True)
 class BackendHandle:
-    """The actual container and published endpoint being monitored."""
+    """The actual container and its HTTP or Unix-socket health endpoint."""
 
     container: str
-    health_url: str
+    health_url: str | None = None
+    socket_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if bool(self.health_url) == bool(self.socket_path):
+            raise ValueError("A backend needs exactly one health endpoint")
 
 
 @dataclass(frozen=True)
@@ -46,17 +53,22 @@ class StartupJob:
     mode: str = "inference"
 
 
-def group_startup_jobs(jobs: list[StartupJob]) -> dict[str, list[StartupJob]]:
-    """Group display rows by mode, retaining first-seen category and target order."""
-    groups: dict[str, list[StartupJob]] = {}
+def startup_category(mode: str) -> str:
+    """Return the display category for a backend mode."""
     labels = {
         "inference": "Inference",
         "embedding": "Embeddings",
         "rerank": "Reranking",
         "proxy": "Proxy",
     }
+    return labels.get(mode, mode)
+
+
+def group_startup_jobs(jobs: list[StartupJob]) -> dict[str, list[StartupJob]]:
+    """Group display rows by mode, retaining first-seen category and target order."""
+    groups: dict[str, list[StartupJob]] = {}
     for job in jobs:
-        label = labels.get(job.mode, job.mode)
+        label = startup_category(job.mode)
         groups.setdefault(label, []).append(job)
     return groups
 
@@ -70,6 +82,7 @@ def run_startup(
     program: str,
     format_line: Callable[[str], str],
     diagnose: Callable[[StartupJob], None],
+    show_connections: Callable[[], None] | None = None,
 ) -> int:
     """Execute a validated sequence, retaining backends on failure or interruption."""
     results = ["not loaded"] * len(jobs)
@@ -84,7 +97,9 @@ def run_startup(
             if not job.monitor:
                 results[index] = "started"
                 continue
-            if job.backend is None or job.port is None:
+            if job.backend is None or (
+                job.port is None and job.backend.socket_path is None
+            ):
                 raise StartupError(f"Missing readiness endpoint for {job.name}")
             since = (
                 datetime.datetime.now(datetime.timezone.utc).isoformat(
@@ -107,10 +122,18 @@ def run_startup(
                 since=since,
             )
             results[index] = "ready"
-            message = f"READY: {job.label} - port {job.port}"
+            message = f"READY: {job.label}"
             border = "=" * (len(message) + 4)
             banner = f"{border}\n| {message} |\n{border}"
-            print(f"\n{terminal_style(banner, code='1;32')}\n", flush=True)
+            endpoint = (
+                f"Socket: {job.backend.socket_path}"
+                if job.backend.socket_path is not None
+                else f"Port: {job.port}"
+            )
+            print(
+                f"\n{terminal_style(banner, code='1;32')}\n{endpoint}\n",
+                flush=True,
+            )
         except KeyboardInterrupt:
             results[index] = "interrupted"
             print("\nStartup interrupted; started containers are left running.")
@@ -131,14 +154,23 @@ def run_startup(
         for job, result in zip(jobs, results):
             if result == "not loaded":
                 print(f"WARNING: {job.label} has not been loaded.")
+    if not dry_run and show_connections is not None:
+        show_connections()
     print("\n=== Startup summary ===")
     results_by_name = {job.name: result for job, result in zip(jobs, results)}
     for category, members in group_startup_jobs(jobs).items():
         print("\n" + terminal_style(category, accent=True))
         for job in members:
             result = results_by_name[job.name]
-            port = f"port={job.port}" if job.port is not None else "no readiness check"
-            print(f"{job.label:<24} {result:<16} {port}")
+            if job.backend is not None and job.backend.socket_path is not None:
+                endpoint = f"socket={job.backend.socket_path}"
+            else:
+                endpoint = (
+                    f"port={job.port}"
+                    if job.port is not None
+                    else "no readiness check"
+                )
+            print(f"{job.label:<24} {result:<16} {endpoint}")
     return exit_code
 
 
@@ -185,6 +217,28 @@ def health_ready(url: str, timeout: float = 2.0) -> bool:
             return response.status == 200
     except (URLError, TimeoutError, ConnectionError):
         return False
+
+
+def unix_health_ready(path: str, timeout: float = 2.0) -> bool:
+    """Probe a backend's health endpoint through its Unix socket."""
+    connection = http.client.HTTPConnection("localhost", timeout=timeout)
+    try:
+        connection.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.sock.settimeout(timeout)
+        connection.sock.connect(path)
+        connection.request("GET", "/health")
+        return connection.getresponse().status == 200
+    except (
+        FileNotFoundError,
+        ConnectionError,
+        TimeoutError,
+        http.client.RemoteDisconnected,
+    ):
+        return False
+    except (OSError, http.client.HTTPException) as exc:
+        raise StartupError(f"Cannot check Unix socket {path}: {exc}") from exc
+    finally:
+        connection.close()
 
 
 class StartupMonitor:
@@ -246,11 +300,16 @@ class StartupMonitor:
                             f"Readiness timeout after {timeout:g}s; "
                             f"{backend.container} is still {status}"
                         )
-                    if status == "running" and health_ready(
-                        backend.health_url,
-                        min(2.0, remaining),
-                    ):
-                        break
+                    if status == "running":
+                        probe_timeout = min(2.0, remaining)
+                        if backend.socket_path is not None:
+                            ready = unix_health_ready(backend.socket_path, probe_timeout)
+                        elif backend.health_url is not None:
+                            ready = health_ready(backend.health_url, probe_timeout)
+                        else:
+                            raise StartupError("Missing backend health endpoint")
+                        if ready:
+                            break
                     if show_logs and follower is None:
                         command = [
                             "docker",

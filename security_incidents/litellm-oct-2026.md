@@ -5,13 +5,10 @@ See:
 - [Upstream advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 - [Upstream investigation](https://docs.litellm.ai/blog/security-incident-oct-21-2026-attack-chain)
 
-### Current installer pins
-
-The installer currently pins LiteLLM **1.108.28 LTS**, Prisma **0.15.0**, and
-pip-installed PyYAML **6.0.3**. Their wheel artifacts are SHA-256 verified.
-Other proxy dependencies are resolved by pip rather than locked as a complete
-dependency set. The 1.106.2 pin described below was the initial incident
-response, not the current installer pin. See [installation details](../INSTALL.md).
+> **Historical record:** Installer and launcher mitigations described below
+> applied to the previous native LiteLLM installation. They are no longer
+> active: the current installer does not install native LiteLLM, and proxy
+> startup is disabled. See [installation details](../INSTALL.md).
 
 Upstream's [October incident advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 identifies **1.107.0** as compromised on **both PyPI and official Docker
@@ -81,11 +78,11 @@ advisory. It selects a specific Linux aarch64/x86_64 glibc/musl wheel from
 files.pythonhosted.org together with its pinned SHA-256 hash.
 Pip verifies the hash and reinstalls the wheel without using its download cache,
 including when reusing an existing environment. The pin and artifact identity
-are maintained in [hls_litellm_security.py](../src/hls_litellm_security.py);
+were maintained in the former `hls_litellm_security.py`;
 new releases require an explicit reviewed update.
 
 Prisma **0.15.0** and PyYAML **6.0.3** are explicitly version- and
-hash-pinned in [installer-prisma-requirements.txt](../config/installer-prisma-requirements.txt)
+hash-pinned in the former `installer-prisma-requirements.txt`
 and [installer-pyyaml-requirements.txt](../config/installer-pyyaml-requirements.txt).
 LiteLLM 1.106.2 declares
 `prisma>=0.11.0,<1.0`; this project selects Prisma 0.15.0 within that

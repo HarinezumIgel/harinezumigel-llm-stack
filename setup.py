@@ -28,27 +28,32 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from hls_terminal import RISK_WARNING, terminal_print as print, terminal_style
 from hls_model_validation import required_setting_warning
+from hls_unix_sockets import validate_socket_root
+from hls_install_format import (
+    INSTALL_FORMAT_FILE,
+    INSTALL_FORMAT_VERSION,
+    validate_installation_format,
+)
 
-from hls_litellm_security import (
+from hls_paths import (
     InstallationPathError,
-    LiteLLMSecurityError,
-    check_litellm_environment,
     validate_install_dir,
 )
 
 REPOSITORY = Path(__file__).resolve().parent
-# Increment when an installer change requires recreating older installations.
-INSTALL_FORMAT_VERSION = "1"
-INSTALL_FORMAT_FILE = ".hls-install-format"
 RUNTIME_MODULES = (
-    "hls_litellm_security.py",
+    "hls_install_format.py",
+    "hls_litellm_socket.py",
+    "hls_paths.py",
     "hls_model_validation.py",
     "hls_preflight.py",
+    "hls_proxy_ingress.py",
     "hls_request_logging.py",
     "hls_safe_logs.py",
     "hls_selection.py",
     "hls_startup.py",
     "hls_terminal.py",
+    "hls_unix_sockets.py",
     "hls_version.py",
     "harinezumigel-llm-stack.py",
     "test_configured_models.py",
@@ -57,6 +62,11 @@ RUNTIME_MODULES = (
 
 class InstallError(RuntimeError):
     """Installation cannot continue safely."""
+
+
+def _validate_install_root(path: Path) -> None:
+    validate_install_dir(path)
+    validate_socket_root(path.resolve() / "sockets")
 
 
 def _configured_install_root(repository: Path) -> Path:
@@ -77,35 +87,8 @@ def _configured_install_root(repository: Path) -> Path:
         raise ValueError(f"Cannot safely read INSTALL_ROOT in {example}.")
     install_root = Path(values[0])
 
-    validate_install_dir(install_root)
+    _validate_install_root(install_root)
     return install_root
-
-
-def _validate_example_venv_paths(repository: Path, install_dir: Path) -> None:
-    example = repository / "config" / "env.example"
-    expected = {
-        "LITELLM_VENV_ACTIVATE": str(install_dir / "venv" / "bin" / "activate"),
-        "LITELLM_BIN": str(install_dir / "venv" / "bin" / "litellm"),
-    }
-    try:
-        values = _read_environment(
-            example.read_text(encoding="utf-8"),
-            keys=("INSTALL_ROOT", *expected),
-        )
-    except ValueError as exc:
-        raise InstallError(f"Cannot validate {example}: {exc}") from exc
-    if Path(values["INSTALL_ROOT"]) != install_dir:
-        raise InstallError(
-            f"INSTALL_ROOT in {example} must be {install_dir} to match "
-            "the installation directory."
-        )
-    for key, path in expected.items():
-        value = values[key].replace("${INSTALL_ROOT}", str(install_dir), 1)
-        if value != path:
-            raise InstallError(
-                f"{key} in {example} must resolve to {path} using INSTALL_ROOT "
-                f"({install_dir}); fix the paths before installing."
-            )
 
 
 def _is_current_installation(install_dir: Path) -> bool:
@@ -178,12 +161,6 @@ def _platform_hint() -> None:
     )
 
 
-def _check_environment(venv: Path, *, require_pinned: bool = False) -> str | None:
-    return check_litellm_environment(
-        venv, allow_missing=not require_pinned, require_pinned=require_pinned
-    )
-
-
 def _mounted_paths() -> set[Path]:
     mounts: set[Path] = set()
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
@@ -199,89 +176,6 @@ def _mounted_paths() -> set[Path]:
     return mounts
 
 
-def install_litellm_proxy_deps(venv: Path, repository: Path = REPOSITORY) -> None:
-    """Check the environment before running pip and install reviewed artifacts."""
-    version = _check_environment(venv)
-    if version:
-        print(f"Existing LiteLLM version: {version}")
-    checker = repository / "src" / "hls_litellm_security.py"
-    try:
-        requirement = _run(
-            [sys.executable, "-I", "-S", str(checker), "requirement"], capture=True
-        ).strip()
-    except subprocess.CalledProcessError:
-        _platform_hint()
-        raise
-    pip = str(venv / "bin" / "pip")
-    pyyaml = repository / "config" / "installer-pyyaml-requirements.txt"
-    prisma = repository / "config" / "installer-prisma-requirements.txt"
-    print(f"LiteLLM pinned wheel: {requirement}")
-    print(f"PyYAML hashes: {pyyaml}")
-    print(f"Prisma hash: {prisma}")
-    wheel_dir = Path(tempfile.mkdtemp(prefix="hls-wheels-"))
-    try:
-        try:
-            # These requirement files list the approved hashes for pip to verify.
-            print("Downloading hash-pinned PyYAML and Prisma before installation.")
-            _run(
-                [
-                    pip,
-                    "--isolated",
-                    "download",
-                    "--no-cache-dir",
-                    "--no-deps",
-                    "--require-hashes",
-                    "--only-binary=:all:",
-                    "--index-url",
-                    "https://pypi.org/simple",
-                    "--dest",
-                    str(wheel_dir),
-                    "-r",
-                    str(pyyaml),
-                    "-r",
-                    str(prisma),
-                ]
-            )
-            yaml_wheels = list(wheel_dir.glob("pyyaml-6.0.3-*.whl"))
-            prisma_wheels = list(wheel_dir.glob("prisma-0.15.0-py3-none-any.whl"))
-            if (
-                len(yaml_wheels) != 1
-                or len(prisma_wheels) != 1
-                or len(list(wheel_dir.glob("*.whl"))) != 2
-            ):
-                raise InstallError(
-                    "Expected one hash-verified PyYAML and Prisma wheel."
-                )
-            # The LiteLLM direct URL carries its own #sha256; other dependencies
-            # are resolved by pip and are not covered by --require-hashes.
-            _run(
-                [
-                    pip,
-                    "--isolated",
-                    "install",
-                    "--no-cache-dir",
-                    "--upgrade",
-                    "--force-reinstall",
-                    "--index-url",
-                    "https://pypi.org/simple",
-                    requirement,
-                    str(prisma_wheels[0]),
-                    str(yaml_wheels[0]),
-                ]
-            )
-            version = _check_environment(venv, require_pinned=True)
-            print(f"LiteLLM {version} installed successfully (hash-verified wheel)")
-            _run([pip, "check"])
-            print("LiteLLM proxy dependency check passed")
-        finally:
-            for wheel in wheel_dir.glob("*.whl"):
-                wheel.unlink()
-            wheel_dir.rmdir()
-    except subprocess.CalledProcessError:
-        _platform_hint()
-        raise
-
-
 class Installer:
     def __init__(
         self, repository: Path, install_dir: Path, home: Path, log: IO[str]
@@ -291,7 +185,6 @@ class Installer:
         self.home = home
         self.log = log
         self.config = install_dir / "config"
-        self.venv = install_dir / "venv"
         self.backups: dict[Path, Path] = {}
 
     def ask(self, question: str) -> bool:
@@ -305,7 +198,6 @@ class Installer:
                 "env.example",
                 "config.yaml.example",
                 "installer-pyyaml-requirements.txt",
-                "installer-prisma-requirements.txt",
             )
         ]
         for path in paths:
@@ -317,9 +209,6 @@ class Installer:
     def check_prerequisites(self) -> None:
         if sys.version_info < (3, 10):
             raise InstallError("Python 3.10 or higher is required.")
-        version = _check_environment(self.venv)
-        if version:
-            print(f"Existing LiteLLM version: {version}")
         if not shutil.which("docker"):
             raise InstallError("Docker is not installed.")
         try:
@@ -349,7 +238,7 @@ class Installer:
             raise InstallError("Aborted; install NVIDIA drivers and nvidia-smi.")
 
     def create_install_dir(self) -> None:
-        validate_install_dir(self.install_dir)
+        _validate_install_root(self.install_dir)
         if self.install_dir.is_dir():
             self.remove_existing_installation()
         else:
@@ -396,13 +285,11 @@ class Installer:
         print(
             _warn(
                 f"Reinstalling replaces the contents of {root} with a fresh installation.\n"
-                "Kept: logs/, install_logs/, and existing old_configs/ backups.\n"
+                "Kept: logs/, install_logs/, sockets/, and existing old_configs/ backups.\n"
                 "Before deletion, current and legacy configuration files are backed up "
                 "in old_configs/.\n"
-                "Everything else, including venv, is deleted. Configuration "
-                "is initialized from the checkout examples, not restored from backups.\n"
-                "The LiteLLM virtual environment is always created anew using the "
-                "checkout's reviewed dependencies."
+                "Everything else is deleted. Configuration is initialized from "
+                "the checkout examples, not restored from backups."
             )
         )
         confirmation = input(
@@ -416,7 +303,7 @@ class Installer:
         entries = [
             path
             for path in root.iterdir()
-            if path.name not in ("logs", "install_logs", "old_configs")
+            if path.name not in ("logs", "install_logs", "old_configs", "sockets")
         ]
 
         for mount in _mounted_paths():
@@ -442,7 +329,7 @@ class Installer:
                     raise InstallError(f"Refusing to delete unsafe path: {path}")
                 shutil.rmtree(path)
         print(
-            f"Removed old installation contents; retained logs and config backups in {root}."
+            f"Removed old installation contents; retained logs, sockets and config backups in {root}."
         )
 
     def install_launcher_pyyaml(self) -> None:
@@ -530,6 +417,7 @@ class Installer:
                 if destination.is_file():
                     self.backup_config(destination)
                 shutil.copyfile(example, destination)
+                destination.chmod(0o600)
                 print(f"Initialized {destination}")
             else:
                 print(f"Keeping {destination}")
@@ -567,22 +455,11 @@ class Installer:
         if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
             print("WARNING: Add $HOME/.local/bin to your PATH.")
 
-    def setup_venv(self) -> None:
-        if self.venv.exists() or self.venv.is_symlink():
-            raise InstallError(
-                f"Refusing to reuse {self.venv}; installation cleanup must run first."
-            )
-        _run([sys.executable, "-m", "venv", str(self.venv)])
-        install_litellm_proxy_deps(self.venv, self.repository)
-        self.update_venv_paths()
-
-    def update_venv_paths(self) -> None:
+    def update_install_root(self) -> None:
         env = self.config / "env"
         text = env.read_text(encoding="utf-8")
         values = {
             "INSTALL_ROOT": str(self.install_dir),
-            "LITELLM_VENV_ACTIVATE": str(self.venv / "bin" / "activate"),
-            "LITELLM_BIN": str(self.venv / "bin" / "litellm"),
         }
         lines = text.splitlines(keepends=True)
         for key, value in values.items():
@@ -614,10 +491,9 @@ class Installer:
             finally:
                 if temporary is not None and os.path.exists(temporary):
                     os.unlink(temporary)
-        print(f"Updated virtual environment paths in {env}")
+        print(f"Updated installation root in {env}")
 
     def run_wizard(self) -> None:
-        _check_environment(self.venv, require_pinned=True)
         print("Running interactive deployment setup; its prompts are not logged.")
         self.log.write(
             "[setup prompts and answers are not included in the install log]\n"
@@ -625,7 +501,7 @@ class Installer:
         self.log.flush()
         subprocess.run(
             [
-                str(self.venv / "bin" / "python"),
+                sys.executable,
                 str(self.repository / "setup.py"),
                 "--configure-only",
                 "--install-root",
@@ -678,12 +554,9 @@ class Installer:
                 subprocess.run([*editor, str(path)], check=True)
 
     def run(self) -> None:
-        validate_install_dir(self.install_dir)
+        _validate_install_root(self.install_dir)
         print(_heading("Checking prerequisites"))
         self.validate_sources()
-        _validate_example_venv_paths(
-            self.repository, _configured_install_root(self.repository)
-        )
         self.check_prerequisites()
         print(_heading("Preparing the installation directory"))
         self.create_install_dir()
@@ -693,9 +566,9 @@ class Installer:
         self.configure_files()
         print(_heading("Installing the launcher"))
         self.install_launcher()
-        print(_heading("Installing LiteLLM"))
-        self.setup_venv()
+        self.update_install_root()
         self.write_install_format()
+        validate_installation_format(self.install_dir, allow_empty=False)
         print(_heading("Configuring deployment"))
         self.run_wizard()
         self.report()
@@ -759,7 +632,6 @@ def _install_main() -> int:
         return 1
     try:
         default_root = _configured_install_root(REPOSITORY)
-        _validate_example_venv_paths(REPOSITORY, default_root)
         print(
             "Choose an absolute installation root with at least two directory "
             "components below '/', ending in 'hls_llm_stack'."
@@ -768,8 +640,8 @@ def _install_main() -> int:
         def _valid_install_root(value: str) -> bool:
             path = Path(value)
             try:
-                validate_install_dir(path)
-            except InstallationPathError as exc:
+                _validate_install_root(path)
+            except ValueError as exc:
                 print(f"ERROR: {exc}")
                 return False
             if path.is_symlink() or path.resolve() != path:
@@ -782,7 +654,7 @@ def _install_main() -> int:
                 "Installation root directory", str(default_root), _valid_install_root
             )
         )
-        validate_install_dir(install_dir)
+        _validate_install_root(install_dir)
         print(f"Installation destination: {install_dir}")
         with install_log(REPOSITORY, install_dir) as log:
             installer = Installer(REPOSITORY, install_dir, Path.home(), log)
@@ -792,7 +664,6 @@ def _install_main() -> int:
         InstallError,
         InstallationPathError,
         ValueError,
-        LiteLLMSecurityError,
         OSError,
         UnicodeError,
         subprocess.CalledProcessError,
@@ -813,9 +684,7 @@ ENV_KEYS = (
     "MODEL_ROOT",
     "LITELLM_BIND_HOST",
     "LITELLM_PORT",
-    "VLLM_HOST",
-    "VLLM_BIND_HOST",
-    "VLLM_CONTAINER_PORT",
+    "LITELLM_DOCKER_IMAGE",
     "VLLM_DOCKER_IMAGE",
     "VLLM_MODEL_VOLUME",
     "VLLM_CACHE_VOLUME",
@@ -1181,6 +1050,17 @@ def _warn(text: str) -> str:
     return terminal_style(text, code="33")
 
 
+def _print_socket_migration_notice() -> None:
+    print(
+        _warn(
+            "WARNING: LiteLLM host ingress relies on UFW rules. The vLLM socket launcher rejects "
+            "privileged containers and shared IPC. Run "
+            "harinezumigel-llm-stack --check-config "
+            "before starting models."
+        )
+    )
+
+
 def _masked_secret(prompt: str) -> str:
     try:
         terminal = open("/dev/tty", "r", encoding="utf-8")
@@ -1286,13 +1166,14 @@ def run_setup(install_dir: Path) -> None:
     """Run the interactive wizard and write a private, secret-free setup log."""
     import yaml
 
-    validate_install_dir(install_dir)
+    _validate_install_root(install_dir)
+    validate_installation_format(install_dir, allow_empty=False)
     env_path = install_dir / "config" / "env"
     env_text = env_path.read_text(encoding="utf-8")
     try:
         values = _read_environment(env_text, keys=("INSTALL_ROOT",))
         configured_root = Path(values["INSTALL_ROOT"])
-        validate_install_dir(configured_root)
+        _validate_install_root(configured_root)
     except ValueError as exc:
         raise ValueError(f"Invalid INSTALL_ROOT in {env_path}: {exc}") from exc
     if configured_root.resolve() != install_dir.resolve():
@@ -1363,8 +1244,8 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     print()
     print(_heading("LiteLLM bind address (deployment specific)"))
     print(
-        "Clients connect to LiteLLM at http://<bind host>:<port>/v1. Unlike the "
-        "vLLM settings below, this address depends on YOUR network: 127.0.0.1 "
+        "Clients connect to LiteLLM at http://<bind host>:<port>/v1. "
+        "This address depends on YOUR network: 127.0.0.1 "
         "permits host-local clients only.\nFor access from outside this host, "
         "specify an IP address assigned to this host and ensure the host is "
         "reachable over the network. Restrict LAN access with firewall rules."
@@ -1382,26 +1263,13 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
         _valid_ip_address,
         highlight="127.0.0.1 or External IP of this host",
     )
-    for key, label in (
-        ("LITELLM_PORT", "LiteLLM port"),
-        ("VLLM_CONTAINER_PORT", "vLLM container port"),
-    ):
-        values[key] = _ask_value(
-            label,
-            current[key],
-            lambda value: value.isascii()
-            and value.isdigit()
-            and 1 <= int(value) <= 65535,
-        )
-    print(
-        "LiteLLM and vLLM run on the same host; keep both vLLM hosts at "
-        "127.0.0.1 unless you know you need otherwise."
+    values["LITELLM_PORT"] = _ask_value(
+        "LiteLLM port",
+        current["LITELLM_PORT"],
+        lambda value: value.isascii()
+        and value.isdigit()
+        and 1 <= int(value) <= 65535,
     )
-    for key, label in (
-        ("VLLM_HOST", "vLLM connection host"),
-        ("VLLM_BIND_HOST", "vLLM bind host"),
-    ):
-        values[key] = _ask_value(label, current[key], bool)
     print(
         "Select a vLLM image compatible with your NVIDIA driver; verify its digest.\n"
         "This is the shared image used by all defined models unless explicitly "
@@ -1546,6 +1414,7 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     print(f"Model root: {values['MODEL_ROOT']}")
     print(f"Configuration: {yaml_path}")
     print(f"Environment: {env_path}")
+    _print_socket_migration_notice()
 
 
 def _main() -> int:
@@ -1587,9 +1456,14 @@ def _main() -> int:
         if not current:
             print(
                 f"ERROR: {install_dir} is an old or incomplete installation. "
-                "Run ./setup.py without --configure-only and confirm a fresh install.",
+                "TCP/native installations are unsupported; no migration was performed.",
                 file=sys.stderr,
             )
+            return 1
+        try:
+            validate_installation_format(install_dir, allow_empty=False)
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         try:
             import yaml
@@ -1641,7 +1515,8 @@ def main() -> int:
             "\nTo recover if the error persists, run a fresh installation "
             "from a repository checkout:\n"
             f"  {install_command}\n"
-            "Reinstallation replaces installation contents after confirmation; "
+            "Version-1, unmarked, and TCP/native installations are not migrated.\n"
+            "Reinstallation replaces existing contents after confirmation; "
             "configuration is backed up.\n"
             "If the error persists after reinstalling, get a fresh checkout "
             "including config from GitHub:\n"

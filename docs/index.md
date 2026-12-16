@@ -18,8 +18,8 @@ title: Home
 [![Built with LiteLLM](https://img.shields.io/badge/Built%20with-LiteLLM-FF6F61)](https://github.com/BerriAI/litellm)
 [![Built with PyYAML](https://img.shields.io/badge/Built%20with-PyYAML-2C8EBB)](https://github.com/yaml/pyyaml)
 
-Manage a host-based [LiteLLM](https://github.com/BerriAI/litellm) proxy and
-[vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
+Manage [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
+The [LiteLLM](https://github.com/BerriAI/litellm) proxy also runs in a container.
 Select models or groups, check configuration, monitor startup, and inspect logs.
 Setup also installs [test_configured_models.py](#test_configured_modelspy) for
 sequential API smoke tests through LiteLLM.
@@ -52,7 +52,8 @@ sequential API smoke tests through LiteLLM.
   prompt. Setup installs and configures in one step. It links the command
   to the installed launcher and provides a separate `test_configured_models`
   command. Reinstalls require
-  `DELETE`, preserve logs and configuration backups, and create a fresh venv.
+  `DELETE` and preserve logs, sockets, and configuration backups. Version-1
+  and TCP/native installations are rejected without migration.
 - **Configuration discovery:** the installed launcher loads its own `config/env`
   without a shell export and rejects an `INSTALL_ROOT` that does not match its
   resolved installation directory.
@@ -144,12 +145,13 @@ harinezumigel-llm-stack --group rag --stop &&
 
 ```text
 Client
-  -> LiteLLM proxy (host, example LAN port 4000)
-    -> vLLM containers (example host bind 127.0.0.1)
+  -> host ingress listener (filtered by UFW)
+    -> LiteLLM proxy container (network none, Unix socket)
+    -> vLLM containers (network none, per-model Unix sockets)
       -> NVIDIA GPU and model files mounted from /opt/models
 ```
 
-The CLI manages services; LiteLLM routes requests to backends. The client
+The CLI manages services and proxy socket routing. The client
 coordinates any guard/inference/judge pipeline. See the
 [security guide](https://github.com/HarinezumIgel/harinezumigel-llm-stack/blob/main/SECURITY.md)
 before exposing services.
@@ -191,20 +193,19 @@ Run the installed command from any directory. Active configuration is under
 `$INSTALL_ROOT/config/`, not the checkout. No shell export of `INSTALL_ROOT`
 is needed; its loaded value must match the launcher's installation location.
 `MODEL_ROOT` must be absolute and must not resolve to `/`.
-Fresh setup suggests `127.0.0.1` for both vLLM addresses; change them through
-`setup.py` if needed. LiteLLM's bind IP must be entered explicitly.
+LiteLLM's future bind IP must be entered explicitly.
 `setup.py` remains checkout-only. To change settings without reinstalling, run
-the wizard from the repository root using the installed virtualenv:
+the wizard from the repository root:
 
 ```bash
-/opt/hls_llm_stack/venv/bin/python ./setup.py --configure-only \
+python3 ./setup.py --configure-only \
   --install-root /opt/hls_llm_stack
 ```
 
-Substitute your chosen root in both places if different. Suggestions come
+Substitute your chosen root if different. Suggestions come
 from the installed configuration. Reinstalling instead requires typing
 `DELETE`: setup backs up configuration, retains `logs/`, `install_logs/`, and
-`old_configs/`, and replaces everything else, including the venv. Stop running
+`old_configs/` and `sockets/`, and replaces everything else. Stop running
 services first. Updated examples initialize the new configuration; backups are
 not automatically restored.
 

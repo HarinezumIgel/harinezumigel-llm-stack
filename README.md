@@ -13,7 +13,7 @@
 [![Built with LiteLLM](https://img.shields.io/badge/Built%20with-LiteLLM-FF6F61)](https://github.com/BerriAI/litellm)
 [![Built with PyYAML](https://img.shields.io/badge/Built%20with-PyYAML-2C8EBB)](https://github.com/yaml/pyyaml)
 
-Manage a host-based [LiteLLM](https://github.com/BerriAI/litellm) proxy and
+Manage a containerized [LiteLLM](https://github.com/BerriAI/litellm) proxy and
 [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
 Select models or groups, check configuration, monitor startup, and inspect logs.
 Your host architecture, GPU, and driver must support the selected vLLM image.
@@ -43,7 +43,8 @@ Since the last GitHub update:
   interactive configuration wizard. It creates command symlinks for
   `harinezumigel-llm-stack` and `test_configured_models` in `~/.local/bin`.
   Reinstallation requires `DELETE`, backs up configuration, retains log/backup
-  directories, and always creates a new venv.
+  directories. Version-1 and TCP/native configurations are not migrated;
+  configuration-only setup rejects them.
 - **Installation paths:** choose `INSTALL_ROOT` at setup's prompt (default
   `/opt/hls_llm_stack`); the final directory must be `hls_llm_stack`.
   The installed launcher loads its own `config/env` without a shell export
@@ -169,12 +170,8 @@ pipeline and decides when to call inference, Guard, Judge, embeddings, or rerank
 
 ## LiteLLM October 2026 Incident
 
-The installer currently pins LiteLLM **1.108.28 LTS**, Prisma **0.15.0**, and
-pip-installed PyYAML **6.0.3**. Their wheel artifacts are SHA-256 verified;
-other proxy dependencies are resolved by pip rather than locked as a complete
-dependency set. The **1.106.2** pin in the incident guidance records the initial
-response, not the current installer pin. See [INSTALL.md](INSTALL.md) for
-installation details.
+Native LiteLLM is no longer installed. The incident guidance records
+historical mitigations; see [INSTALL.md](INSTALL.md) for the current setup.
 
 For detailed discussion of the LiteLLM October 2026 compromise,
 forensic indicators, audit records, and project-specific mitigations,
@@ -189,41 +186,10 @@ Related LiteLLM security resources:
 
 ## Components at a glance
 
-```text
-Client (Copilot, RAG app, ...)
-               |
-               | OpenAI-compatible HTTP API
-               v
-+---------------------------------------------------------+
-| Target host: 192.168.100.50                             |
-|                                                         |
-| +-----------------------------------------------------+ |
-| | LiteLLM proxy (host process, LAN port 4000)         | |
-| +------------+----------------------------------------+ |
-|              |                                          |
-|              | Local backend API requests               |
-|              v                                          |
-| Docker host ports bound to 127.0.0.1                    |
-|   8003 -> [vLLM: Guard]                                 |
-|   8001 -> [vLLM: Mistral] (alternative inference)       |
-|   8013 -> [vLLM: Qwen2.5-14B inference]                 |
-|   8018 -> [vLLM: Qwen2.5-7B judge]                      |
-|   8014 -> [vLLM: BGE M3 embeddings]                     |
-|   8015 -> [vLLM: BGE reranker]                          |
-|   8005 -> [vLLM: coder_old] (alternative workload)      |
-|   8019 -> [vLLM: Qwen4 / coder] (alternative workload) |
-|              |                                          |
-|       NVIDIA GPU / shared memory                        |
-|       Model files mounted from /opt/models              |
-|                                                         |
-| harinezumigel-llm-stack CLI                             |
-|   reads config/env + config/config.yaml                 |
-|   manages Docker backends and the host LiteLLM process  |
-+---------------------------------------------------------+
-```
-
-The CLI manages services; LiteLLM routes API requests. The client orchestrates
-any guard/inference/judge pipeline. Model files must be downloaded separately.
+The CLI reads `config/env` and `config/config.yaml` and starts network-isolated
+vLLM containers with per-model Unix sockets. LiteLLM uses those sockets and a
+host ingress listener protected by the host's UFW policy.
+Model files must be downloaded separately.
 Review [Docker and UFW security](SECURITY.md#critical-security-note-on-docker--ufw).
 
 ## Installation
@@ -236,8 +202,8 @@ python3 setup.py
 
 At the installation-root prompt, accept `/opt/hls_llm_stack` or enter an absolute
 path ending in `hls_llm_stack`, at least two directories below `/`. The example's
-`INSTALL_ROOT` provides the suggestion; setup saves your selection and venv
-paths in the installed environment without editing the checkout's examples.
+`INSTALL_ROOT` provides the suggestion; setup saves your selection in the
+installed environment without editing the checkout's examples.
 Invalid paths are rejected before installation changes and checked again before
 deletion. `--configure-only` rejects invalid or mismatched installation roots.
 It cannot relocate an installation.
@@ -245,11 +211,11 @@ It cannot relocate an installation.
 installation. To reconfigure, run from the repository root:
 
 ```bash
-/opt/hls_llm_stack/venv/bin/python ./setup.py --configure-only \
+python3 ./setup.py --configure-only \
   --install-root /opt/hls_llm_stack
 ```
 
-Substitute your installation root in both places. The wizard suggests current
+Substitute your installation root. The wizard suggests current
 installed settings, not checkout defaults. Without `--install-root`,
 `--configure-only` uses `INSTALL_ROOT` from the checkout's `config/env.example`.
 Setup requires an explicitly entered LiteLLM bind IP.
@@ -280,6 +246,21 @@ substitute your chosen root if different.
 
 ## Configure the deployment
 
+vLLM starts with Docker networking disabled and a per-model Unix socket. LiteLLM
+also uses Docker's `none` network; its host listener relies on UFW. Existing
+port-based containers are ignored by model commands, including status, logs, and
+stop; manage them separately with Docker. Remove `ipc: host`
+and disable `privileged` for each installed model before starting it; the example
+configuration no longer uses host IPC.
+The supplied Qwen4 entry uses the Rust frontend. The frontend must support
+`--uds`; startup fails if the image does not support the configured socket.
+Backend containers run as the launching user; model files and the configured
+cache must be accessible to that user. The cache is also mounted at
+`/tmp/hls-hf-cache` and exposed as `HF_HOME`. New backend containers set
+`HF_HUB_OFFLINE=1`, so Hugging Face model dependencies, including speculative
+draft models, must already be available locally. Existing containers must be
+recreated to receive this setting.
+
 The installer initializes `/opt/hls_llm_stack/config/env` and
 `/opt/hls_llm_stack/config/config.yaml` from the
 [env.example](config/env.example) and
@@ -298,7 +279,7 @@ checkout. See [configuration discovery](INSTALL.md#how-the-launcher-finds-config
 
 - **`config.yaml` defines the models:** their names, aliases, groups, and runtime
   settings. See the [config.yaml guide](#configyaml-guide-models-groups-and-runtime-settings).
-- **`env` defines deployment values:** URLs, ports, secrets, host paths, and
+- **`env` defines deployment values:** the proxy bind address, secrets, host paths, and
   Docker settings. See the [env guide](#env-guide-urls-ports-secrets-and-host-settings).
   Model entries reference these environment variables rather than embedding secrets.
 
@@ -312,7 +293,6 @@ Edit `/opt/hls_llm_stack/config/env`:
   It must not contain `:`. Store model directories beneath it.
   Mount it at `/models` with `VLLM_MODEL_VOLUME` (example: `/opt/models:/models`).
   Set `VLLM_CACHE_VOLUME` to a persistent host cache.
-- Check `LITELLM_BIN` and `LITELLM_VENV_ACTIVATE` point to your proxy environment.
 - Choose a `VLLM_DOCKER_IMAGE` compatible with your host; check `nvidia-smi`
   and the image's requirements rather than assuming the example tag fits.
   It applies to all models unless `model_info.docker_image` overrides it.
@@ -322,9 +302,8 @@ Edit `/opt/hls_llm_stack/config/env`:
   [backend image verification](SECURITY.md#nvidia-backend-image-pinning).
 - Replace **both** placeholder keys: `LITELLM_MASTER_KEY` authenticates clients
   to the proxy; `LOCAL_VLLM_API_KEY` authenticates proxy-to-backend requests.
-- The example exposes LiteLLM on the target host's LAN IP and keeps vLLM
-  backends private on loopback. Replace the example LAN IP with your host's IP.
-  For host-local clients only, also set `LITELLM_BIND_HOST=127.0.0.1`.
+- The example specifies a LAN IP for future LiteLLM ingress. Replace it with
+  your host's IP, or use `LITELLM_BIND_HOST=127.0.0.1` for host-local clients.
 
 **Example: Copilot connects over the LAN; LiteLLM and vLLM run on the same
 target host (`192.168.100.50`).**
@@ -332,19 +311,14 @@ target host (`192.168.100.50`).**
 ```dotenv
 LITELLM_BIND_HOST=192.168.100.50
 LITELLM_PORT=4000
-VLLM_HOST=127.0.0.1
-VLLM_BIND_HOST=127.0.0.1
-
-MISTRAL_7B_PORT=8001
-MISTRAL_7B_API_BASE=http://${VLLM_HOST}:${MISTRAL_7B_PORT}/v1
 ```
 
-Configure Copilot's API base URL as `http://192.168.100.50:4000/v1` and use
-your `LITELLM_MASTER_KEY` for authentication. The request path is:
+Once proxy integration and ingress protection are implemented, configure
+Copilot's API base URL as `http://192.168.100.50:4000/v1` and use your
+`LITELLM_MASTER_KEY` for authentication. The intended request path is:
 
 ```text
-Copilot -> 192.168.100.50:4000 (LiteLLM) -> 127.0.0.1:8001 (Mistral)
-                                      -> 127.0.0.1:8003 (Guard)
+Copilot -> 192.168.100.50:4000 (LiteLLM) -> per-model Unix socket (vLLM)
 ```
 
 `LITELLM_BIND_HOST` is the supported setting; **`LITELLM_HOST` is not used**.
@@ -352,28 +326,8 @@ Binding LiteLLM to its LAN IP is sufficient for LAN clients; `0.0.0.0` is not
 required. Allow only intended clients through the firewall, and restrict access
 to LiteLLM's `/ui` admin route.
 
-`VLLM_BIND_HOST` controls where Docker publishes backend ports; `VLLM_HOST`
-is the address LiteLLM uses to reach them. Prefer `127.0.0.1` for both when
-only the local proxy needs access. Both default to `127.0.0.1` in fresh setup
-and can be changed through the checkout's `setup.py --configure-only` mode.
-For direct access, use the same reachable
-interface IP for both and restrict access with firewall rules. A loopback
-address cannot reach a container bound only to a LAN IP. Avoid `0.0.0.0`
-unless all IPv4 interfaces need access.
-
-Changing `VLLM_BIND_HOST` requires recreating affected backend containers.
-Changing `LITELLM_BIND_HOST`, `VLLM_HOST`, or the backend URLs requires restarting
-LiteLLM. Existing containers retain their original bind until recreated.
-If your backends already bind to `127.0.0.1` and only `VLLM_HOST` was wrong,
-correct it and restart only LiteLLM; no backend recreation is needed:
-
-```bash
-harinezumigel-llm-stack litellm --stop &&
-  harinezumigel-llm-stack litellm --start
-```
-
-Each backend needs a distinct port and matching `*_API_BASE`; see the
-[environment example](config/env.example). The launcher expands env references
+vLLM backends use individual sockets derived from `model_name`; no backend
+ports or `*_API_BASE` variables are needed. The launcher expands env references
 and supports whitespace-separated inline comments; quote values containing a
 literal whitespace-separated `#`.
 
@@ -453,7 +407,6 @@ model_list:
     litellm_params:
       litellm_provider: openai
       model: openai/qwen4-35b-a3b-fp8
-      api_base: os.environ/QWEN4_35B_A3B_FP8_API_BASE
       api_key: os.environ/LOCAL_VLLM_API_KEY
       request_timeout: 600
       num_retries: 0
@@ -464,7 +417,6 @@ model_list:
       load_format: auto
       docker_image: docker.io/vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
       privileged: false
-      ipc: host
       use_rust_frontend: true
       tensor_parallel_size: 1
       max_model_len: 1048576
@@ -769,7 +721,11 @@ harinezumigel-llm-stack all --stop --dry-run
 harinezumigel-llm-stack all --stop
 ```
 
-`all --stop` stops LiteLLM first, then configured vLLM models.
+`litellm --stop` stops the installation's host ingress listener and LiteLLM
+container. `all --stop` does the same before stopping configured vLLM models.
+The listener is supervised as a transient systemd user service; these stop
+commands require the user's systemd manager to be available. The transient
+service does not start automatically after reboot.
 
 ### Startup, reuse, and failures
 
@@ -779,9 +735,10 @@ harinezumigel-llm-stack all --stop
   replacements sequentially. Containers outside the selection are untouched.
   If the memory check fails, selected backends remain stopped. LiteLLM is
   restarted only if included in the selection.
-- Batch startup validates the selection, starts backends sequentially, and waits
-  for HTTP `/health` to return 200. Docker's `running` state alone is not
-  readiness. Already healthy reused backends do not replay old logs.
+- Startup validates the selection, starts backends sequentially, and waits for
+  HTTP `/health` over the Unix socket to return 200. Docker's `running` state
+  alone is not readiness. Already healthy reused backends do not replay old logs.
+  Single-model `--stream-log` follows logs instead of bounded monitoring.
 - `--startup-timeout SECONDS` sets a per-backend deadline (default 900).
   `--quiet` suppresses routine startup logs, not progress or failure diagnostics.
 - Request logging is off by default, including on recreation. Add
@@ -800,12 +757,10 @@ harinezumigel-llm-stack all --stop
   summary and a nonzero exit. Earlier starts remain running; later targets are
   not started and are reported as not loaded. Ctrl+C stops monitoring/further
   starts and leaves backends running (exit 130).
-- Grouped starts reuse a LiteLLM process matching the config path without
-  reloading it. Grouped `--start --recreate` restarts LiteLLM in group order;
-  this does not require a `rebuild` setting for the proxy.
-  Standalone `litellm --start` instead refuses a matching existing instance;
-  stop then start it to reload configuration. An occupied port is not proof
-  of a reusable proxy.
+- LiteLLM reuses its container only when its configuration, keys, image,
+  listener address and isolation settings match. Use `litellm --start
+  --recreate` to apply changes; this also works in a group and does not require
+  a proxy `rebuild` setting.
 
 ❗ **Important: Dry-run is not offline**
 
@@ -864,10 +819,16 @@ port, so similarly prefixed model names are not included in its logs or stops.
 ### Configuration and status
 
 Use `--status` alone to list configured models, Docker container details,
-startup readiness, and LiteLLM process status. Unrelated containers are excluded.
+backend startup readiness, and LiteLLM container status. LiteLLM readiness is
+not yet checked. Unrelated containers are excluded.
+
+Startup displays running-model connections before the startup summary; `--status`
+shows the same grouped details: the published LiteLLM API base, model name,
+Docker log file, and backend Unix socket. Backend sockets are not TCP-published.
+The API base is configured connection information, not a current health check.
 
 Use `--check-config` alone to check the YAML, known model fields, environment
-references, API URLs, groups, backend ports, and locally available effective
+references, groups, and locally available effective
 Docker images without starting services. Each model uses its image override or
 `VLLM_DOCKER_IMAGE`; the shared variable must still be defined. Missing images
 are errors with a manual pull command. Registry digest differences or failed
@@ -898,8 +859,8 @@ Rust frontend startup-complete messages, including ANSI-colored logs.
 | Backend HTTP `/health` | No | Monitored starts | Monitored starts | Yes |
 | Inference / embedding / reranking response | No | No | No | Yes, through LiteLLM |
 
-Monitored starts include groups and multi-model selections. For one model, add
-`--startup-logs`, `--quiet`, or `--startup-timeout SECONDS` to enable monitoring.
+Starts are monitored by default, except single-model `--stream-log`, which
+follows logs instead.
 The test-script column describes actual tests; `--preview` checks configuration,
 images, and local files without starting services or making API requests.
 
@@ -929,11 +890,13 @@ display. Standalone backend `--stream-log` (or `--show-log --follow`) shows only
 the latest container run, using Docker's `StartedAt` timestamp, then follows new
 output. `--show-log` without following shows the complete saved history by
 default; use `--tail N` to limit it. Logs are not deleted by either operation.
+Both model names and aliases are accepted; log commands target the model's
+socket-based container.
 
-Proxy logs are timestamped under `/opt/hls_llm_stack/logs`; this directory is created
-when needed, except during dry runs or cleanup. Proxy cleanup removes only
-`.log` files inside that directory, without following symlinks. Backend/all
-`--clean-log` can truncate Docker logs: inspect paths and preview with
+Legacy host proxy logs are timestamped under `/opt/hls_llm_stack/logs`; this directory
+is not created by cleanup. Proxy cleanup removes only `litellm_*.log` files
+there, without following symlinks, and truncates the verified proxy container's
+Docker log if present. `--clean-log` can truncate Docker logs: inspect paths and preview with
 `--dry-run` before deleting diagnostics.
 
 ### Clean logs
@@ -958,12 +921,14 @@ harinezumigel-llm-stack all --clean-log
   again on later runs; empty logs are reported as `Already empty`. Checking
   and truncating them requires sudo, including for a dry run. Cleanup
   stops on symlinks in the log path or its parent directories.
-- **LiteLLM:** remove managed `.log` files under `/opt/hls_llm_stack/logs`, without
+- **LiteLLM:** truncate the managed container's Docker log and remove legacy
+  `litellm_*.log` files under `/opt/hls_llm_stack/logs`, without
   following symlinks; cleanup stops if it encounters a symlink in a log path or
   parent directory. If the
   directory exists but contains no managed log files,
   cleanup reports `Status: ✓ Cleaned`. A missing directory is left absent and
   reported as skipped.
+  The Docker cleanup truncates only the current log; rotated Docker logs remain.
 - **Groups:** clean only the selected members' logs. Proxy logs are included
   only if `litellm` is a member of the group.
 - **`all`:** clean configured vLLM backend logs and LiteLLM proxy logs.
@@ -1056,8 +1021,8 @@ usage or full help. Use `harinezumigel-llm-stack --help` when you want the guide
 | Insufficient VRAM / OOM | Stop the other workload first. Reduce context, concurrency, or memory budget only as appropriate; too small a budget cannot hold the weights/cache. Recreate to apply changes. |
 | Request authentication failure | Use `LITELLM_MASTER_KEY` for clients; verify `litellm_params.api_key` references `LOCAL_VLLM_API_KEY` for backends. Recreate/restart affected services after key changes. |
 | API model not found / invalid model | Use YAML `model_name` or a configured `router_settings.model_group_alias`, not a CLI-only alias. For BGE embeddings use `bge-m3-embedder` (or `bge-m3`), not `BAAI/bge-m3`. Keep `litellm_params.model` consistent with the backend's served name. |
-| Configuration changes ignored | Stop/start only LiteLLM for proxy routing or API-alias changes. Recreate affected vLLM containers only when their startup settings change. |
-| Proxy venv has dependency conflicts | Run `/opt/hls_llm_stack/venv/bin/pip check`; if reinstallation is needed, follow the stop/backup/`DELETE` flow in [INSTALL.md](INSTALL.md#reinstall-or-update). Setup always creates a new venv. |
+| Configuration changes ignored | Recreate LiteLLM for proxy routing or API-alias changes. Recreate affected vLLM containers when their startup settings change. |
+| Proxy cannot start | Check the local LiteLLM image, Docker logs, systemd user manager, and host listener address. |
 
 For startup failures, inspect the relevant model's `--show-log --tail 100`
 and preview `--start --recreate --dry-run` before changing the deployment.
@@ -1075,9 +1040,8 @@ and preview `--start --recreate --dry-run` before changing the deployment.
 - Model lifecycle operations target configured `vllm-` containers; LiteLLM
   process operations match its configuration path. Review selections before
   broad operations such as `all --stop` or log cleanup.
-- Authentication is LiteLLM-controlled, not independently enforced by this
-  launcher. Use strong keys, restrict config/backup permissions, firewall
-  backend ports, and restrict the proxy and `/ui` appropriately.
+- Use strong keys, restrict config/backup permissions, and protect the proxy
+  and `/ui` when proxy ingress is implemented.
 - Keep debug logging off for sensitive workloads; do not publish raw logs,
   credentials, or request data. See [SECURITY.md](SECURITY.md) for scope and
   vulnerability reporting.
@@ -1111,7 +1075,7 @@ From your existing checkout root:
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install pyyaml pytest
-PYTHON=.venv/bin/python ./run_tests.sh
+PYTHON=.venv/bin/python ./run_tests.py
 ```
 
 Tests mock Docker/GPU operations; startup tests also use local subprocesses to
@@ -1125,7 +1089,6 @@ temporary fixtures or the checked-in examples, not the installed configuration.
 Standard library discovery and pytest also work:
 `.venv/bin/python -m unittest discover -s tests` or
 `.venv/bin/python -m pytest tests/ -q`.
-The development `.venv` is separate from the proxy's `/opt/hls_llm_stack/venv`.
 
 Run automated tests from the checkout; use an installed deployment for manual
 CLI checks. To install updated runtime code, follow

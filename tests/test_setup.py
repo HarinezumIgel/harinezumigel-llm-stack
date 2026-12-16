@@ -8,6 +8,7 @@ import re
 import select
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,9 @@ class TestSetup(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name) / "hls_llm_stack"
         self.root.mkdir()
+        (self.root / setup.INSTALL_FORMAT_FILE).write_text(
+            setup.INSTALL_FORMAT_VERSION, encoding="ascii"
+        )
         self.config = self.root / "config"
         self.config.mkdir()
         self.env = self.config / "env"
@@ -80,6 +84,61 @@ class TestSetup(unittest.TestCase):
         ):
             setup.run_setup(self.root)
         return output.getvalue()
+
+    def test_examples_do_not_require_backend_ports_or_urls(self) -> None:
+        env = self.env.read_text(encoding="utf-8")
+        variables = {
+            line.partition("=")[0]
+            for line in env.splitlines()
+            if line and not line.startswith("#") and "=" in line
+        }
+        self.assertEqual(
+            {name for name in variables if name.endswith("_PORT")}, {"LITELLM_PORT"}
+        )
+        self.assertFalse(any(name.endswith("_API_BASE") for name in variables))
+        models = yaml.safe_load(self.yaml.read_text(encoding="utf-8"))["model_list"]
+        for model in models:
+            params = model["litellm_params"]
+            self.assertNotIn("api_base", params)
+            key = params["api_key"]
+            self.assertTrue(key.startswith("os.environ/"))
+            self.assertIn(key.removeprefix("os.environ/"), variables)
+
+    def test_wizard_does_not_prompt_for_backend_tcp_settings(self) -> None:
+        prompts: list[str] = []
+
+        def answer(prompt: str) -> str:
+            prompts.append(prompt)
+            return "127.0.0.1" if "LiteLLM bind host" in prompt else ""
+
+        with (
+            patch("builtins.input", side_effect=answer),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(io.StringIO()),
+        ):
+            setup.run_setup(self.root)
+        self.assertFalse(
+            any("vLLM container port" in prompt or "vLLM connection host" in prompt
+                or "vLLM bind host" in prompt for prompt in prompts)
+        )
+
+    def test_wizard_rejects_legacy_backend_tcp_settings(self) -> None:
+        self.env.write_text(
+            self.env.read_text() + "\nVLLM_HOST=127.0.0.1\nOLD_API_BASE=http://localhost\n"
+        )
+        text = self.yaml.read_text()
+        text = text.replace(
+            "      model: hosted_vllm/bge-m3\n",
+            "      model: hosted_vllm/bge-m3\n"
+            "      api_base: os.environ/OLD_API_BASE\n",
+            1,
+        )
+        self.yaml.write_text(text)
+        with self.assertRaisesRegex(ValueError, "TCP backend"):
+            self.run_wizard([""] * 12)
+        self.assertIn("VLLM_HOST=127.0.0.1", self.env.read_text())
+        self.assertIn("OLD_API_BASE=http://localhost", self.env.read_text())
+        self.assertIn("api_base: os.environ/OLD_API_BASE", self.yaml.read_text())
 
     def test_masked_secret_on_terminal_and_terminal_restoration(self) -> None:
         for entered, expected, result in (
@@ -268,6 +327,8 @@ class TestSetup(unittest.TestCase):
         self.assertIn("Model root: /opt/models", output)
         self.assertIn("shared image used by all defined models", output)
         self.assertIn("overridden by model_info.docker_image", output)
+        self.assertIn("LiteLLM host ingress relies on UFW", output)
+        self.assertIn("harinezumigel-llm-stack --check-config", output)
         self.assertNotIn("Restart LiteLLM to apply env changes.", output)
         backups = list((self.root / "old_configs").glob("env_*.bak"))
         self.assertEqual(len(backups), 1)
@@ -360,7 +421,7 @@ class TestSetup(unittest.TestCase):
     ) -> None:
         image = "registry.example/vllm:custom"
         suggested = setup._read_environment(self.env.read_text())["VLLM_DOCKER_IMAGE"]
-        output = self.run_wizard([""] * 6 + [image] + [""] * 5)
+        output = self.run_wizard([""] * 3 + [image] + [""] * 5)
         self.assertIn(f"Docker image not found: {suggested}", output)
         self.assertIn(f"Docker image not found: {image}", output)
         self.assertIn(shlex.join(["docker", "pull", suggested]), output)
@@ -480,7 +541,7 @@ class TestSetup(unittest.TestCase):
         for choice, enabled in (("2", True), ("3", False)):
             with self.subTest(choice=choice):
                 before = self.yaml.read_bytes()
-                preceding_prompts = 11 if enabled else 13
+                preceding_prompts = 8 if enabled else 10
                 self.run_wizard([""] * preceding_prompts + ["invalid", choice])
                 updated = self.yaml.read_text(encoding="utf-8")
                 qwen = next(
@@ -506,7 +567,7 @@ class TestSetup(unittest.TestCase):
             original.replace("      trust_remote_code: false\n", ""),
             encoding="utf-8",
         )
-        self.run_wizard([""] * 11 + ["2"])
+        self.run_wizard([""] * 8 + ["2"])
         qwen = next(
             model
             for model in yaml.safe_load(self.yaml.read_text())["model_list"]
@@ -607,7 +668,7 @@ class TestSetup(unittest.TestCase):
         )
         self.env.write_text(text, encoding="utf-8")
         output = self.run_wizard(
-            [""] * 9 + ["no", "no", "no", "no", ""],
+            [""] * 6 + ["no", "no", "no", "no", ""],
             secrets=["sk-same-key", "sk-same-key"],
         )
         self.assertIn("LITELLM_MASTER_KEY and LOCAL_VLLM_API_KEY", output)
@@ -649,7 +710,7 @@ class TestSetup(unittest.TestCase):
 
     def test_custom_master_key_entry_keeps_callers_unchanged(self) -> None:
         output = self.run_wizard(
-            [""] * 9 + ["no"] + [""] * 2, secrets=["sk-custom-master"]
+            [""] * 6 + ["no"] + [""] * 2, secrets=["sk-custom-master"]
         )
         values = setup._read_environment(self.env.read_text(encoding="utf-8"))
         self.assertEqual(values["LITELLM_MASTER_KEY"], "sk-custom-master")
@@ -667,7 +728,7 @@ class TestSetup(unittest.TestCase):
         )
         self.env.write_text(env)
         output = self.run_wizard(
-            [""] * 9 + ["no", "no", "no", "no", ""], secrets=["", ""]
+            [""] * 6 + ["no", "no", "no", "no", ""], secrets=["", ""]
         )
         self.assertIn("WARNING: LITELLM_MASTER_KEY is blank", output)
         self.assertIn("WARNING: LOCAL_VLLM_API_KEY is blank", output)
@@ -677,7 +738,7 @@ class TestSetup(unittest.TestCase):
 
     def test_blank_placeholder_key_is_accepted_with_warning(self) -> None:
         output = self.run_wizard(
-            [""] * 9 + ["no"] + [""] * 2,
+            [""] * 6 + ["no"] + [""] * 2,
             secrets=[""],
         )
         self.assertIn("WARNING: LITELLM_MASTER_KEY is blank", output)
@@ -688,7 +749,7 @@ class TestSetup(unittest.TestCase):
 
     def test_declined_placeholder_or_interruption_does_not_change_config(self) -> None:
         for answers, secret_answers in (
-            (["", "127.0.0.1"] + [""] * 7 + ["no"], [""]),
+            (["", "127.0.0.1"] + [""] * 4 + ["no"], [""]),
             (["", "127.0.0.1", ""], []),
         ):
             with self.subTest(answers=answers):
@@ -723,12 +784,122 @@ class TestInstaller(unittest.TestCase):
         self.log = io.StringIO()
         self.installer = setup.Installer(PROJECT, self.install, self.home, self.log)
 
+    def test_socket_notice_includes_full_config_check_command(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            setup._print_socket_migration_notice()
+        self.assertIn("harinezumigel-llm-stack --check-config", output.getvalue())
+
+    def test_shortcut_rejects_legacy_or_tcp_installations_before_writes(self) -> None:
+        marker = self.install / setup.INSTALL_FORMAT_FILE
+        config = self.install / "config"
+        config.mkdir()
+        env = config / "env"
+        models = config / "config.yaml"
+        for version, env_text, yaml_text in (
+            (None, "MODEL_ROOT=/models\n", "model_list: []\n"),
+            ("1", "MODEL_ROOT=/models\n", "model_list: []\n"),
+            ("3", "MODEL_ROOT=/models\n", "model_list: []\n"),
+            ("2", "VLLM_HOST=localhost\n", "model_list: []\n"),
+            ("2", "LITELLM_BIN=/old/litellm\n", "model_list: []\n"),
+            ("2", "MODEL_ROOT=/models\n",
+             "model_list:\n- litellm_params:\n    api_base: http://localhost:8000\n"),
+        ):
+            with self.subTest(version=version, env=env_text, models=yaml_text):
+                if marker.exists():
+                    marker.unlink()
+                if version is not None:
+                    marker.write_text(version)
+                env.write_text(env_text)
+                models.write_text(yaml_text)
+                before = {p.relative_to(self.install): p.read_bytes()
+                          for p in self.install.rglob("*") if p.is_file()}
+                with self.assertRaises(ValueError):
+                    fix_settings.copy_deployment(PROJECT, self.install)
+                after = {p.relative_to(self.install): p.read_bytes()
+                         for p in self.install.rglob("*") if p.is_file()}
+                self.assertEqual(before, after)
+                self.assertFalse((self.install / "old_configs").exists())
+
+    def test_legacy_install_reaches_installer_for_confirmation(self) -> None:
+        (self.install / setup.INSTALL_FORMAT_FILE).write_text("1")
+        with (
+            patch("setup.os.geteuid", return_value=1000),
+            patch.object(setup, "_configured_install_root", return_value=self.install),
+            patch("builtins.input", return_value=""),
+            patch.object(setup, "install_log") as log,
+            patch.object(setup, "Installer") as installer,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(setup._install_main(), 0)
+        log.assert_called_once()
+        installer.return_value.run.assert_called_once()
+        self.assertEqual(
+            (self.install / setup.INSTALL_FORMAT_FILE).read_text(), "1"
+        )
+
+    def test_confirmed_legacy_reinstall_validates_new_configuration(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        old_env = "LITELLM_BIN=/old/litellm\n"
+        old_yaml = (
+            "model_list:\n- litellm_params:\n"
+            "    api_base: http://localhost:8000\n"
+        )
+        (config / "env").write_text(old_env)
+        (config / "config.yaml").write_text(old_yaml)
+        (self.install / setup.INSTALL_FORMAT_FILE).write_text("1")
+        with (
+            patch("builtins.input", return_value="DELETE"),
+            patch.object(self.installer, "validate_sources"),
+            patch.object(self.installer, "check_prerequisites"),
+            patch.object(self.installer, "install_launcher_pyyaml"),
+            patch.object(self.installer, "install_launcher"),
+            patch.object(self.installer, "update_install_root"),
+            patch.object(self.installer, "run_wizard") as wizard,
+            patch.object(self.installer, "report"),
+            patch.object(
+                setup, "validate_installation_format",
+                wraps=setup.validate_installation_format,
+            ) as validate,
+        ):
+            self.installer.run()
+        validate.assert_called_once_with(self.install, allow_empty=False)
+        wizard.assert_called_once()
+        self.assertEqual(self.installer.backups[config / "env"].read_text(), old_env)
+        self.assertEqual(
+            self.installer.backups[config / "config.yaml"].read_text(), old_yaml
+        )
+
+    def test_installer_and_shortcut_validate_socket_path_boundary(self) -> None:
+        valid = Path("/" + "a" * 38 + "/hls_llm_stack")
+        too_long = Path("/" + "a" * 39 + "/hls_llm_stack")
+        for validate in (setup._validate_install_root, fix_settings._validate_install_root):
+            with self.subTest(validate=validate.__module__):
+                validate(valid)
+                with self.assertRaisesRegex(ValueError, "107 bytes"):
+                    validate(too_long)
+                with self.assertRaisesRegex(ValueError, "comma"):
+                    validate(Path("/tmp/invalid,name/hls_llm_stack"))
+
+    def test_invalid_socket_root_is_rejected_before_installer_or_shortcut_writes(self) -> None:
+        invalid = Path("/" + "a" * 39 + "/hls_llm_stack")
+        installer = setup.Installer(PROJECT, invalid, self.home, self.log)
+        with (
+            patch.object(installer, "create_install_dir") as create,
+            self.assertRaisesRegex(ValueError, "107 bytes"),
+        ):
+            installer.run()
+        create.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "107 bytes"):
+            fix_settings.copy_deployment(PROJECT, invalid)
+
     def test_docker_check_failure_suggests_permission_and_diagnostics(self) -> None:
         failure = subprocess.CalledProcessError(
             1, ["docker", "info"], stderr="permission denied"
         )
         with (
-            patch("setup._check_environment", return_value=None),
             patch("setup.shutil.which", return_value="/usr/bin/docker"),
             patch("setup._run", side_effect=failure) as run,
             self.assertRaises(setup.InstallError) as raised,
@@ -804,9 +975,7 @@ class TestInstaller(unittest.TestCase):
                     self.assertIn("\033[32mpython3 setup.py\033[0m", error.getvalue())
                     self.assertIn("\033[32mgit clone ", error.getvalue())
                     self.assertIn('\033[32mcd "$HOME/', error.getvalue())
-                self.assertIn(
-                    "Reinstallation replaces installation contents", error.getvalue()
-                )
+                self.assertIn("Reinstallation replaces", error.getvalue())
 
     def test_installation_prompt_validates_before_logs_and_uses_selected_root(self):
         selected = self.root / "services" / "hls_llm_stack"
@@ -852,6 +1021,7 @@ class TestInstaller(unittest.TestCase):
                 with (
                     patch("setup.os.geteuid", return_value=1000),
                     patch("builtins.input", side_effect=[answer]),
+                    patch("setup.validate_installation_format"),
                     patch("setup.install_log") as log,
                     patch("setup.Installer"),
                     redirect_stdout(io.StringIO()),
@@ -885,26 +1055,17 @@ class TestInstaller(unittest.TestCase):
                 prompt.assert_not_called()
                 wizard.assert_not_called()
 
-    def test_selected_installation_root_and_venv_paths_are_written_to_env(self):
+    def test_selected_installation_root_is_written_to_env(self):
         self.installer.config.mkdir()
         env = self.installer.config / "env"
         original = (
             "export INSTALL_ROOT=/opt/hls_llm_stack\n"
-            "LITELLM_VENV_ACTIVATE=${INSTALL_ROOT}/venv/bin/activate\n"
-            "LITELLM_BIN=${INSTALL_ROOT}/venv/bin/litellm\n"
             "LOCAL_VLLM_API_KEY=keep-key\n"
         )
         env.write_text(original)
-        self.installer.update_venv_paths()
-        values = setup._read_environment(
-            env.read_text(),
-            keys=("INSTALL_ROOT", "LITELLM_VENV_ACTIVATE", "LITELLM_BIN"),
-        )
+        self.installer.update_install_root()
+        values = setup._read_environment(env.read_text(), keys=("INSTALL_ROOT",))
         self.assertEqual(values["INSTALL_ROOT"], str(self.install))
-        self.assertEqual(
-            values["LITELLM_VENV_ACTIVATE"], str(self.install / "venv/bin/activate")
-        )
-        self.assertEqual(values["LITELLM_BIN"], str(self.install / "venv/bin/litellm"))
         self.assertIn("LOCAL_VLLM_API_KEY=keep-key", env.read_text())
         self.assertEqual(self.installer.backups[env].read_text(), original)
 
@@ -980,47 +1141,6 @@ class TestInstaller(unittest.TestCase):
         ):
             setup.validate_install_dir(Path("/opt/harinezumi"))
 
-    def test_example_venv_paths_match_install_dir(self) -> None:
-        setup._validate_example_venv_paths(PROJECT, Path("/opt/hls_llm_stack"))
-        repository = self.root / "repository"
-        config = repository / "config"
-        config.mkdir(parents=True)
-        example = config / "env.example"
-        activate = self.install / "venv/bin/activate"
-        binary = self.install / "venv/bin/litellm"
-        example.write_text(
-            f"INSTALL_ROOT={self.install}\n"
-            f"LITELLM_VENV_ACTIVATE={activate}\n"
-            f"LITELLM_BIN={binary}\n"
-        )
-        setup._validate_example_venv_paths(repository, self.install)
-
-        for key in ("LITELLM_VENV_ACTIVATE", "LITELLM_BIN"):
-            with self.subTest(key=key):
-                values = {
-                    "INSTALL_ROOT": str(self.install),
-                    "LITELLM_VENV_ACTIVATE": str(activate),
-                    "LITELLM_BIN": str(binary),
-                }
-                values[key] = "/other/install/venv/bin/litellm"
-                example.write_text(
-                    "".join(f"{name}={value}\n" for name, value in values.items())
-                )
-                installer = setup.Installer(
-                    repository, self.install, self.home, self.log
-                )
-                marker = self.install / "keep"
-                marker.touch()
-                with (
-                    patch.object(installer, "validate_sources"),
-                    patch.object(installer, "check_prerequisites") as prerequisites,
-                    patch.object(installer, "create_install_dir") as create,
-                    self.assertRaisesRegex(setup.InstallError, key),
-                ):
-                    installer.run()
-                prerequisites.assert_not_called()
-                create.assert_not_called()
-                self.assertTrue(marker.exists())
 
     def test_configured_install_root_must_end_in_hls_llm_stack(self) -> None:
         repository = self.root / "repository"
@@ -1089,25 +1209,6 @@ class TestInstaller(unittest.TestCase):
             ):
                 fix_settings._install_root()
 
-    def test_example_venv_path_check_rejects_missing_or_duplicate_keys(self) -> None:
-        repository = self.root / "repository"
-        config = repository / "config"
-        config.mkdir(parents=True)
-        example = config / "env.example"
-        for content in (
-            "INSTALL_ROOT=/opt/hls_llm_stack\n"
-            "LITELLM_BIN=/opt/hls_llm_stack/venv/bin/litellm\n",
-            "INSTALL_ROOT=/opt/hls_llm_stack\n"
-            "LITELLM_BIN=/opt/hls_llm_stack/venv/bin/litellm\n"
-            "LITELLM_BIN=/opt/hls_llm_stack/venv/bin/litellm\n"
-            "LITELLM_VENV_ACTIVATE=/opt/hls_llm_stack/venv/bin/activate\n",
-        ):
-            with self.subTest(content=content):
-                example.write_text(content)
-                with self.assertRaisesRegex(setup.InstallError, "Cannot validate"):
-                    setup._validate_example_venv_paths(
-                        repository, Path("/opt/hls_llm_stack")
-                    )
 
     def test_configure_only_reports_missing_installation_before_running_wizard(
         self,
@@ -1147,7 +1248,7 @@ class TestInstaller(unittest.TestCase):
         self,
     ) -> None:
         marker = self.install / setup.INSTALL_FORMAT_FILE
-        for value in (None, "0", "future"):
+        for value in (None, "0", "1", "future"):
             with self.subTest(value=value):
                 if value is not None:
                     marker.write_text(value)
@@ -1163,7 +1264,7 @@ class TestInstaller(unittest.TestCase):
                     status = setup.main()
                 self.assertEqual(status, 1)
                 self.assertIn("old or incomplete installation", error.getvalue())
-                self.assertIn("confirm a fresh install", error.getvalue())
+                self.assertIn("no migration was performed", error.getvalue())
                 wizard.assert_not_called()
 
     def test_configure_only_allows_current_installation(self) -> None:
@@ -1241,33 +1342,30 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue((logs / "keep").exists())
         self.assertFalse((self.install / setup.INSTALL_FORMAT_FILE).exists())
 
-    def test_failed_venv_install_does_not_mark_installation_current(self) -> None:
+    def test_failed_launcher_install_does_not_mark_installation_current(self) -> None:
         with (
             patch.object(self.installer, "validate_sources"),
-            patch("setup._validate_example_venv_paths"),
             patch.object(self.installer, "check_prerequisites"),
             patch.object(self.installer, "install_launcher_pyyaml"),
             patch.object(self.installer, "create_install_dir"),
             patch.object(self.installer, "configure_files"),
-            patch.object(self.installer, "install_launcher"),
             patch.object(
-                self.installer, "setup_venv", side_effect=setup.InstallError("failed")
+                self.installer, "install_launcher", side_effect=setup.InstallError("failed")
             ),
             self.assertRaisesRegex(setup.InstallError, "failed"),
         ):
             self.installer.run()
         self.assertFalse(setup._is_current_installation(self.install))
 
-    def test_format_marker_is_written_after_venv_install_before_wizard(self) -> None:
+    def test_format_marker_is_written_after_launcher_install_before_wizard(self) -> None:
         with (
             patch.object(self.installer, "validate_sources"),
-            patch("setup._validate_example_venv_paths"),
             patch.object(self.installer, "check_prerequisites"),
             patch.object(self.installer, "install_launcher_pyyaml"),
             patch.object(self.installer, "create_install_dir"),
             patch.object(self.installer, "configure_files"),
             patch.object(self.installer, "install_launcher"),
-            patch.object(self.installer, "setup_venv"),
+            patch.object(self.installer, "update_install_root"),
             patch.object(
                 self.installer,
                 "run_wizard",
@@ -1331,6 +1429,20 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual((self.install / "old_configs/data").read_text(), "old_configs")
         self.assertTrue((outside / "keep").exists())
 
+    def test_reinstall_preserves_live_backend_socket(self) -> None:
+        socket_dir = self.install / "sockets"
+        socket_dir.mkdir()
+        socket_path = socket_dir / "model.sock"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(socket_path))
+            server.listen()
+            with patch("builtins.input", return_value="DELETE"):
+                self.installer.create_install_dir()
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(1)
+                client.connect(str(socket_path))
+            self.assertTrue(socket_path.exists())
+
     def test_clean_install_refuses_mounts_and_symlinked_installation(self) -> None:
         config = self.install / "config"
         config.mkdir()
@@ -1375,7 +1487,8 @@ class TestInstaller(unittest.TestCase):
         confirmation.assert_called_once()
         ask.assert_not_called()
         self.assertIn(
-            "Kept: logs/, install_logs/, and existing old_configs/", output.getvalue()
+            "Kept: logs/, install_logs/, sockets/, and existing old_configs/",
+            output.getvalue(),
         )
         self.assertEqual(len(self.installer.backups), len(sources))
         for index, source in enumerate(sources):
@@ -1416,16 +1529,10 @@ class TestInstaller(unittest.TestCase):
 
     def test_pinned_requirements_preserve_reviewed_hashes(self) -> None:
         yaml = (PROJECT / "config" / "installer-pyyaml-requirements.txt").read_text()
-        prisma = (PROJECT / "config" / "installer-prisma-requirements.txt").read_text()
         hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", yaml)
         self.assertTrue(yaml.startswith("pyyaml==6.0.3 \\\n"))
         self.assertEqual(len(hashes), 72)
         self.assertEqual(len(set(hashes)), 72)
-        self.assertIn("prisma==0.15.0", prisma)
-        self.assertIn(
-            "de949cc94d3d91243615f22ff64490aa6e2d7cb81aabffce53d92bd3977c09a4",
-            prisma,
-        )
 
     def test_backend_example_image_is_digest_pinned(self) -> None:
         env = (PROJECT / "config" / "env.example").read_text()
@@ -1445,6 +1552,7 @@ class TestInstaller(unittest.TestCase):
                 (config / name).read_bytes(),
                 (PROJECT / "config" / f"{name}.example").read_bytes(),
             )
+            self.assertEqual((config / name).stat().st_mode & 0o777, 0o600)
         backups = list((self.install / "old_configs").glob("env_*.bak"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), b"")
@@ -1505,6 +1613,10 @@ class TestInstaller(unittest.TestCase):
         )
         self.installer.install_launcher()
         self.assertFalse((self.install / "src/setup.py").exists())
+        self.assertEqual(
+            (self.install / "src/hls_unix_sockets.py").read_bytes(),
+            (PROJECT / "src/hls_unix_sockets.py").read_bytes(),
+        )
 
     def test_unrelated_directory_at_launcher_path_is_not_removed(self) -> None:
         link = self.home / ".local/bin/harinezumigel-llm-stack"
@@ -1555,12 +1667,13 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(link.resolve(), self.install / "src/test_configured_models.py")
 
     def test_local_helper_copies_then_fixes_installed_files(self) -> None:
+        self.installer.write_install_format()
         config = self.install / "config"
         config.mkdir()
         env = config / "env"
         model_config = config / "config.yaml"
         env.write_text("previous environment\n")
-        model_config.write_text("previous models\n")
+        model_config.write_text("model_list: []\n")
         venv = self.install / "venv"
         venv.mkdir()
         marker = venv / "keep"
@@ -1574,7 +1687,7 @@ class TestInstaller(unittest.TestCase):
             fix_settings.enable_qwen4_remote_code(model_config)
         backups = list((self.install / "old_configs").glob("*.bak"))
         self.assertIn("previous environment\n", [p.read_text() for p in backups])
-        self.assertIn("previous models\n", [p.read_text() for p in backups])
+        self.assertIn("model_list: []\n", [p.read_text() for p in backups])
         self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in backups))
         self.assertIn("LOCAL_VLLM_API_KEY=test-key", env.read_text())
         self.assertIn(f"INSTALL_ROOT={self.install}", env.read_text())
@@ -1596,7 +1709,25 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(env.stat().st_mode & 0o077, 0)
         self.assertEqual(marker.read_text(), "existing environment")
 
+    def test_local_helper_warns_about_reset_and_socket_limitations(self) -> None:
+        output = io.StringIO()
+        with (
+            patch.object(fix_settings, "_install_root", return_value=self.install),
+            patch.object(fix_settings, "copy_deployment") as copy,
+            patch.object(fix_settings, "fix_settings") as update,
+            patch.object(fix_settings, "enable_qwen4_remote_code") as enable,
+            redirect_stdout(output),
+        ):
+            fix_settings.main()
+        copy.assert_called_once_with(PROJECT, self.install)
+        update.assert_called_once_with(self.install / "config" / "env")
+        enable.assert_called_once_with(self.install / "config" / "config.yaml")
+        self.assertIn("resets configured API keys", output.getvalue())
+        self.assertIn("LiteLLM host ingress relies on UFW", output.getvalue())
+        self.assertIn("LiteLLM host ingress relies on UFW", output.getvalue())
+
     def test_local_helper_makes_copied_commands_executable(self) -> None:
+        self.installer.write_install_format()
         repository = self.root / "checkout"
         source_dir = repository / "src"
         source_dir.mkdir(parents=True)
@@ -1622,6 +1753,7 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(setup_source.read_text(), "checkout only\n")
 
     def test_local_helper_backup_failure_prevents_copying(self) -> None:
+        self.installer.write_install_format()
         config = self.install / "config"
         config.mkdir()
         env = config / "env"
@@ -1636,6 +1768,7 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse((self.install / "src").exists())
 
     def test_local_helper_refuses_symlinked_destination(self) -> None:
+        self.installer.write_install_format()
         outside = self.root / "outside"
         outside.mkdir()
         (self.install / "src").symlink_to(outside, target_is_directory=True)
@@ -1643,42 +1776,19 @@ class TestInstaller(unittest.TestCase):
             fix_settings.copy_deployment(PROJECT, self.install)
         self.assertEqual(list(outside.iterdir()), [])
 
-    def test_venv_refuses_unexpected_existing_environment(self) -> None:
-        venv = self.install / "venv"
-        venv.mkdir()
-        marker = venv / "keep"
-        marker.write_text("important")
-        with patch.object(self.installer, "ask") as ask:
-            with self.assertRaisesRegex(setup.InstallError, "cleanup must run first"):
-                self.installer.setup_venv()
-        ask.assert_not_called()
-        self.assertEqual(marker.read_text(), "important")
 
-    def test_new_venv_is_created_without_additional_confirmation(self) -> None:
-        with (
-            patch.object(self.installer, "ask") as ask,
-            patch("setup._run") as run,
-            patch("setup.install_litellm_proxy_deps") as deps,
-            patch.object(self.installer, "update_venv_paths"),
-        ):
-            self.installer.setup_venv()
-        ask.assert_not_called()
-        run.assert_called_once_with(
-            [sys.executable, "-m", "venv", str(self.installer.venv)]
-        )
-        deps.assert_called_once()
 
     def test_env_path_changes_are_backed_up_and_duplicate_keys_rejected(self) -> None:
         self.installer.config.mkdir()
         env = self.installer.config / "env"
-        original = "LITELLM_VENV_ACTIVATE=/old\nLITELLM_BIN=/old-bin\n"
+        original = "INSTALL_ROOT=/old\n"
         env.write_text(original)
-        self.installer.update_venv_paths()
+        self.installer.update_install_root()
         self.assertEqual(self.installer.backups[env].read_text(), original)
-        self.assertIn(str(self.installer.venv / "bin/activate"), env.read_text())
-        env.write_text(original + "LITELLM_BIN=/duplicate\n")
+        self.assertIn(str(self.install), env.read_text())
+        env.write_text(original + "INSTALL_ROOT=/duplicate\n")
         with self.assertRaisesRegex(setup.InstallError, "Duplicate"):
-            self.installer.update_venv_paths()
+            self.installer.update_install_root()
         self.assertIn("/duplicate", env.read_text())
 
     def test_log_is_private_mandatory_and_copied(self) -> None:
@@ -1730,22 +1840,18 @@ class TestInstaller(unittest.TestCase):
         )
         self.assertNotIn("secret", self.log.getvalue())
 
-    def test_wizard_is_run_only_after_security_check_and_without_log_capture(
+    def test_wizard_uses_host_python_without_log_capture(
         self,
     ) -> None:
         self.installer.config.mkdir()
         for name in ("env", "config.yaml"):
             (self.installer.config / name).write_text("content")
-        with (
-            patch("setup._check_environment") as check,
-            patch("setup.subprocess.run") as run,
-        ):
+        with patch("setup.subprocess.run") as run:
             self.installer.run_wizard()
-        check.assert_called_once_with(self.installer.venv, require_pinned=True)
         self.assertEqual(
             run.call_args.args[0],
             [
-                str(self.installer.venv / "bin/python"),
+                sys.executable,
                 str(PROJECT / "setup.py"),
                 "--configure-only",
                 "--install-root",
@@ -1754,51 +1860,7 @@ class TestInstaller(unittest.TestCase):
         )
         self.assertIn("not included", self.log.getvalue())
 
-    def test_wizard_output_goes_to_terminal_not_install_log(self) -> None:
-        self.installer.config.mkdir()
-        for name in ("env", "config.yaml"):
-            (self.installer.config / name).write_text("content")
-        python = self.installer.venv / "bin/python"
-        python.parent.mkdir(parents=True)
-        python.write_text("#!/bin/sh\nprintf 'wizard-secret\\n'\n")
-        python.chmod(0o700)
-        with (
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as terminal,
-            redirect_stdout(terminal),
-            redirect_stderr(terminal),
-            patch("setup._check_environment"),
-        ):
-            with setup.install_log(self.root, self.install) as log:
-                self.installer.log = log
-                self.installer.run_wizard()
-            terminal.seek(0)
-            self.assertIn("wizard-secret", terminal.read())
-        log_path = next((self.root / "install_logs").glob("*.log"))
-        self.assertNotIn("wizard-secret", log_path.read_text())
 
-    def test_wheel_cleanup_does_not_delete_unexpected_files(self) -> None:
-        wheel_dir = self.root / "wheels"
-        wheel_dir.mkdir()
-        other = wheel_dir / "keep.txt"
-
-        def _fake_run(command: list[str], *, capture: bool = False) -> str:
-            if capture:
-                return "litellm[proxy] @ https://example.invalid/wheel#sha256=abc"
-            if "download" in command:
-                (wheel_dir / "pyyaml-6.0.3-test.whl").touch()
-                (wheel_dir / "prisma-0.15.0-py3-none-any.whl").touch()
-                other.write_text("keep")
-            return ""
-
-        with (
-            patch("setup._check_environment", return_value="1.108.28"),
-            patch("setup._run", side_effect=_fake_run),
-            patch("setup.tempfile.mkdtemp", return_value=str(wheel_dir)),
-            self.assertRaises(OSError),
-        ):
-            setup.install_litellm_proxy_deps(self.installer.venv)
-        self.assertEqual(other.read_text(), "keep")
-        self.assertEqual(list(wheel_dir.glob("*.whl")), [])
 
 
 if __name__ == "__main__":

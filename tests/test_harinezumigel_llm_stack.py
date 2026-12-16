@@ -36,6 +36,8 @@ import hls_safe_logs
 
 # Preload checkout helpers before mocked launcher paths redirect sibling imports.
 importlib.import_module("hls_preflight")
+importlib.import_module("hls_startup")
+importlib.import_module("hls_request_logging")
 importlib.import_module("test_configured_models")
 
 # Import the main script as a module
@@ -587,6 +589,7 @@ class TestAppConfig(unittest.TestCase):
             "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
+            "LITELLM_DOCKER_IMAGE": "litellm:test",
             "VLLM_HOST": "localhost",
             "VLLM_BIND_HOST": "0.0.0.0",
             "VLLM_CONTAINER_PORT": "8000",
@@ -613,7 +616,7 @@ class TestAppConfig(unittest.TestCase):
         self.assertEqual(config.model_root, "/models")
         self.assertEqual(config.env_file, str(INSTALLED_BASE / "config" / "env"))
         self.assertEqual(config.litellm_port, 4000)
-        self.assertEqual(config.vllm_container_port, 8000)
+        self.assertEqual(config.vllm_container_port, 0)
 
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_app_config_missing_required(self, mock_load: Any) -> None:
@@ -687,6 +690,7 @@ class TestLLMStackInit(unittest.TestCase):
             "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
+            "LITELLM_DOCKER_IMAGE": "litellm:test",
             "VLLM_HOST": "localhost",
             "VLLM_BIND_HOST": "0.0.0.0",
             "VLLM_CONTAINER_PORT": "8000",
@@ -1053,6 +1057,7 @@ class _StackEnvironmentTestCase(unittest.TestCase):
             "LITELLM_BIN": "/opt/hls_llm_stack/venv/bin/litellm",
             "LITELLM_BIND_HOST": "0.0.0.0",
             "LITELLM_PORT": "4000",
+            "LITELLM_DOCKER_IMAGE": "litellm:test",
             "VLLM_HOST": "localhost",
             "VLLM_BIND_HOST": "0.0.0.0",
             "VLLM_CONTAINER_PORT": "8000",
@@ -1229,10 +1234,10 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                 )
 
     @patch("harinezumigel_llm_stack.load_env_file")
-    def test_build_vllm_command_omits_ipc_when_not_configured(
+    def test_build_vllm_command_uses_private_ipc_when_not_configured(
         self, mock_load: Any
     ) -> None:
-        """No model_info.ipc should omit Docker --ipc flag."""
+        """No model_info.ipc should still isolate Docker IPC."""
         from harinezumigel_llm_stack import AppConfig, LLMStack, ModelDeployment  # type: ignore
 
         config = AppConfig.from_env()
@@ -1276,7 +1281,7 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             runtime,
         )
 
-        self.assertFalse(any(part.startswith("--ipc=") for part in command))
+        self.assertIn("--ipc=private", command)
 
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_build_vllm_command_includes_reasoning_config_flag(
@@ -1830,7 +1835,8 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                         "Unexpected cleanup helper response", output.getvalue()
                     )
 
-    def test_log_cleanup_rejects_symlinks_and_preserves_targets(self) -> None:
+    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
+    def test_log_cleanup_rejects_symlinks_and_preserves_targets(self, _proxy: Any) -> None:
         stack = harinezumigel_llm_stack.LLMStack(
             harinezumigel_llm_stack.AppConfig.from_env()
         )
@@ -1876,12 +1882,12 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
 
             logs = root / "logs"
             logs.mkdir()
-            (logs / "linked.log").symlink_to(outside)
-            managed = logs / "managed.log"
+            (logs / "litellm_linked.log").symlink_to(outside)
+            managed = logs / "litellm_managed.log"
             managed.write_text("managed", encoding="utf-8")
             self.assertTrue(logs.is_dir())
             self.assertTrue(managed.is_file())
-            self.assertTrue((logs / "linked.log").is_symlink())
+            self.assertTrue((logs / "litellm_linked.log").is_symlink())
             with patch.object(harinezumigel_llm_stack, "INSTALLED_BASE", root):
                 for dry_run in (True, False):
                     with (
@@ -1890,7 +1896,7 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                     ):
                         stack.clean_litellm_logs(dry_run=dry_run)
                     self.assertIn("Symbolic link rejected", output.getvalue())
-                    self.assertTrue((logs / "linked.log").is_symlink())
+                    self.assertTrue((logs / "litellm_linked.log").is_symlink())
                     self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
                     self.assertTrue(managed.exists())
 
@@ -2135,7 +2141,8 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
         self.assertEqual(stack._litellm_logs_dir(), logs_dir)
         self.assertTrue(logs_dir.is_dir())
 
-    def test_clean_litellm_logs_missing_directory_is_not_created(self) -> None:
+    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
+    def test_clean_litellm_logs_missing_directory_is_not_created(self, _proxy: Any) -> None:
         """Cleaning absent logs leaves the directory absent."""
         stack = harinezumigel_llm_stack.LLMStack(
             harinezumigel_llm_stack.AppConfig.from_env()
@@ -2143,7 +2150,8 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
         stack.clean_litellm_logs()
         self.assertFalse((harinezumigel_llm_stack.INSTALLED_BASE / "logs").exists())
 
-    def test_clean_litellm_logs_empty_directory_reports_cleaned(self) -> None:
+    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
+    def test_clean_litellm_logs_empty_directory_reports_cleaned(self, _proxy: Any) -> None:
         stack = harinezumigel_llm_stack.LLMStack(
             harinezumigel_llm_stack.AppConfig.from_env()
         )
@@ -2155,12 +2163,13 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             stack.clean_litellm_logs()
         mock_print.assert_any_call("  Status:   ✓ Cleaned")
 
-    def test_clean_litellm_logs_dry_run_preserves_files(self) -> None:
+    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
+    def test_clean_litellm_logs_dry_run_preserves_files(self, _proxy: Any) -> None:
         """Dry-run cleanup must leave existing logs untouched."""
         stack = harinezumigel_llm_stack.LLMStack(
             harinezumigel_llm_stack.AppConfig.from_env()
         )
-        log_path = stack._litellm_logs_dir() / "litellm.log"
+        log_path = stack._litellm_logs_dir() / "litellm_20261018_101010.log"
         log_path.write_text("keep", encoding="utf-8")
         stack.clean_litellm_logs(dry_run=True)
         self.assertEqual(log_path.read_text(encoding="utf-8"), "keep")
@@ -2192,25 +2201,12 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             config = replace(AppConfig.from_env(), litellm_config=temp_config)
             stack = LLMStack(config)
 
-            fake_log_path = Path(tempfile.gettempdir()) / "litellm-debug-test.log"
-
-            with patch.object(stack, "_find_litellm_pids", return_value=[]):
-                with patch.object(
-                    stack, "_litellm_log_path", return_value=fake_log_path
-                ):
-                    with patch.object(
-                        stack, "_tail_file_logs", return_value=0
-                    ) as mock_tail:
-                        stack.show_litellm_logs(
-                            tail="10", follow=False, show_log_path=False
-                        )
-
-            mock_tail.assert_called_once_with(
-                fake_log_path,
-                tail="10",
-                follow=False,
-                pretty_debug=True,
-            )
+            with (
+                patch.object(stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
+                patch.object(stack, "show_container_logs") as logs,
+            ):
+                stack.show_litellm_logs(tail="10", follow=False, show_log_path=False)
+            self.assertTrue(logs.call_args.kwargs["pretty_debug"])
         finally:
             if old_config is None:
                 os.environ.pop("LITELLM_CONFIG", None)
@@ -2246,27 +2242,12 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             config = replace(AppConfig.from_env(), litellm_config=temp_config)
             stack = LLMStack(config)
 
-            fake_log_path = (
-                Path(tempfile.gettempdir()) / "litellm-detailed-debug-test.log"
-            )
-
-            with patch.object(stack, "_find_litellm_pids", return_value=[]):
-                with patch.object(
-                    stack, "_litellm_log_path", return_value=fake_log_path
-                ):
-                    with patch.object(
-                        stack, "_tail_file_logs", return_value=0
-                    ) as mock_tail:
-                        stack.show_litellm_logs(
-                            tail="10", follow=False, show_log_path=False
-                        )
-
-            mock_tail.assert_called_once_with(
-                fake_log_path,
-                tail="10",
-                follow=False,
-                pretty_debug=True,
-            )
+            with (
+                patch.object(stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
+                patch.object(stack, "show_container_logs") as logs,
+            ):
+                stack.show_litellm_logs(tail="10", follow=False, show_log_path=False)
+            self.assertTrue(logs.call_args.kwargs["pretty_debug"])
         finally:
             if old_config is None:
                 os.environ.pop("LITELLM_CONFIG", None)
@@ -2481,16 +2462,6 @@ class TestFormatSamplingParameters(unittest.TestCase):
 
 class TestSafetyGuards(_StackEnvironmentTestCase):
     """Test that destructive operations are properly guarded."""
-
-    def setUp(self):
-        security_patch = patch.object(
-            harinezumigel_llm_stack,
-            "check_litellm_environment",
-            return_value="1.106.2",
-        )
-        security_patch.start()
-        self.addCleanup(security_patch.stop)
-        super().setUp()
 
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_duplicate_alias_exits(self, mock_load: Any) -> None:
@@ -2727,8 +2698,8 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
             safe_unlink(temp_config)
 
     @patch("harinezumigel_llm_stack.load_env_file")
-    def test_recreate_not_allowed_for_litellm(self, mock_load: Any) -> None:
-        """--recreate is never allowed for the litellm target."""
+    def test_recreate_requires_start_for_litellm(self, mock_load: Any) -> None:
+        """--recreate without --start is rejected for LiteLLM aliases."""
         import argparse
         import tempfile
         import yaml  # type: ignore
@@ -2745,7 +2716,7 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
             stack = LLMStack(config)
 
             for model_name in ("litellm", "llm-lite", "lite-llm"):
-                for start, stop in ((True, False), (False, True), (False, False)):
+                for start, stop in ((False, True), (False, False)):
                     args = argparse.Namespace(
                         model=model_name,
                         start=start,
@@ -2948,27 +2919,24 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
     def test_stop_litellm_uses_config_scoped_patterns(
         self, mock_run: Any, mock_load: Any
     ) -> None:
-        """stop_litellm must search only for processes using this config path."""
+        """stop_litellm checks Docker for this installation's container."""
         from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
 
         config = AppConfig.from_env()
         stack = LLMStack(config)
 
-        # pgrep returns 1 when no matching process exists.
-        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="")
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
-        stack.stop_litellm(dry_run=True)
+        with patch.object(stack, "_stop_litellm_ingress") as stop_ingress:
+            stack.stop_litellm(dry_run=True)
+        stop_ingress.assert_called_once_with(dry_run=True)
 
         self.assertEqual(mock_run.call_count, 1)
         commands = [call.args[0] for call in mock_run.call_args_list]
         self.assertEqual(
             commands,
             [
-                [
-                    "pgrep",
-                    "-fa",
-                    "litellm",
-                ],
+                ["docker", "ps", "-a", "--format", "{{.Names}}"],
             ],
         )
 
@@ -2990,8 +2958,8 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
             stdout=(
                 f"1001 logview --name litellm --config {config.litellm_config}\n"
                 f"1002 bash -lc litellm --config {config.litellm_config}\n"
-                f"1003 {config.litellm_bin} --config {config.litellm_config} --port 4000\n"
-                f"1004 python3 {config.litellm_bin} --config={config.litellm_config} --port 4001\n"
+                f"1003 /opt/old/bin/litellm --config {config.litellm_config} --port 4000\n"
+                f"1004 python3 /opt/old/bin/litellm --config={config.litellm_config} --port 4001\n"
                 "1005 litellm --config /tmp/other-config.yaml --port 4010\n"
             ),
             stderr="",
@@ -2999,99 +2967,11 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
 
         self.assertEqual(stack._find_litellm_pids(), ["1003", "1004"])
 
-    @patch("harinezumigel_llm_stack.load_env_file")
-    @patch("harinezumigel_llm_stack.start_background_process")
-    @patch("harinezumigel_llm_stack.port_in_use")
-    @patch("harinezumigel_llm_stack.run_command")
-    def test_start_litellm_blocks_when_config_scoped_instance_exists(
-        self,
-        mock_run: Any,
-        mock_port_in_use: Any,
-        mock_start_background: Any,
-        mock_load: Any,
-    ) -> None:
-        """start_litellm must refuse startup when this config already runs."""
-        import io
-        from contextlib import redirect_stdout
 
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        config = AppConfig.from_env()
-        stack = LLMStack(config)
-
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout=f"1234 {config.litellm_bin} --config {config.litellm_config} --port 4000\n",
-            stderr="",
-        )
-        mock_port_in_use.return_value = False
-
-        output = io.StringIO()
-
-        with self.assertRaises(SystemExit):
-            with redirect_stdout(output):
-                stack.start_litellm(dry_run=False, follow_log=False)
-
-        self.assertIn(
-            "Only one LiteLLM instance can run for this config path",
-            output.getvalue(),
-        )
-        commands = [call.args[0] for call in mock_run.call_args_list]
-        self.assertEqual(
-            commands,
-            [
-                [
-                    "pgrep",
-                    "-fa",
-                    "litellm",
-                ],
-            ],
-        )
-        mock_port_in_use.assert_not_called()
-        mock_start_background.assert_not_called()
 
     @patch("harinezumigel_llm_stack.load_env_file")
-    @patch("harinezumigel_llm_stack.start_background_process")
-    @patch("harinezumigel_llm_stack.port_in_use")
-    @patch("harinezumigel_llm_stack.run_command")
-    def test_start_litellm_background_redirects_to_log_file(
-        self,
-        mock_run: Any,
-        mock_port_in_use: Any,
-        mock_start_background: Any,
-        mock_load: Any,
-    ) -> None:
-        """Detached startup writes timestamped logs under the installed base."""
-        import shlex
-        import tempfile
-
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(
-                harinezumigel_llm_stack, "INSTALLED_BASE", Path(temp_dir)
-            ):
-                config = AppConfig.from_env()
-                stack = LLMStack(config)
-
-                # pgrep returns 1 when no matching process exists.
-                mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="")
-                mock_port_in_use.return_value = False
-
-                stack.start_litellm(dry_run=False, follow_log=False)
-
-                mock_start_background.assert_called_once()
-                command = mock_start_background.call_args.args[0]
-
-                self.assertEqual(command[0:2], ["bash", "-lc"])
-                self.assertIn(
-                    f">> {shlex.quote(str(Path(temp_dir) / 'logs'))}/litellm_",
-                    command[2],
-                )
-                self.assertIn(".log 2>&1", command[2])
-
-    @patch("harinezumigel_llm_stack.load_env_file")
-    def test_clean_litellm_logs_removes_managed_files(self, mock_load: Any) -> None:
+    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
+    def test_clean_litellm_logs_removes_managed_files(self, _proxy: Any, mock_load: Any) -> None:
         """clean_litellm_logs should remove timestamped logs in managed directory."""
         import tempfile
 
@@ -3103,10 +2983,12 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
 
             first = logs_dir / "litellm_20261018_101010.log"
             second = logs_dir / "litellm_20261018_101011.log"
+            setup_log = logs_dir / "setup_20261018_101010.log"
             legacy = Path(temp_dir) / "litellm.log"
 
             first.write_text("first", encoding="utf-8")
             second.write_text("second", encoding="utf-8")
+            setup_log.write_text("setup", encoding="utf-8")
             legacy.write_text("legacy", encoding="utf-8")
 
             with patch.object(
@@ -3118,71 +3000,9 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
 
                 self.assertFalse(first.exists())
                 self.assertFalse(second.exists())
+                self.assertEqual(setup_log.read_text(encoding="utf-8"), "setup")
                 self.assertTrue(legacy.exists())
 
-    @patch("harinezumigel_llm_stack.load_env_file")
-    @patch("harinezumigel_llm_stack.start_background_process")
-    @patch("harinezumigel_llm_stack.port_in_use")
-    @patch("harinezumigel_llm_stack.run_command")
-    def test_start_litellm_applies_keep_alive_and_debug_settings(
-        self,
-        mock_run: Any,
-        mock_port_in_use: Any,
-        mock_start_background: Any,
-        mock_load: Any,
-    ) -> None:
-        """start_litellm should apply keep_alive and debug settings to the command."""
-        import tempfile
-        import yaml  # type: ignore
-
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        config_data = {
-            "model_list": [
-                {
-                    "model_name": "model_a",
-                    "litellm_params": {
-                        "model": "openai/model_a",
-                        "api_base": "http://localhost:8001/v1",
-                        "api_key": "sk-test",
-                    },
-                    "model_info": {
-                        "context_length": 4096,
-                        "max_input_tokens": 3000,
-                        "max_output_tokens": 512,
-                        "gpu_memory_utilization": 0.9,
-                    },
-                }
-            ],
-            "litellm_settings": {
-                "keep_alive": 45,
-                "debug": True,
-                "detailed_debug": False,
-            },
-        }
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            yaml.dump(config_data, f)
-            temp_config = f.name
-
-        try:
-            config = replace(AppConfig.from_env(), litellm_config=temp_config)
-            stack = LLMStack(config)
-            stack.load_models()
-
-            mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="")
-            mock_port_in_use.return_value = False
-
-            stack.start_litellm(dry_run=False, follow_log=False)
-
-            mock_start_background.assert_called_once()
-            command = mock_start_background.call_args.args[0][2]
-
-            self.assertIn("export LITELLM_LOG=DEBUG", command)
-            self.assertIn("export AIOHTTP_KEEPALIVE_TIMEOUT=45", command)
-            self.assertIn(" --debug", command)
-        finally:
-            safe_unlink(temp_config)
 
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_top_level_rebuild_false_blocks_recreate_alias(
@@ -3357,13 +3177,6 @@ class TestCLIProgramName(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(directory.cleanup)
-        security_patch = patch.object(
-            harinezumigel_llm_stack,
-            "check_litellm_environment",
-            return_value="1.106.2",
-        )
-        security_patch.start()
-        self.addCleanup(security_patch.stop)
         config = replace(
             harinezumigel_llm_stack.APP,
             env_file=str(Path(directory.name) / "env"),
@@ -3672,18 +3485,20 @@ class TestCLIProgramName(unittest.TestCase):
         self.assertIn("  llm coder --start --show-log\n", output.getvalue())
         self.assertNotIn("harinezumigel-llm-stack", output.getvalue())
 
-    def test_existing_litellm_instance_hint_uses_invoked_filename(self) -> None:
+    def test_litellm_start_rejects_invalid_configuration_before_docker(self) -> None:
         output = io.StringIO()
         with patch.object(sys, "argv", ["llm"]):
             with patch.object(
-                self.stack, "_find_litellm_pids", return_value=["other-pid"]
-            ):
+                self.stack, "_proxy_configuration",
+                side_effect=RuntimeError("invalid test configuration"),
+            ), patch.object(
+                self.stack, "_managed_litellm_container"
+            ) as find:
                 with redirect_stdout(output), self.assertRaises(SystemExit) as error:
                     self.stack.start_litellm()
         self.assertEqual(error.exception.code, 1)
-        self.assertIn("started via llm.", output.getvalue())
-        self.assertIn("(llm litellm --stop for this config,", output.getvalue())
-        self.assertNotIn("harinezumigel-llm-stack", output.getvalue())
+        self.assertIn("invalid test configuration", output.getvalue())
+        find.assert_not_called()
 
 
 class TestStackStatus(unittest.TestCase):
@@ -3703,6 +3518,15 @@ class TestStackStatus(unittest.TestCase):
             "qwen_model_extra": MagicMock(),
             "missing": MagicMock(),
         }
+        for name, model in self.stack.models.items():
+            model.alias = name
+            model.display_mode.return_value = "inference"
+        self.log_path = patch.object(
+            self.stack,
+            "_docker_container_log_path",
+            return_value="/var/lib/docker/model-json.log",
+        ).start()
+        self.addCleanup(patch.stopall)
 
     def test_status_rows_do_not_treat_image_colons_as_labels(self) -> None:
         self.stack.models = {
@@ -3711,9 +3535,12 @@ class TestStackStatus(unittest.TestCase):
             "Active": MagicMock(),
             "Restart": MagicMock(),
         }
+        for name, model in self.stack.models.items():
+            model.alias = name
+            model.display_mode.return_value = "inference"
         containers = [
             {
-                "Names": f"vllm-{name.lower()}-8001",
+                "Names": harinezumigel_llm_stack.vllm_container_name(name),
                 "State": state,
                 "ID": "abc123",
                 "Image": "registry.example:5000/vllm/model:tag",
@@ -3742,7 +3569,7 @@ class TestStackStatus(unittest.TestCase):
                     stdout="\n".join(json.dumps(item) for item in containers),
                 ),
             ),
-            patch.object(self.stack, "_find_litellm_pids", return_value=[]),
+            patch.object(self.stack, "_managed_litellm_container", return_value=None),
             patch.object(self.stack, "_vllm_readiness", return_value="ready"),
         ):
             outputs = []
@@ -3767,9 +3594,12 @@ class TestStackStatus(unittest.TestCase):
         self.assertEqual(outputs[1], outputs[2])
 
     def test_status_includes_docker_details_and_configured_litellm(self) -> None:
+        self.stack.models["paused"] = MagicMock()
+        self.stack.models["paused"].alias = "paused"
+        self.stack.models["paused"].display_mode.return_value = "inference"
         containers = [
             {
-                "Names": "vllm-qwen_model-8001",
+                "Names": harinezumigel_llm_stack.vllm_container_name("qwen_model"),
                 "State": "running",
                 "ID": "abc123",
                 "Image": "vllm/example:tag",
@@ -3778,7 +3608,7 @@ class TestStackStatus(unittest.TestCase):
                 "Ports": "0.0.0.0:8001->8000/tcp",
             },
             {
-                "Names": "vllm-qwen_model-8002",
+                "Names": harinezumigel_llm_stack.vllm_container_name("paused"),
                 "State": "paused",
                 "ID": "paused123",
                 "Image": "vllm/example:tag",
@@ -3787,7 +3617,7 @@ class TestStackStatus(unittest.TestCase):
                 "Ports": "8000/tcp",
             },
             {
-                "Names": "vllm-qwen_model_extra-8003",
+                "Names": harinezumigel_llm_stack.vllm_container_name("qwen_model_extra"),
                 "State": "exited",
                 "ID": "def456",
                 "Image": "vllm/old:tag",
@@ -3799,15 +3629,11 @@ class TestStackStatus(unittest.TestCase):
         for name in (
             "unrelated",
             "vllm-unconfigured-8004",
+            "vllm-qwen_model-8001",
             "vllm-qwen_model-8001-helper",
             "vllm-qwen_model-１２",
         ):
             containers.append({**containers[0], "Names": name})
-        config_path = self.stack.config.litellm_config
-        processes = (
-            f"123 /opt/hls_llm_stack/venv/bin/litellm --config {config_path}\n"
-            "456 /opt/hls_llm_stack/venv/bin/litellm --config /other/config.yaml\n"
-        )
         output = io.StringIO()
         with (
             patch.object(sys, "argv", ["llm", "--status"]),
@@ -3815,21 +3641,24 @@ class TestStackStatus(unittest.TestCase):
                 self.stack,
                 "check_config",
                 return_value=harinezumigel_llm_stack.ConfigCheck(
-                    [], [], list(self.stack.models)
+                    [], [], list(self.stack.models),
+                    model_display={
+                        name: (name, "inference") for name in self.stack.models
+                    },
                 ),
             ),
             patch.object(self.stack, "_vllm_readiness", return_value="ready"),
-            patch.object(self.stack, "_litellm_readiness", return_value="ready"),
+            patch.object(
+                self.stack, "_managed_litellm_container",
+                return_value=("a" * 64, "running"),
+            ),
             patch.object(
                 harinezumigel_llm_stack,
                 "run_command",
-                side_effect=[
-                    MagicMock(
-                        returncode=0,
-                        stdout="\n".join(json.dumps(item) for item in containers),
-                    ),
-                    MagicMock(returncode=0, stdout=processes),
-                ],
+                return_value=MagicMock(
+                    returncode=0,
+                    stdout="\n".join(json.dumps(item) for item in containers),
+                ),
             ) as run,
             redirect_stdout(output),
         ):
@@ -3838,7 +3667,6 @@ class TestStackStatus(unittest.TestCase):
             [call.args[0] for call in run.call_args_list],
             [
                 ["docker", "ps", "-a", "--format", "{{json .}}"],
-                ["pgrep", "-fa", "litellm"],
             ],
         )
         text = output.getvalue()
@@ -3855,17 +3683,21 @@ class TestStackStatus(unittest.TestCase):
         self.assertIn("2026-11-29 14:39:35Z", text)
         self.assertNotIn("+0000 UTC", text)
         self.assertIn("LiteLLM: running", text)
-        self.assertIn("PID(s): 123", text)
-        self.assertNotIn("456", text.split("=== LiteLLM Status ===")[1])
-        running_position = text.index("vllm-qwen_model-8001")
-        for value in ("not created", "vllm-qwen_model-8002", "vllm-qwen_model_extra"):
+        self.assertIn("Container: hls-litellm-", text)
+        self.assertIn("Readiness: unknown", text)
+        self.assertIn("Log file: /var/lib/docker/model-json.log", text)
+        self.assertIn(
+            f"Socket: {harinezumigel_llm_stack.vllm_socket_path('qwen_model')}", text
+        )
+        running_position = text.index(containers[0]["Names"])
+        for value in ("not created", containers[1]["Names"], containers[2]["Names"]):
             self.assertGreater(running_position, text.index(value))
         self.assertGreater(
             text.index("=== LiteLLM Status ==="),
-            text.index("vllm-qwen_model_extra-8003"),
+            text.index(containers[2]["Names"]),
         )
         extra_rows = [
-            line for line in text.splitlines() if "vllm-qwen_model_extra-8003" in line
+            line for line in text.splitlines() if containers[2]["Names"] in line
         ]
         self.assertEqual(len(extra_rows), 1)
         self.assertTrue(extra_rows[0].startswith("qwen_model_extra "))
@@ -3876,22 +3708,132 @@ class TestStackStatus(unittest.TestCase):
             patch.object(
                 harinezumigel_llm_stack,
                 "run_command",
-                side_effect=[
-                    MagicMock(returncode=0, stdout=""),
-                    MagicMock(returncode=1, stdout=""),
-                ],
+                return_value=MagicMock(returncode=0, stdout=""),
             ),
+            patch.object(self.stack, "_managed_litellm_container", return_value=None),
             redirect_stdout(output),
         ):
             self.stack.show_status()
-        self.assertEqual(output.getvalue().count("not created"), 3)
-        self.assertIn("LiteLLM: stopped", output.getvalue())
+        self.assertEqual(output.getvalue().count("not created"), 4)
+        self.assertIn("LiteLLM: not created", output.getvalue())
+
+    def test_container_status_does_not_show_socket_paths(self) -> None:
+        model_names = list(self.stack.models)
+        output = io.StringIO()
+        with (
+            patch.object(
+                self.stack,
+                "_find_all_vllm_containers",
+                side_effect=lambda name: [
+                    harinezumigel_llm_stack.vllm_container_name(name)
+                ],
+            ),
+            patch.object(self.stack, "_docker_container_state", return_value="running"),
+            redirect_stdout(output),
+        ):
+            self.stack.show_container_status(model_names[0])
+            self.stack.show_all_container_status()
+
+        text = output.getvalue()
+        for model_name in model_names:
+            self.assertNotIn(
+                str(harinezumigel_llm_stack.vllm_socket_path(model_name)), text
+            )
+
+    def test_running_connections_include_only_running_configured_models(self) -> None:
+        self.stack.models["qwen_model"].alias = "inference"
+        self.stack.models["qwen_model"].display_mode.return_value = "inference"
+        self.stack.config = replace(
+            self.stack.config, litellm_bind_host="192.168.100.50", litellm_port=4000
+        )
+        name = harinezumigel_llm_stack.vllm_container_name("qwen_model")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.stack.show_running_model_connections(
+                containers=[
+                    {"Names": name, "ID": "running-id", "State": "running"},
+                    {
+                        "Names": harinezumigel_llm_stack.vllm_container_name("missing"),
+                        "ID": "stopped-id",
+                        "State": "exited",
+                    },
+                    {"Names": "unrelated", "ID": "other-id", "State": "running"},
+                ],
+                proxy=("proxy-id", "running"),
+            )
+        text = output.getvalue()
+        self.assertIn("\nInference\ninference\n", text)
+        self.assertIn("Model: qwen_model", text)
+        self.assertIn("Published endpoint: http://192.168.100.50:4000/v1", text)
+        self.assertIn("Log file: /var/lib/docker/model-json.log", text)
+        self.assertIn(
+            f"Socket: {harinezumigel_llm_stack.vllm_socket_path('qwen_model')}", text
+        )
+        self.assertNotIn("missing", text)
+        self.assertNotIn("unrelated", text)
+        self.log_path.assert_called_once_with("running-id")
+
+    def test_running_connections_do_not_claim_publication_without_proxy(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.stack.show_running_model_connections(
+                containers=[
+                    {
+                        "Names": harinezumigel_llm_stack.vllm_container_name("qwen_model"),
+                        "ID": "running-id",
+                        "State": "running",
+                    }
+                ],
+            )
+        self.assertIn(
+            "Published endpoint: (not published: LiteLLM is not running)",
+            output.getvalue(),
+        )
+
+    def test_running_connections_reject_invalid_docker_response(self) -> None:
+        output = io.StringIO()
+        with (
+            patch.object(
+                harinezumigel_llm_stack,
+                "run_command",
+                return_value=MagicMock(
+                    returncode=0, stdout='{"Names": "model", "State": "running"}'
+                ),
+            ),
+            redirect_stdout(output),
+            self.assertRaises(SystemExit),
+        ):
+            self.stack.show_running_model_connections()
+        self.assertIn("ERROR: Docker connection response", output.getvalue())
+
+    def test_running_connections_group_backend_modes(self) -> None:
+        names = list(self.stack.models)
+        for name, mode in zip(names, ("inference", "embedding", "rerank")):
+            self.stack.models[name].display_mode.return_value = mode
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.stack.show_running_model_connections(
+                containers=[
+                    {
+                        "Names": harinezumigel_llm_stack.vllm_container_name(name),
+                        "ID": name,
+                        "State": "running",
+                    }
+                    for name in names
+                ],
+                proxy=("proxy", "running"),
+            )
+        text = output.getvalue()
+        for category, name in zip(
+            ("Inference", "Embeddings", "Reranking"), names
+        ):
+            self.assertIn(f"\n{category}\n{name}\n", text)
         self.assertNotIn("PID(s):", output.getvalue())
 
     def test_running_status_is_green_only_on_capable_terminals(self) -> None:
         containers = [
             {
-                "Names": "vllm-qwen_model-8001",
+                "Names": harinezumigel_llm_stack.vllm_container_name("qwen_model"),
                 "State": "running",
                 "ID": "abc123",
                 "Image": "vllm/example:tag",
@@ -3900,7 +3842,7 @@ class TestStackStatus(unittest.TestCase):
                 "Ports": "8000/tcp",
             },
             {
-                "Names": "vllm-qwen_model_extra-8002",
+                "Names": harinezumigel_llm_stack.vllm_container_name("qwen_model_extra"),
                 "State": "exited",
                 "ID": "def456",
                 "Image": "vllm/example:tag",
@@ -3927,7 +3869,7 @@ class TestStackStatus(unittest.TestCase):
                         stdout="\n".join(json.dumps(item) for item in containers),
                     ),
                 ),
-                patch.object(self.stack, "_find_litellm_pids", return_value=["123"]),
+                patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
                 patch.object(self.stack, "_vllm_readiness", return_value="ready"),
                 patch.object(self.stack, "_litellm_readiness", return_value="ready"),
                 redirect_stdout(output),
@@ -3935,14 +3877,14 @@ class TestStackStatus(unittest.TestCase):
             ):
                 self.stack.show_status()
             lines = output.getvalue().splitlines()
-            running = next(line for line in lines if "vllm-qwen_model-8001" in line)
+            running = next(line for line in lines if containers[0]["Names"] in line)
             exited = next(
-                line for line in lines if "vllm-qwen_model_extra-8002" in line
+                line for line in lines if containers[1]["Names"] in line
             )
             missing = next(line for line in lines if "not created" in line)
             proxy = next(line for line in lines if "LiteLLM:" in line)
             self.assertEqual(running.startswith("\033[32m"), green)
-            self.assertEqual(proxy.startswith("\033[32m"), green)
+            self.assertIn("LiteLLM: running", re.sub(r"\033\[[0-9;]*m", "", proxy))
             self.assertNotIn("\033[", exited)
             self.assertNotIn("\033[", missing)
             if not green:
@@ -3957,7 +3899,7 @@ class TestStackStatus(unittest.TestCase):
                 "run_command",
                 return_value=MagicMock(returncode=0, stdout=""),
             ),
-            patch.object(self.stack, "_find_litellm_pids", return_value=["123"]),
+            patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
             patch.object(self.stack, "_litellm_readiness", return_value="unknown"),
             redirect_stdout(output),
         ):
@@ -3967,7 +3909,7 @@ class TestStackStatus(unittest.TestCase):
     def test_starting_and_unknown_rows_are_turquoise_and_last(self) -> None:
         containers = [
             {
-                "Names": f"vllm-{name}-{port}",
+                "Names": harinezumigel_llm_stack.vllm_container_name(name),
                 "State": state,
                 "ID": "id",
                 "Image": "image",
@@ -3975,9 +3917,9 @@ class TestStackStatus(unittest.TestCase):
                 "CreatedAt": "2026-11-29 14:39:35 +0000 UTC",
                 "Ports": "",
             }
-            for name, port, state in (
-                ("qwen_model", 8001, "running"),
-                ("qwen_model_extra", 8002, "restarting"),
+            for name, state in (
+                ("qwen_model", "running"),
+                ("qwen_model_extra", "restarting"),
             )
         ]
         output = io.StringIO()
@@ -3991,7 +3933,7 @@ class TestStackStatus(unittest.TestCase):
                     stdout="\n".join(json.dumps(item) for item in containers),
                 ),
             ),
-            patch.object(self.stack, "_find_litellm_pids", return_value=["123"]),
+            patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
             patch.object(self.stack, "_vllm_readiness", return_value="starting"),
             patch.object(self.stack, "_litellm_readiness", return_value="unknown"),
             redirect_stdout(output),
@@ -4000,13 +3942,13 @@ class TestStackStatus(unittest.TestCase):
             self.stack.show_status()
         lines = output.getvalue().splitlines()
         missing = next(i for i, line in enumerate(lines) if "not created" in line)
-        for name in ("vllm-qwen_model-8001", "vllm-qwen_model_extra-8002"):
+        for name in (container["Names"] for container in containers):
             index = next(i for i, line in enumerate(lines) if name in line)
             self.assertGreater(index, missing)
             self.assertTrue(lines[index].startswith("\033[36m"))
-        proxy = next(line for line in lines if "LiteLLM: running" in line)
-        self.assertTrue(proxy.startswith("\033[36m"))
-        self.assertIn("(unknown)", proxy)
+        plain = re.sub(r"\033\[[0-9;]*m", "", output.getvalue())
+        self.assertIn("LiteLLM: running", plain)
+        self.assertIn("Readiness: unknown", plain)
 
     def test_vllm_readiness_uses_logs_since_current_container_start(self) -> None:
         for text, code, expected in (
@@ -4191,9 +4133,11 @@ class TestStackStatus(unittest.TestCase):
             (0, '{"Names": 42}', "", "missing expected text fields"),
             (
                 0,
-                '{"Names":"vllm-qwen_model-8001","State":"running","ID":"id",'
-                '"Image":"image","Status":"Up 1m","CreatedAt":"unknown",'
-                '"Ports":""}',
+                json.dumps({
+                    "Names": harinezumigel_llm_stack.vllm_container_name("qwen_model"),
+                    "State": "running", "ID": "id", "Image": "image",
+                    "Status": "Up 1m", "CreatedAt": "unknown", "Ports": "",
+                }),
                 "",
                 "Invalid Docker creation timestamp",
             ),
@@ -4233,8 +4177,277 @@ class TestStackStatus(unittest.TestCase):
         ):
             self.stack.show_status()
         self.assertEqual(error.exception.code, 1)
-        self.assertIn("Failed to query LiteLLM processes", output.getvalue())
+        self.assertIn("Failed to query Docker containers", output.getvalue())
         self.assertNotIn("LiteLLM: stopped", output.getvalue())
+
+
+class TestLiteLLMContainerManagement(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stack = harinezumigel_llm_stack.LLMStack(
+            harinezumigel_llm_stack.APP
+        )
+        self.name = harinezumigel_llm_stack.litellm_container_name()
+        self.container_id = "a" * 64
+        self.inspection = {
+            "Id": self.container_id,
+            "Name": f"/{self.name}",
+            "State": {"Status": "running"},
+            "Config": {
+                "Labels": {
+                    harinezumigel_llm_stack.LITELLM_CONTAINER_LABEL:
+                        harinezumigel_llm_stack.litellm_container_identity()
+                }
+            },
+        }
+
+    def test_identity_validation_and_name_collision(self) -> None:
+        with patch.object(
+            self.stack, "_docker_list_container_names", return_value=[self.name]
+        ), patch.object(
+            harinezumigel_llm_stack, "run_command"
+        ) as run:
+            run.return_value = subprocess.CompletedProcess(
+                [], 0, json.dumps(self.inspection), ""
+            )
+            self.assertEqual(
+                self.stack._managed_litellm_container(),
+                (self.container_id, "running"),
+            )
+            self.inspection["Config"]["Labels"] = {}
+            run.return_value.stdout = json.dumps(self.inspection)
+            with self.assertRaises(SystemExit):
+                self.stack._managed_litellm_container()
+
+    def test_inspection_failure_is_not_treated_as_missing(self) -> None:
+        with patch.object(
+            self.stack, "_docker_list_container_names", return_value=[self.name]
+        ), patch.object(
+            harinezumigel_llm_stack, "run_command",
+            return_value=subprocess.CompletedProcess([], 1, "", "daemon error"),
+        ), self.assertRaises(SystemExit):
+            self.stack._managed_litellm_container()
+
+    def test_stop_uses_verified_id_and_checks_shutdown(self) -> None:
+        with patch.object(
+            self.stack, "_managed_litellm_container",
+            return_value=(self.container_id, "running"),
+        ), patch.object(
+            self.stack, "_stop_litellm_ingress"
+        ), patch.object(harinezumigel_llm_stack, "run_command") as run:
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, self.container_id, ""),
+                subprocess.CompletedProcess([], 0, "exited\n", ""),
+            ]
+            self.stack.stop_litellm()
+            self.assertEqual(run.call_args_list[0].args[0], ["docker", "stop", self.container_id])
+            self.assertEqual(run.call_args_list[1].args[0][-1], self.container_id)
+
+    def test_dry_run_does_not_stop(self) -> None:
+        with patch.object(
+            self.stack, "_managed_litellm_container",
+            return_value=(self.container_id, "running"),
+        ), patch.object(
+            self.stack, "_stop_litellm_ingress"
+        ), patch.object(harinezumigel_llm_stack, "run_command") as run:
+            self.stack.stop_litellm(dry_run=True)
+            run.assert_not_called()
+
+    def test_log_operations_use_verified_id(self) -> None:
+        with patch.object(
+            self.stack, "_managed_litellm_container",
+            return_value=(self.container_id, "running"),
+        ), patch.object(self.stack, "show_container_logs") as show:
+            self.stack.show_litellm_logs(tail="10", follow=False, show_log_path=False)
+            self.assertEqual(show.call_args.args[0], self.container_id)
+        with patch.object(
+            self.stack, "_managed_litellm_container",
+            return_value=(self.container_id, "running"),
+        ), patch.object(self.stack, "_clean_docker_logs") as clean, patch.object(
+            self.stack, "_litellm_logs_dir",
+            return_value=Path("/nonexistent-hls-logs-directory"),
+        ):
+            self.stack.clean_litellm_logs(dry_run=True)
+            clean.assert_called_once_with(
+                [self.container_id], dry_run=True, require_path=True
+            )
+
+    def test_listener_stops_even_when_container_is_missing(self) -> None:
+        with patch.object(
+            self.stack, "_litellm_ingress_state", side_effect=["active", None]
+        ), patch.object(
+            self.stack, "_managed_litellm_container", return_value=None
+        ), patch.object(
+            harinezumigel_llm_stack, "run_command",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run:
+            self.stack.stop_litellm()
+        self.assertEqual(
+            run.call_args.args[0],
+            ["systemctl", "--user", "--no-ask-password", "stop",
+             harinezumigel_llm_stack.litellm_ingress_unit()],
+        )
+
+    def test_listener_collision_is_not_stopped(self) -> None:
+        collision = (
+            "LoadState=loaded\nActiveState=active\n"
+            "Transient=no\nDescription=unrelated\n"
+        )
+        with patch.object(
+            harinezumigel_llm_stack, "run_command",
+            return_value=subprocess.CompletedProcess([], 0, collision, ""),
+        ) as run, self.assertRaises(SystemExit):
+            self.stack.stop_litellm()
+        self.assertEqual(run.call_count, 1)
+
+    def test_listener_dry_run_does_not_stop(self) -> None:
+        with patch.object(
+            self.stack, "_litellm_ingress_state", return_value="active"
+        ), patch.object(harinezumigel_llm_stack, "run_command") as run:
+            self.stack._stop_litellm_ingress(dry_run=True)
+            run.assert_not_called()
+
+    def test_listener_stop_requires_verified_shutdown(self) -> None:
+        with patch.object(
+            self.stack, "_litellm_ingress_state", side_effect=["active", "active"]
+        ), patch.object(
+            harinezumigel_llm_stack, "run_command",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ), self.assertRaises(SystemExit):
+            self.stack._stop_litellm_ingress(dry_run=False)
+
+    def test_unavailable_service_manager_is_an_error(self) -> None:
+        with patch.object(
+            harinezumigel_llm_stack, "run_command",
+            side_effect=FileNotFoundError("systemctl unavailable"),
+        ), self.assertRaises(SystemExit):
+            self.stack._stop_litellm_ingress(dry_run=False)
+
+    def test_listener_start_uses_notifying_transient_service(self) -> None:
+        with patch.object(
+            self.stack, "_litellm_ingress_state", side_effect=[None, "active"]
+        ), patch.object(
+            harinezumigel_llm_stack, "run_command",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run:
+            self.stack._start_litellm_ingress(Path("/run/hls-test/proxy.sock"))
+        command = run.call_args.args[0]
+        self.assertIn("--service-type=notify", command)
+        self.assertIn("--collect", command)
+        self.assertEqual(command[-2:], ["--socket", "/run/hls-test/proxy.sock"])
+
+    def test_litellm_start_shows_socket_and_log_file(self) -> None:
+        output = io.StringIO()
+        with patch.object(
+            self.stack,
+            "_plan_litellm_start",
+            return_value=("", [], "fingerprint", (self.container_id, "running")),
+        ), patch.object(
+            self.stack, "_wait_for_litellm_socket"
+        ), patch.object(
+            self.stack, "_litellm_ingress_state", return_value="active"
+        ), patch.object(
+            self.stack,
+            "_docker_container_log_path",
+            return_value="/var/lib/docker/litellm.log",
+        ), redirect_stdout(output):
+            self.stack.start_litellm()
+
+        text = output.getvalue()
+        self.assertIn(
+            f"Socket: {harinezumigel_llm_stack.litellm_socket_path()}", text
+        )
+        self.assertIn("Log file: /var/lib/docker/litellm.log", text)
+
+    def test_proxy_config_adds_callback_and_tracks_settings(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(yaml.safe_dump({
+                "model_list": [],
+                "litellm_settings": {"callbacks": "existing.callback"},
+                "general_settings": {"master_key": "os.environ/HLS_TEST_MASTER"},
+            }), encoding="utf-8")
+            self.stack.config = replace(
+                self.stack.config,
+                litellm_config=str(path),
+                litellm_docker_image="test-image",
+            )
+            with patch.dict(os.environ, {"HLS_TEST_MASTER": "test-key"}):
+                text, keys, initial = self.stack._proxy_configuration()
+                config = yaml.safe_load(text)
+                self.assertEqual(
+                    config["litellm_settings"]["callbacks"],
+                    ["existing.callback", "hls_litellm_socket.socket_handler"],
+                )
+                self.assertEqual(keys, ["HLS_TEST_MASTER"])
+                with patch.dict(os.environ, {"HLS_TEST_MASTER": "changed-key"}):
+                    self.assertNotEqual(initial, self.stack._proxy_configuration()[2])
+            with patch.dict(os.environ, {"HLS_TEST_MASTER": "sk-change-me"}):
+                with self.assertRaisesRegex(RuntimeError, "non-placeholder"):
+                    self.stack._proxy_configuration()
+
+    def test_stop_all_stops_listener_before_backends(self) -> None:
+        import argparse
+
+        calls = []
+        with patch.object(
+            self.stack, "_stop_litellm_ingress",
+            side_effect=lambda **_: calls.append("listener"),
+        ), patch.object(
+            self.stack, "_managed_litellm_container", return_value=None
+        ), patch.object(
+            self.stack, "stop_all_vllm", side_effect=lambda **_: calls.append("models")
+        ):
+            self.stack.handle_stop(
+                argparse.Namespace(stop=True, model="all", dry_run=False)
+            )
+        self.assertEqual(calls, ["listener", "models"])
+
+    def test_standalone_recreate_is_passed_to_proxy_start(self) -> None:
+        with patch.object(
+            sys, "argv", ["llm", "litellm", "--start", "--recreate"]
+        ), patch.object(
+            self.stack, "load_models"
+        ), patch.object(self.stack, "start_litellm") as start:
+            self.stack.run(harinezumigel_llm_stack.parse_args())
+        start.assert_called_once_with(dry_run=False, follow_log=False, recreate=True)
+
+    def test_listener_start_failure_stops_new_proxy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            (root / "sockets" / "proxy").mkdir(parents=True)
+            self.stack.config = replace(
+                self.stack.config, litellm_docker_image="litellm:test"
+            )
+            with patch.object(
+                harinezumigel_llm_stack, "INSTALLED_BASE", root
+            ), patch.object(
+                self.stack, "_plan_litellm_start",
+                return_value=("model_list: []\n", [], "fingerprint", None),
+            ), patch.object(
+                harinezumigel_llm_stack, "prepare_model_socket"
+            ), patch.object(
+                self.stack, "_wait_for_litellm_socket"
+            ), patch.object(
+                self.stack, "_start_litellm_ingress", side_effect=RuntimeError("bind failed")
+            ), patch.object(
+                self.stack, "_stop_litellm_ingress"
+            ) as stop_ingress, patch.object(
+                harinezumigel_llm_stack, "run_command",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, self.container_id, ""),
+                    subprocess.CompletedProcess([], 0, self.container_id, ""),
+                ],
+            ) as run, self.assertRaises(SystemExit):
+                self.stack.start_litellm()
+        command = run.call_args_list[0].args[0]
+        self.assertIn("--network=none", command)
+        self.assertNotIn("-p", command)
+        self.assertEqual(run.call_args_list[1].args[0], ["docker", "stop", self.container_id])
+        self.assertEqual(stop_ingress.call_count, 2)
+        self.assertTrue(all(call.kwargs == {"dry_run": False} for call in stop_ingress.call_args_list))
 
 
 class TestCLIParseArgs(unittest.TestCase):

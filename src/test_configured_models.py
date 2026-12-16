@@ -14,7 +14,7 @@ from typing import Any, cast
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from hls_litellm_security import validate_install_dir
+from hls_paths import validate_install_dir
 from hls_terminal import (
     print_banner,
     style_status_line,

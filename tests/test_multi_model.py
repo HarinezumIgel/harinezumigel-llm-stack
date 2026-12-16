@@ -5,6 +5,8 @@ import io
 import argparse
 import json
 import os
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -24,8 +26,173 @@ import yaml
 from test_harinezumigel_llm_stack import harinezumigel_llm_stack as app
 import hls_startup
 import hls_terminal
+from hls_unix_sockets import model_socket_path, prepare_model_socket
 import fix_settings
 import test_configured_models as model_checker
+
+
+class TestModelSocketPath(unittest.TestCase):
+    def test_is_stable_and_distinguishes_similar_model_names(self):
+        root = Path("/run/hls")
+        first = model_socket_path(root, "org/model")
+        self.assertEqual(first, model_socket_path(root, "org/model"))
+        self.assertNotEqual(first, model_socket_path(root, "org-model"))
+        self.assertEqual(first.parent.parent, root)
+        self.assertEqual(first.name, "model.sock")
+
+    def test_rejects_invalid_name_and_socket_root(self):
+        for root, name in (
+            (Path("relative"), "model"),
+            (Path("/run/../other"), "model"),
+            (Path("/run/hls"), ""),
+            (Path("/run/hls"), " \t"),
+            (Path("/run/hls"), "model\0name"),
+        ):
+            with self.subTest(root=root, name=name):
+                with self.assertRaises(ValueError):
+                    model_socket_path(root, name)
+
+    def test_enforces_linux_socket_path_byte_limit(self):
+        longest = model_socket_path(Path("/" + "a" * 60), "model")
+        self.assertEqual(len(os.fsencode(longest)), 107)
+        with self.assertRaisesRegex(ValueError, "107 bytes"):
+            model_socket_path(Path("/" + "a" * 61), "model")
+
+    def test_prepare_rejects_live_and_non_socket_files_and_cleans_stale_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = model_socket_path(Path(directory) / "sockets", "model")
+            prepare_model_socket(path)
+            self.assertEqual(path.parent.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o777)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(path))
+                server.listen()
+                with self.assertRaisesRegex(ValueError, "already in use"):
+                    prepare_model_socket(path)
+            prepare_model_socket(path)
+            self.assertFalse(path.exists())
+            path.write_text("do not remove")
+            with self.assertRaisesRegex(ValueError, "non-socket"):
+                prepare_model_socket(path)
+            self.assertEqual(path.read_text(), "do not remove")
+
+    def test_prepare_rejects_untrusted_socket_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = model_socket_path(Path(directory) / "sockets", "model")
+            prepare_model_socket(path)
+            path.parent.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "mode 0777"):
+                prepare_model_socket(path)
+
+    def test_prepare_rejects_writable_or_symlinked_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "install"
+            parent.mkdir(mode=0o777)
+            parent.chmod(0o777)
+            path = model_socket_path(parent / "sockets", "model")
+            with self.assertRaisesRegex(ValueError, "Untrusted socket parent"):
+                prepare_model_socket(path)
+            parent.chmod(0o700)
+            link = root / "link"
+            link.symlink_to(parent, target_is_directory=True)
+            with self.assertRaises(OSError):
+                prepare_model_socket(model_socket_path(link / "sockets", "model"))
+
+
+class TestUnixHealthReadiness(unittest.TestCase):
+    def test_unix_health_endpoint_and_missing_socket(self):
+        class HealthHandler(BaseHTTPRequestHandler):
+            status = 200
+
+            def do_GET(self):
+                self.send_response(self.status if self.path == "/health" else 404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "model.sock")
+            self.assertFalse(hls_startup.unix_health_ready(path))
+            with socketserver.UnixStreamServer(path, HealthHandler) as server:
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    self.assertTrue(hls_startup.unix_health_ready(path))
+                    HealthHandler.status = 503
+                    self.assertFalse(hls_startup.unix_health_ready(path))
+                finally:
+                    server.shutdown()
+                    thread.join()
+            self.assertFalse(hls_startup.unix_health_ready(path))
+
+    def test_unix_health_reports_permission_errors(self):
+        sock = Mock()
+        sock.connect.side_effect = PermissionError("denied")
+        with patch.object(hls_startup.socket, "socket", return_value=sock):
+            with self.assertRaisesRegex(hls_startup.StartupError, "denied"):
+                hls_startup.unix_health_ready("/run/hls/model.sock")
+        sock.close.assert_called_once()
+
+    def test_monitor_uses_the_unix_health_endpoint(self):
+        backend = hls_startup.BackendHandle(
+            "vllm-model", socket_path="/run/hls/model.sock"
+        )
+        with (
+            patch.object(hls_startup, "container_state", return_value=("running", 0)),
+            patch.object(hls_startup, "unix_health_ready", return_value=True) as probe,
+            patch.object(hls_startup, "health_ready") as http_probe,
+        ):
+            hls_startup.StartupMonitor(str).wait(backend, timeout=1, show_logs=False)
+        self.assertEqual(probe.call_args.args[0], "/run/hls/model.sock")
+        http_probe.assert_not_called()
+
+    def test_startup_accepts_socket_without_a_port(self):
+        backend = hls_startup.BackendHandle(
+            "vllm-model", socket_path="/run/hls/model.sock"
+        )
+        job = hls_startup.StartupJob(
+            name="model",
+            label="model",
+            port=None,
+            backend=backend,
+            launch=Mock(),
+            reused=False,
+            secrets=(),
+        )
+        output = io.StringIO()
+        with (
+            patch.object(
+                hls_startup,
+                "container_started_at",
+                return_value="2026-01-01T00:00:00+00:00",
+            ),
+            patch.object(hls_startup.StartupMonitor, "wait") as wait,
+            redirect_stdout(output),
+        ):
+            result = hls_startup.run_startup(
+                [job],
+                timeout=1,
+                quiet=True,
+                dry_run=False,
+                program="hls",
+                format_line=str,
+                diagnose=Mock(),
+                show_connections=lambda: print("Running connections"),
+            )
+        self.assertEqual(result, 0)
+        wait.assert_called_once()
+        text = output.getvalue()
+        message = "READY: model"
+        border = "=" * (len(message) + 4)
+        self.assertIn(f"\n{border}\n| {message} |\n{border}\n", text)
+        self.assertNotIn("READY: model - socket", text)
+        self.assertIn("Socket: /run/hls/model.sock", text)
+        self.assertIn("socket=/run/hls/model.sock", text)
+        self.assertLess(
+            text.index("Running connections"), text.index("=== Startup summary ===")
+        )
 
 
 class TestMultiModel(unittest.TestCase):
@@ -76,7 +243,6 @@ class TestMultiModel(unittest.TestCase):
         self.stack.load_models()
         self.output = io.StringIO()
         self.addCleanup(patch.stopall)
-        patch.object(app, "check_litellm_environment", return_value="1.106.2").start()
         patch.object(self.stack, "_docker_container_state", return_value=None).start()
         patch.object(
             self.stack, "_find_running_vllm_containers", return_value=[]
@@ -104,6 +270,9 @@ class TestMultiModel(unittest.TestCase):
         ).start()
         self.start = patch.object(self.stack, "start_vllm").start()
         self.start_litellm = patch.object(self.stack, "start_litellm").start()
+        self.connections = patch.object(
+            self.stack, "show_running_model_connections"
+        ).start()
         self.stop_litellm = patch.object(self.stack, "stop_litellm").start()
         patch.object(self.stack, "_find_litellm_pids", return_value=[]).start()
         self.monitor = patch.object(hls_startup.StartupMonitor, "wait").start()
@@ -116,6 +285,203 @@ class TestMultiModel(unittest.TestCase):
 
     def write_config(self):
         self.config_path.write_text(yaml.safe_dump(self.data), encoding="utf-8")
+
+    def test_socket_vllm_command_is_network_isolated(self):
+        model = self.stack.models["model_a"]
+        command = app.LLMStack._build_vllm_command(
+            self.stack,
+            model,
+            self.root / "model_a",
+            None,
+            self.stack._resolve_runtime_settings(model),
+        )
+        self.assertIn("--network=none", command)
+        self.assertIn("--cap-drop=ALL", command)
+        self.assertEqual(command[command.index("HF_HUB_OFFLINE=1") - 1], "-e")
+        self.assertEqual(command[command.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
+        self.assertEqual(command[command.index("--entrypoint") + 1], "sh")
+        self.assertNotIn("-p", command)
+        self.assertEqual(
+            command[command.index("--uds") + 1], "/run/hls-socket/model.sock"
+        )
+        self.assertIn(
+            str(app.vllm_socket_path(model.name).parent),
+            command[command.index("--mount") + 1],
+        )
+
+    def test_rust_frontend_uses_socket_without_publishing_ports(self):
+        model = self.stack.models["model_a"]
+        model = replace(model, model_info={**model.model_info, "use_rust_frontend": True})
+        command = app.LLMStack._build_vllm_command(
+            self.stack, model, self.root / "model_a", None,
+            self.stack._resolve_runtime_settings(model),
+        )
+        index = command.index("vllm-rs")
+        self.assertEqual(command[index:index + 3], ["vllm-rs", "serve", "/models/model_a"])
+        self.assertEqual(command[command.index("--uds") + 1], "/run/hls-socket/model.sock")
+        self.assertIn("--network=none", command)
+        self.assertNotIn("-p", command)
+        self.assertIn("HF_HOME=/tmp/hls-hf-cache", command)
+        self.assertEqual(command[command.index("HF_HUB_OFFLINE=1") - 1], "-e")
+
+    def test_single_start_reports_socket_readiness_failure(self):
+        for entry in self.data["model_list"]:
+            del entry["litellm_params"]["api_base"]
+        self.data["model_list"][0]["model_info"]["use_rust_frontend"] = True
+        self.write_config()
+        self.monitor.side_effect = hls_startup.StartupError("Unix socket unavailable")
+        with self.assertRaises(SystemExit) as error:
+            self.run_command("first", "--start")
+        self.assertEqual(error.exception.code, 1)
+        self.start.assert_called_once()
+        self.monitor.assert_called_once()
+        self.assertIn("Unix socket unavailable", self.output.getvalue())
+
+    def test_backend_ports_are_not_required_in_environment(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MODEL_ROOT": "/models",
+                "LITELLM_BIND_HOST": "127.0.0.1",
+                "LITELLM_PORT": "4000",
+                "VLLM_DOCKER_IMAGE": "image",
+                "VLLM_MODEL_VOLUME": "/models:/models",
+                "VLLM_CACHE_VOLUME": "/cache:/cache",
+            },
+            clear=True,
+        ):
+            app.AppConfig.from_env()
+
+    def test_socket_vllm_command_rejects_privilege_and_shared_ipc(self):
+        model = self.stack.models["model_a"]
+        for key, value in (
+            ("privileged", True), ("ipc", "host")
+        ):
+            with self.subTest(key=key):
+                candidate = replace(model, model_info={**model.model_info, key: value})
+                with self.assertRaises(ValueError):
+                    app.LLMStack._build_vllm_command(
+                        self.stack,
+                        candidate,
+                        self.root / "model_a",
+                        None,
+                        self.stack._resolve_runtime_settings(candidate),
+                    )
+
+    def test_batch_plan_uses_distinct_socket_endpoints_without_ports(self):
+        for entry in self.data["model_list"]:
+            del entry["litellm_params"]["api_base"]
+        self.write_config()
+        self.stack.load_models()
+        args = self.args("first", "second", "--start", "--dry-run")
+        selected = [self.stack.models["model_a"], self.stack.models["model_b"]]
+        plan = self.stack._batch_start_plan(args, selected)
+        self.assertEqual([options.port for _, options, _ in plan], [None, None])
+        self.assertEqual(
+            [backend.socket_path for _, _, backend in plan],
+            [str(app.vllm_socket_path(model.name)) for model in selected],
+        )
+        self.assertNotEqual(plan[0][2].socket_path, plan[1][2].socket_path)
+
+    def test_batch_with_proxy_fails_before_starting_any_models(self):
+        self.data["model_groups"]["proxy-test"] = ["model_a", "litellm"]
+        for entry in self.data["model_list"]:
+            del entry["litellm_params"]["api_base"]
+        self.write_config()
+        with patch.object(
+            self.stack, "_plan_litellm_start", side_effect=RuntimeError("proxy preflight failed")
+        ) as preflight, self.assertRaises(SystemExit):
+            self.run_command("--group", "proxy-test", "--start")
+        preflight.assert_called_once_with(recreate=False)
+        self.assertIn("proxy preflight failed", self.output.getvalue())
+        self.start.assert_not_called()
+        self.start_litellm.assert_not_called()
+
+    def test_batch_rejects_socket_collisions_before_launch(self):
+        args = self.args("first", "second", "--start", "--dry-run")
+        selected = [self.stack.models["model_a"], self.stack.models["model_b"]]
+        with patch.object(
+            app, "vllm_socket_path", return_value=Path("/run/hls/model.sock")
+        ):
+            with self.assertRaisesRegex(ValueError, "Duplicate backend socket"):
+                self.stack._batch_start_plan(args, selected)
+        self.start.assert_not_called()
+
+    def test_start_prepares_socket_before_launching_isolated_container(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=None,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=False,
+            reuse_existing=True,
+            recreate=False,
+        )
+        self.stack._build_vllm_command.side_effect = (
+            lambda *args, **kwargs: app.LLMStack._build_vllm_command(
+                self.stack, *args, **kwargs
+            )
+        )
+        with (
+            patch.object(app, "prepare_model_socket") as prepare,
+            patch.object(
+                app, "run_command",
+                return_value=SimpleNamespace(returncode=0, stdout="container-id", stderr=""),
+            ) as run,
+            patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+            patch.object(
+                self.stack.preflight_checks, "check_image_update", return_value=None
+            ),
+            redirect_stdout(self.output),
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        prepare.assert_called_once_with(app.vllm_socket_path(model.name))
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertIn("--network=none", command)
+        self.assertIn("--uds", command)
+        self.assertNotIn("-p", command)
+
+    def test_reuse_requires_verified_socket_isolation(self):
+        model = self.stack.models["model_a"]
+        details = {
+            "HostConfig": {
+                "NetworkMode": "none",
+                "Privileged": False,
+                "IpcMode": "private",
+                "CapDrop": ["ALL"],
+                "CapAdd": None,
+                "PortBindings": None,
+                "SecurityOpt": ["no-new-privileges"],
+            },
+            "Config": {"Cmd": ["--uds", "/run/hls-socket/model.sock"]},
+            "Mounts": [
+                {
+                    "Type": "bind",
+                    "Source": str(app.vllm_socket_path(model.name).parent),
+                    "Destination": "/run/hls-socket",
+                    "RW": True,
+                }
+            ],
+            "NetworkSettings": {"Networks": {"none": {}}},
+        }
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(details), stderr="")
+        with patch.object(app, "run_command", return_value=result):
+            self.stack._validate_socket_container(model, "container")
+            for key, value in (
+                ("NetworkMode", "bridge"),
+                ("Privileged", True),
+                ("IpcMode", "host"),
+                ("CapAdd", ["SYS_ADMIN"]),
+                ("PortBindings", {"8000/tcp": []}),
+            ):
+                with self.subTest(key=key):
+                    modified = {
+                        **details,
+                        "HostConfig": {**details["HostConfig"], key: value},
+                    }
+                    result.stdout = json.dumps(modified)
+                    with self.assertRaisesRegex(RuntimeError, "Cannot safely reuse"):
+                        self.stack._validate_socket_container(model, "container")
 
     def args(self, *args: str) -> argparse.Namespace:
         with patch.object(sys, "argv", ["llm", *args]):
@@ -167,6 +533,16 @@ class TestMultiModel(unittest.TestCase):
         self.assertNotIn("secret-value", text)
         self.start.assert_not_called()
         self.start_litellm.assert_not_called()
+
+    def test_check_config_reports_unavailable_litellm_image(self):
+        self.check_env("LITELLM_DOCKER_IMAGE=litellm/test\n")
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            app.PreflightChecks, "check_image_available",
+            autospec=True, side_effect=RuntimeError("image not found"),
+        ) as check:
+            report = self.stack.check_config()
+        check.assert_called_once()
+        self.assertIn("LiteLLM image: image not found", report.errors)
 
     def test_check_config_accepts_resolved_environment_and_warns_without_failure(self):
         self.check_env(
@@ -721,7 +1097,13 @@ class TestMultiModel(unittest.TestCase):
             patch.object(self.stack, "show_status") as show,
         ):
             self.run_command("--status")
-        show.assert_called_once_with(["model_a", "model_b"])
+        show.assert_called_once_with(
+            ["model_a", "model_b"],
+            model_display={
+                "model_a": ("first", "inference"),
+                "model_b": ("second", "inference"),
+            },
+        )
         self.assertIn("\033[1;31mWARNING: Configuration issues", self.output.getvalue())
 
     def test_check_config_detects_reasoning_configuration_errors(self):
@@ -763,7 +1145,7 @@ class TestMultiModel(unittest.TestCase):
             any("Cannot read environment file" in error for error in report.errors)
         )
 
-    def test_check_config_accepts_supplied_example(self):
+    def test_check_config_accepts_rust_socket_frontend(self):
         project = Path(__file__).resolve().parent.parent
         self.stack.config = replace(
             self.stack.config,
@@ -785,11 +1167,67 @@ class TestMultiModel(unittest.TestCase):
             patch.object(self.stack, "show_status") as show,
         ):
             self.run_command("--status")
-        show.assert_called_once_with(["model_a", "model_b"])
+        show.assert_called_once_with(
+            ["model_a", "model_b"],
+            model_display={
+                "model_a": ("first", "inference"),
+                "model_b": ("second", "inference"),
+            },
+        )
         text = self.output.getvalue()
         self.assertIn("\033[1;31mWARNING: Configuration issues detected", text)
         self.assertIn("--check-config", text)
         self.assertNotIn("model_info.context_length", text)
+
+    def test_status_shows_connections_without_loading_full_models(self):
+        self.check_env()
+        self.data["model_list"][0]["model_info"]["mode"] = "embedding"
+        self.data["model_list"][1]["model_info"]["mode"] = "chat"
+        self.stack.models = {}
+        containers = [
+            {
+                "Names": app.vllm_container_name(name),
+                "State": "running",
+                "ID": name,
+                "Image": "test:image",
+                "Status": "Up",
+                "CreatedAt": "2026-11-29 14:39:35 +0000 UTC",
+                "Ports": "",
+            }
+            for name in ("model_a", "model_b")
+        ]
+        with (
+            patch.object(app.PreflightChecks, "check_image_available"),
+            patch.object(
+                app, "run_command",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, "\n".join(json.dumps(item) for item in containers), ""
+                ),
+            ),
+            patch.object(self.stack, "_managed_litellm_container", return_value=None),
+            patch.object(self.stack, "_vllm_readiness", return_value="ready"),
+            patch.object(self.stack, "_docker_container_log_path", return_value="/log"),
+            patch.object(
+                self.stack, "show_running_model_connections",
+                side_effect=partial(app.LLMStack.show_running_model_connections, self.stack),
+            ),
+            patch.object(self.stack, "load_models") as load,
+        ):
+            for invalid in (False, True):
+                with self.subTest(invalid=invalid):
+                    if invalid:
+                        self.data["model_list"][1]["model_info"].pop("context_length")
+                    self.write_config()
+                    self.output.seek(0)
+                    self.output.truncate()
+                    self.run_command("--status")
+                    text = self.output.getvalue()
+                    if invalid:
+                        self.assertIn("WARNING: Configuration issues", text)
+                    self.assertIn("\nEmbeddings\nfirst\n", text)
+                    self.assertIn("\nInference\nsecond\n", text)
+                    self.assertIn(f"Socket: {app.vllm_socket_path('model_a')}", text)
+        load.assert_not_called()
 
     def test_check_config_rejects_malformed_yaml_and_other_options(self):
         self.check_env()
@@ -1009,15 +1447,18 @@ class TestMultiModel(unittest.TestCase):
         stop_backend.assert_called_once_with("model_a", dry_run=False)
         self.stop_litellm.assert_not_called()
 
-    def test_ready_banner_is_separated_and_bordered_without_color(self):
+    def test_ready_banner_shows_model_only_and_socket_outside_without_color(self):
         with patch.dict("os.environ", {"NO_COLOR": "1"}):
             self.run_command("--group", "rag", "--start")
-        for label, port in (("first", 8101), ("second", 8102)):
-            message = f"READY: {label} - port {port}"
+        text = self.output.getvalue()
+        for label in ("first", "second"):
+            message = f"READY: {label}"
             border = "=" * (len(message) + 4)
-            self.assertIn(
-                f"\n{border}\n| {message} |\n{border}\n\n", self.output.getvalue()
+            self.assertRegex(
+                text,
+                rf"\n{border}\n\| {message} \|\n{border}\nSocket: [^\n]+\n",
             )
+            self.assertNotIn(f"{message} - socket", text)
 
     def test_unknown_last_target_has_no_side_effects(self):
         with self.assertRaises(SystemExit):
@@ -1265,11 +1706,23 @@ class TestMultiModel(unittest.TestCase):
             self.run_command("--group", "proxy", "--ps")
         self.assertIn("LiteLLM: running", self.output.getvalue())
         self.assertIn("PID(s): 123", self.output.getvalue())
+        self.assertNotIn("Socket:", self.output.getvalue())
+        self.assertNotIn("Log file:", self.output.getvalue())
 
     def test_dry_run_does_not_monitor(self):
         self.run_command("--group", "rag", "--start", "--dry-run")
         self.assertTrue(all(call.args[1].dry_run for call in self.start.call_args_list))
         self.monitor.assert_not_called()
+        self.connections.assert_not_called()
+
+    def test_running_connections_are_shown_before_startup_summary(self):
+        self.connections.side_effect = lambda _: print("Connection details")
+        self.run_command("--group", "rag", "--start")
+        self.connections.assert_called_once_with(["model_a", "model_b"])
+        text = self.output.getvalue()
+        self.assertLess(
+            text.index("Connection details"), text.index("=== Startup summary ===")
+        )
 
     def test_multi_model_start_checks_combined_vram_before_launch(self):
         self.run_command("--group", "rag", "--start", "--dry-run")
@@ -1522,7 +1975,9 @@ class TestMultiModel(unittest.TestCase):
         )
 
     def test_container_lookup_excludes_longer_model_names(self):
+        current = app.vllm_container_name("qwen3.5")
         names = [
+            current,
             "vllm-qwen3.5-8009",
             "vllm-qwen3.5-8010",
             "vllm-qwen3.5-122b-a10b-fp8-8011",
@@ -1535,7 +1990,68 @@ class TestMultiModel(unittest.TestCase):
                 app.LLMStack._find_all_vllm_containers,
                 app.LLMStack._find_running_vllm_containers,
             ):
-                self.assertEqual(find(self.stack, "qwen3.5"), names[:2])
+                self.assertEqual(find(self.stack, "qwen3.5"), [current])
+
+    def test_stream_log_ignores_port_based_containers_for_alias_and_model(self):
+        current = app.vllm_container_name("model_a")
+        legacy = "vllm-model_a-8101"
+        for target in ("first", "model_a"):
+            with (
+                self.subTest(target=target),
+                patch.object(
+                    self.stack, "_docker_list_container_names", return_value=[current, legacy]
+                ),
+                patch.object(self.stack, "show_container_logs") as show,
+            ):
+                self.run_command(target, "--stream-log")
+                show.assert_called_once_with(
+                    current, tail="all", follow=True, show_log_path=False
+                )
+
+    def test_log_commands_ignore_port_based_containers(self):
+        current = app.vllm_container_name("model_a")
+        names = [current, "vllm-model_a-8101"]
+        with (
+            patch.object(self.stack, "_docker_list_container_names", return_value=names),
+            patch.object(self.stack, "show_container_logs") as show,
+            patch.object(self.stack, "_clean_docker_logs") as clean,
+        ):
+            self.run_command("first", "--show-log")
+            self.run_command("first", "--clean-log", "--dry-run")
+        show.assert_called_once_with(current, tail="all", follow=False, show_log_path=False)
+        clean.assert_called_once_with([current], dry_run=True)
+
+    def test_stream_log_does_not_follow_port_based_container_on_its_own(self):
+        with (
+            patch.object(
+                self.stack, "_docker_list_container_names",
+                return_value=["vllm-model_a-8101"],
+            ),
+            patch.object(self.stack, "show_container_logs") as show,
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_command("first", "--stream-log")
+        self.assertEqual(error.exception.code, 1)
+        show.assert_not_called()
+        self.assertIn("No container found", self.output.getvalue())
+
+    def test_stop_ignores_port_based_containers(self):
+        current = app.vllm_container_name("model_a")
+        with (
+            patch.object(
+                self.stack, "_docker_list_container_names",
+                return_value=[current, "vllm-model_a-8101"],
+            ),
+            patch.object(
+                self.stack, "_find_running_vllm_containers",
+                side_effect=lambda name: app.LLMStack._find_running_vllm_containers(
+                    self.stack, name
+                ),
+            ),
+        ):
+            self.run_command("first", "--stop", "--dry-run")
+        self.assertIn(current, self.output.getvalue())
+        self.assertNotIn("vllm-model_a-8101", self.output.getvalue())
 
     def test_stop_waits_for_litellm_process_exit(self):
         with (
@@ -1899,6 +2415,29 @@ class TestMultiModel(unittest.TestCase):
                                 "running",
                                 requested,
                             )
+
+    def test_request_logging_recognizes_rust_process(self):
+        commands = []
+
+        def runner(command):
+            commands.append(command)
+            if command[1] == "inspect":
+                return subprocess.CompletedProcess(command, 0, "1\n", "")
+            code = (
+                "from pathlib import Path; "
+                "Path.read_bytes = lambda self: "
+                "b'/usr/local/bin/vllm-rs\\0serve\\0--enable-log-requests\\0'; "
+                + command[-1]
+            )
+            return subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True
+            )
+
+        with patch.object(self.stack.request_logging, "_run_command", side_effect=runner):
+            app.RequestLogging.validate(
+                self.stack.request_logging, "rust-container", "running", True
+            )
+        self.assertEqual(len(commands), 2)
 
     def test_legacy_stopped_container_requires_one_time_recreation(self):
         with (

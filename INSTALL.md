@@ -10,8 +10,9 @@
    Accept `/opt/hls_llm_stack` at the installation-root prompt or enter another
    absolute path ending in `hls_llm_stack`, at least two directories below `/`.
    **Existing installation?** Stop services first. Typing `DELETE` authorizes
-   a fresh install, including a new venv; configuration is backed up and logs
-   are retained. See [reinstall or update](#reinstall-or-update).
+   a fresh install; configuration is backed up and logs are retained. Version 1
+   and TCP/native configurations are not migrated. See
+   [reinstall or update](#reinstall-or-update).
 3. **Before starting, manually download the configured Docker image(s) and
    the complete LLM checkpoint.** `VLLM_DOCKER_IMAGE` is the shared base image;
    Qwen4 uses its `model_info.docker_image` override instead. Setup reports image
@@ -34,8 +35,7 @@ Use the installed command, not the checkout's launcher. No shell export of
 
 ## Requirements
 
-- Python 3.10+ and Linux glibc/musl on arm64 or amd64 for the pinned LiteLLM
-  wheel.
+- Python 3.10+ and PyYAML.
 - Docker, NVIDIA Container Toolkit, and a compatible NVIDIA GPU and driver.
 - The configured Docker image(s) and complete model files must already be
   downloaded before starting, including a start dry-run. The scripts indicate
@@ -52,19 +52,20 @@ own path; no example-file edit or shell export is required.
 
 ```dotenv
 INSTALL_ROOT=/opt/hls_llm_stack
-LITELLM_VENV_ACTIVATE=${INSTALL_ROOT}/venv/bin/activate
-LITELLM_BIN=${INSTALL_ROOT}/venv/bin/litellm
 ```
 
 Use an absolute path ending in `hls_llm_stack`, with at least two components below
 `/`, such as `/opt/hls_llm_stack` or `/srv/services/hls_llm_stack`. Relative paths, `..`,
 shallow paths such as `/` and `/opt`, and a different final directory name are
 rejected. Use a real directory, not a symlink.
-The installer validates the suggested root and template venv paths, then
+The derived per-model Unix socket path must fit Linux's 107-byte pathname
+limit, and the installation path cannot contain a comma because Docker uses
+it in a bind mount. Choose a short installation root.
+The installer validates the suggested root, then
 checks your selection before creating installation logs or changing files.
 It checks again before deletion, retaining the existing mount, symlink,
 backup, and `DELETE` safeguards. The installed environment records the chosen
-`INSTALL_ROOT` and corresponding venv paths; the checkout's examples are unchanged.
+`INSTALL_ROOT`; the checkout's examples are unchanged.
 
 The previous `/opt/litellm` installation is not moved or deleted automatically.
 Stop its services before installing at the new root. Review and transfer any
@@ -94,10 +95,11 @@ terminal when creating the installation directory or installing system packages.
 If the Docker prerequisite check fails, run `docker info` as the same user to
 see whether the daemon is stopped or access is denied. Docker group membership
 grants root-equivalent privileges; do not run the installer as root.
+LiteLLM listener management also requires a working systemd user manager.
 
-The installer installs hash-verified LiteLLM **1.108.28 LTS**, Prisma
-**0.15.0**, and pip-installed PyYAML **6.0.3**. It creates two command symlinks
-under `~/.local/bin`:
+The installer does not install native LiteLLM or Prisma. It installs PyYAML
+if needed, using the system package manager or a hash-verified pip requirement.
+It creates two command symlinks under `~/.local/bin`:
 
 - `harinezumigel-llm-stack` → `INSTALL_ROOT/src/harinezumigel-llm-stack.py`
 - `test_configured_models` → `INSTALL_ROOT/src/test_configured_models.py`
@@ -141,11 +143,11 @@ is not copied into the installation. To change settings later without
 reinstalling, run just the wizard from the repository root:
 
 ```bash
-/opt/hls_llm_stack/venv/bin/python ./setup.py --configure-only \
+python3 ./setup.py --configure-only \
   --install-root /opt/hls_llm_stack
 ```
 
-Substitute your installation root in both places. During installation, setup
+Substitute your installation root. During installation, setup
 passes the selected root to the checkout's wizard automatically.
 Without `--install-root`, reconfiguration uses `INSTALL_ROOT` from the
 checkout's `config/env.example` to locate the installation. Suggested values
@@ -156,6 +158,8 @@ It must resolve to the located installation root.
 `MODEL_ROOT` must be absolute, must not contain `:`, and must not resolve to `/`.
 Invalid values stop setup with an error.
 Enter a valid LiteLLM bind IP explicitly, even when reconfiguring.
+The wizard rejects native or backend TCP configuration. Newly initialized
+configuration files are private (mode `0600`).
 It suggests existing settings that you can accept or override, lets you keep or
 enter your own API keys (regenerating the master key means updating every
 caller), and reports per-model settings declared in
@@ -194,11 +198,11 @@ nano /opt/hls_llm_stack/config/config.yaml
 ```
 
 - `env` — Keep `INSTALL_ROOT` consistent with the installed location. Set
-  `MODEL_ROOT`, choose a digest-pinned `VLLM_DOCKER_IMAGE` compatible with your
+  `MODEL_ROOT`, choose reviewed `LITELLM_DOCKER_IMAGE` and
+  `VLLM_DOCKER_IMAGE` values compatible with your
   NVIDIA driver, and set `LITELLM_BIND_HOST` to `127.0.0.1` or your trusted
-  LAN IP. Fresh setup suggests `127.0.0.1` for `VLLM_HOST` and `VLLM_BIND_HOST`;
-  both can be changed through the wizard. Keep them on loopback for private
-  local backends. See the [network architecture and
+  LAN IP. vLLM backends use Unix sockets rather than published ports.
+  The LiteLLM host listener relies on UFW. See the [network architecture and
   security isolation guidance](SECURITY.md#network-architecture--security-isolation).
 - **Before starting services, replace both `sk-change-me` placeholders with
   strong, randomly generated secrets.** The wizard allows blank or matching
@@ -209,9 +213,8 @@ nano /opt/hls_llm_stack/config/config.yaml
   values are public placeholders, not safe defaults; do not commit or share
   your real keys.
 - `config.yaml` — Keep or edit model entries to match the model directories in
-  `MODEL_ROOT` and the API-base variables in `env`; adjust `model_groups` and
-  aliases for the workloads you want. This tells the launcher what to start
-  and LiteLLM where to route requests.
+  `MODEL_ROOT`; adjust `model_groups` and aliases for the workloads you want.
+  The launcher derives each backend socket from its `model_name`.
 
 Fresh installation and reinstallation initialize configuration from
 `config/env.example` and `config/config.yaml.example`. The configuration-only
@@ -327,20 +330,18 @@ Update the repository, review its examples and selected `INSTALL_ROOT`, then
 rerun `python3 setup.py` from that checkout. If the installation
 directory exists, setup explains what will be kept and requires typing `DELETE`
 to proceed. It backs up current and legacy configuration files in `old_configs/`,
-then removes everything except `logs/`, `install_logs/`, and `old_configs/`.
+then removes everything except `logs/`, `install_logs/`, `old_configs/`, and
+`sockets/`. Retaining sockets prevents unlinking endpoints of running backends.
 Existing configuration backups are retained. Configuration is initialized from
 the updated checkout examples, not restored automatically from backups.
 If a backup fails, deletion does not proceed. Declining `DELETE` cancels setup
 without changing the installation.
 Mounted paths and symlinked installation directories are refused.
-A missing or outdated `.hls-install-format` requires a fresh install;
-`--configure-only` also refuses such installations. The marker is written after
-the virtual environment is installed, before the configuration wizard.
-Run the new checkout's `setup.py` when updating: older checkout versions cannot
-enforce a guard they do not contain. Every install creates a new virtual
-environment without a separate reuse/recreate prompt. Dependencies use the
-updated checkout's reviewed, hash-pinned versions, not an unreviewed latest
-release from the package registry.
+An existing unmarked, version 1, or TCP/native installation can be replaced
+after confirmation, but its configuration is not migrated. Configuration-only
+setup and the settings shortcut reject unsupported existing installations.
+The version 2 marker is written after launcher installation, before the
+configuration wizard.
 
 ## Logs and backups
 
@@ -348,7 +349,7 @@ Paths under the chosen installation root:
 
 - `old_configs/` — private backups of replaced configuration files.
 - `install_logs/` — retained copies of installer logs, when copying succeeds.
-- `logs/` — private `setup_*.log` files and LiteLLM proxy logs.
+- `logs/` — private `setup_*.log` files and any legacy native LiteLLM logs.
 
 Installer logs are written to `install_logs/` in the checkout and copied to
 `/opt/hls_llm_stack/install_logs/` when possible. Setup writes a private

@@ -14,13 +14,13 @@ The script reads configuration from two sources:
 - Model runtime settings: $INSTALL_ROOT/config/config.yaml
 
 It manages:
-1. LiteLLM proxy server (native Python process)
-2. vLLM model backends (Docker containers)
+1. LiteLLM proxy server (network-isolated Docker container)
+2. vLLM model backends (network-isolated Docker containers)
 
 ## Features
 
 - Start/stop LiteLLM proxy and vLLM model containers
-- Automatic port allocation or manual port specification
+- Per-model Unix-socket endpoints
 - Container reuse to avoid unnecessary rebuilds
 - Dry-run mode for safe testing
 - Log viewing and inspection
@@ -87,7 +87,7 @@ It manages:
     harinezumigel-llm-stack qwen-coder --stop
     harinezumigel-llm-stack coder --stop  # using alias
     harinezumigel-llm-stack all --stop
-The script does not hardcode model ports, bind hosts, Docker image names, or
+The script does not hardcode public bind hosts, Docker image names, or
 model paths. All values come from env and config.yaml files.
 
 See README.md for configuration details.
@@ -103,6 +103,8 @@ import builtins
 import copy
 import datetime
 import errno
+import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -112,6 +114,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -129,18 +132,15 @@ from hls_startup import (
     StartupJob,
     container_started_at,
     group_startup_jobs,
+    startup_category,
     run_startup,
 )
 from hls_selection import load_groups, select_models
+from hls_unix_sockets import model_socket_path, prepare_model_socket, validate_socket_root
 from hls_preflight import PreflightChecks
 from hls_request_logging import RequestLogging
 from hls_safe_logs import DOCKER_LOG_ROOT, open_directory_no_symlinks
-from hls_litellm_security import (
-    InstallationPathError,
-    LiteLLMSecurityError,
-    check_litellm_environment,
-    validate_install_dir,
-)
+from hls_paths import InstallationPathError, validate_install_dir
 from hls_model_validation import (
     is_json_object as _is_json_object,
     is_nonempty_string as _is_nonempty_string,
@@ -184,6 +184,8 @@ def style_help(text: str, program: str) -> str:
 
 LITELLM_TARGETS = ("litellm", "llm-lite", "lite-llm")
 VLLM_CONTAINER_PREFIX = "vllm-"
+LITELLM_CONTAINER_LABEL = "org.harinezumigel.llm-stack.installation"
+LITELLM_CONFIG_LABEL = "org.harinezumigel.llm-stack.proxy-config"
 MODEL_SECURITY_WARNINGS = {
     "privileged": "uses Docker --privileged, granting broad host access.",
     "trust_remote_code": (
@@ -378,8 +380,6 @@ class AppConfig:  # pylint: disable=too-many-instance-attributes
     env_file: str
     litellm_config: str
     model_root: str
-    litellm_venv_activate: str
-    litellm_bin: str
     litellm_bind_host: str
     litellm_port: int
     vllm_host: str
@@ -388,6 +388,7 @@ class AppConfig:  # pylint: disable=too-many-instance-attributes
     vllm_docker_image: str
     vllm_model_volume: str
     vllm_cache_volume: str
+    litellm_docker_image: str = ""
 
     @classmethod
     def from_env(cls, *, diagnostic: bool = False) -> "AppConfig":
@@ -405,18 +406,17 @@ class AppConfig:  # pylint: disable=too-many-instance-attributes
             env_file=str(INSTALLED_BASE / "config" / "env"),
             litellm_config=str(INSTALLED_BASE / "config" / "config.yaml"),
             model_root=env_string("MODEL_ROOT", required=not diagnostic),
-            litellm_venv_activate=env_string(
-                "LITELLM_VENV_ACTIVATE", required=not diagnostic
-            ),
-            litellm_bin=env_string("LITELLM_BIN", required=not diagnostic),
             litellm_bind_host=env_string("LITELLM_BIND_HOST", required=not diagnostic),
             litellm_port=_integer("LITELLM_PORT"),
-            vllm_host=env_string("VLLM_HOST", required=not diagnostic),
-            vllm_bind_host=env_string("VLLM_BIND_HOST", required=not diagnostic),
-            vllm_container_port=_integer("VLLM_CONTAINER_PORT"),
+            vllm_host=env_string("VLLM_HOST", required=False),
+            vllm_bind_host=env_string("VLLM_BIND_HOST", required=False),
+            vllm_container_port=0,
             vllm_docker_image=env_string("VLLM_DOCKER_IMAGE", required=not diagnostic),
             vllm_model_volume=env_string("VLLM_MODEL_VOLUME", required=not diagnostic),
             vllm_cache_volume=env_string("VLLM_CACHE_VOLUME", required=not diagnostic),
+            litellm_docker_image=env_string(
+                "LITELLM_DOCKER_IMAGE", required=not diagnostic
+            ),
         )
 
 
@@ -459,6 +459,37 @@ def docker_safe_name(name: str) -> str:
     name = re.sub(r"[^a-z0-9_.-]+", "-", name)
     name = re.sub(r"-+", "-", name)
     return name.strip("-")
+
+
+def vllm_socket_path(model_name: str) -> Path:
+    """Return the host socket path for a configured model."""
+    return model_socket_path(INSTALLED_BASE / "sockets", model_name)
+
+
+def vllm_container_name(model_name: str) -> str:
+    """Derive a stable name without relying on a backend port."""
+    identity = vllm_socket_path(model_name).parent.name
+    return f"{VLLM_CONTAINER_PREFIX}{docker_safe_name(model_name)[:40]}-{identity}"
+
+
+def litellm_container_identity() -> str:
+    """Derive a stable installation-specific container identity."""
+    return hashlib.sha256(os.fsencode(INSTALLED_BASE)).hexdigest()
+
+
+def litellm_container_name() -> str:
+    """Return this installation's reserved LiteLLM container name."""
+    return f"hls-litellm-{litellm_container_identity()[:32]}"
+
+
+def litellm_socket_path() -> Path:
+    """Return the host-side Unix socket used by LiteLLM ingress."""
+    return INSTALLED_BASE / "sockets" / "proxy" / "model.sock"
+
+
+def litellm_ingress_unit() -> str:
+    """Return this installation's transient user-service name."""
+    return f"hls-ingress-{litellm_container_identity()[:32]}.service"
 
 
 def backend_model_without_provider(model: str) -> str:
@@ -531,6 +562,16 @@ def docker_ipc_arg(value: Any) -> str | None:
             return None
 
     return f"--ipc={ipc_value}"
+
+
+def validate_socket_isolation(model_name: str, info: dict[str, Any]) -> None:
+    """Reject model options that bypass socket isolation."""
+    if as_bool(info.get("privileged", False)):
+        raise ValueError(
+            f"Model '{model_name}': privileged containers cannot use socket isolation"
+        )
+    if docker_ipc_arg(info.get("ipc")) not in (None, "--ipc=private", "--ipc=none"):
+        raise ValueError(f"Model '{model_name}': shared IPC cannot use socket isolation")
 
 
 def format_sampling_parameters(
@@ -883,7 +924,7 @@ class ModelDeployment:  # pylint: disable=too-many-instance-attributes
 class StartOptions:
     """Options for starting or recreating a vLLM backend."""
 
-    port: int
+    port: int | None
     runtime: dict[str, int | float | str | None]
     dry_run: bool
     reuse_existing: bool
@@ -914,6 +955,7 @@ class ConfigCheck:
     image_ids: dict[str, str] | None = None
     image_notes: dict[str, str] | None = None
     image_groups: list[ConfigImageGroup] = field(default_factory=list[ConfigImageGroup])
+    model_display: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1042,13 +1084,9 @@ class LLMStack:
 
         for name in (
             "MODEL_ROOT",
-            "LITELLM_VENV_ACTIVATE",
-            "LITELLM_BIN",
             "LITELLM_BIND_HOST",
             "LITELLM_PORT",
-            "VLLM_HOST",
-            "VLLM_BIND_HOST",
-            "VLLM_CONTAINER_PORT",
+            "LITELLM_DOCKER_IMAGE",
             "VLLM_DOCKER_IMAGE",
             "VLLM_MODEL_VOLUME",
             "VLLM_CACHE_VOLUME",
@@ -1058,7 +1096,7 @@ class LLMStack:
                 report.errors.append(
                     f"Required environment variable {name} is missing or empty."
                 )
-            elif name in ("LITELLM_PORT", "VLLM_CONTAINER_PORT"):
+            elif name == "LITELLM_PORT":
                 try:
                     valid_port = 1 <= int(value) <= 65535
                 except ValueError:
@@ -1173,6 +1211,10 @@ class LLMStack:
             else:
                 info = cast(dict[str, Any], raw_info)
                 report.errors.extend(model_info_errors(name, info, require_fields=True))
+                try:
+                    validate_socket_isolation(name, info)
+                except ValueError as exc:
+                    report.errors.append(str(exc))
                 if not _is_nonempty_string(info.get("model_dir")):
                     report.errors.append(
                         f"Model '{name}': model_info.model_dir is required."
@@ -1192,6 +1234,16 @@ class LLMStack:
                             f"Model '{name}': input and output tokens exceed context_length."
                         )
             alias = info.get("alias")
+            if name not in report.model_display:
+                label = alias if isinstance(alias, str) and alias.strip() else name
+                mode = info.get("mode", "inference")
+                if not isinstance(mode, str) or not mode.strip():
+                    mode = "Unknown"
+                else:
+                    mode = mode.strip().lower()
+                    if mode == "chat":
+                        mode = "inference"
+                report.model_display[name] = (label, mode)
             if isinstance(alias, str) and alias.strip():
                 if alias in seen_aliases:
                     report.errors.append(f"Duplicate alias '{alias}'.")
@@ -1238,9 +1290,6 @@ class LLMStack:
                     )
             api_base = params.get("api_base")
             if not isinstance(api_base, str) or not api_base.strip():
-                report.errors.append(
-                    f"Model '{name}': litellm_params.api_base is required."
-                )
                 continue
             if api_base.startswith("os.environ/"):
                 api_base = environment.get(api_base[len("os.environ/") :], "")
@@ -1277,6 +1326,12 @@ class LLMStack:
             default=len("Model"),
         )
         model_width = max(model_width, len("Model"))
+        proxy_image = environment.get("LITELLM_DOCKER_IMAGE", "")
+        if proxy_image:
+            try:
+                PreflightChecks(proxy_image, run_command).check_image_available()
+            except RuntimeError as exc:
+                report.errors.append(f"LiteLLM image: {exc}")
         for image, names in images.items():
             previous_errors = len(report.errors)
             previous_warnings = len(report.warnings)
@@ -1696,6 +1751,44 @@ class LLMStack:
                     "removes container-local data; mounted model files are retained."
                 )
 
+    def _validate_socket_container(self, model: ModelDeployment, name: str) -> None:
+        """Refuse reuse unless Docker confirms the expected isolation."""
+        result = run_command(
+            ["docker", "inspect", "-f", "{{json .}}", name], capture=True
+        )
+        try:
+            if result.returncode:
+                raise ValueError(result.stderr.strip())
+            data = json.loads(result.stdout)
+            host = data["HostConfig"]
+            command = data["Config"]["Cmd"]
+            mounts = data["Mounts"]
+            networks = data["NetworkSettings"]["Networks"]
+            expected_mount = str(vllm_socket_path(model.name).parent)
+            if (
+                host["NetworkMode"] != "none"
+                or host["Privileged"] is not False
+                or host["IpcMode"] not in ("private", "none")
+                or "ALL" not in host["CapDrop"]
+                or bool(host.get("CapAdd"))
+                or bool(host.get("PortBindings"))
+                or "no-new-privileges" not in host["SecurityOpt"]
+                or set(networks) - {"none"}
+                or not isinstance(command, list)
+                or command.count("--uds") != 1
+                or command[command.index("--uds") + 1] != "/run/hls-socket/model.sock"
+                or not any(
+                    mount["Type"] == "bind"
+                    and mount["Source"] == expected_mount
+                    and mount["Destination"] == "/run/hls-socket"
+                    and mount["RW"] is True
+                    for mount in mounts
+                )
+            ):
+                raise ValueError("socket isolation settings do not match")
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            raise RuntimeError(f"Cannot safely reuse {name}: {exc}") from exc
+
     def _compare_reused_model_settings(
         self, model: ModelDeployment, container_name: str
     ) -> None:
@@ -1843,7 +1936,7 @@ class LLMStack:
                 else:
                     known = False
             elif key == "use_rust_frontend":
-                rust = "vllm" in command and "serve" in command
+                rust = ("vllm-rs" in command or "vllm" in command) and "serve" in command
                 python = "vllm.entrypoints.openai.api_server" in command
                 known = rust != python
                 actual = rust
@@ -1997,6 +2090,36 @@ class LLMStack:
 
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
+    def _managed_litellm_container(self) -> tuple[str, str] | None:
+        """Return the verified container ID and state, refusing name collisions."""
+        name = litellm_container_name()
+        if name not in self._docker_list_container_names(all_containers=True):
+            return None
+        result = run_command(
+            ["docker", "inspect", "-f", "{{json .}}", name], capture=True
+        )
+        try:
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or "Docker inspect failed")
+            data = json.loads(result.stdout)
+            container_id = data["Id"]
+            state = data["State"]["Status"]
+            labels = data["Config"]["Labels"]
+            if (
+                data["Name"] != f"/{name}"
+                or not isinstance(container_id, str)
+                or re.fullmatch(r"[0-9a-f]{64}", container_id) is None
+                or not isinstance(state, str)
+                or not state
+                or not isinstance(labels, dict)
+                or labels.get(LITELLM_CONTAINER_LABEL) != litellm_container_identity()
+            ):
+                raise ValueError("container identity does not match this installation")
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"ERROR: Cannot safely manage LiteLLM container {name}: {exc}")
+            sys.exit(1)
+        return container_id, state
+
     def _is_managed_vllm_container_name(self, name: str) -> bool:
         """Return True only for container names managed by this tool."""
         return bool(name) and name.startswith(VLLM_CONTAINER_PREFIX)
@@ -2143,10 +2266,8 @@ class LLMStack:
         return result.stdout.strip() or None
 
     def _container_matches_model(self, name: str, model_name: str) -> bool:
-        """Match a configured model's Docker-safe name and numeric port suffix."""
-        prefix = f"{VLLM_CONTAINER_PREFIX}{docker_safe_name(model_name)}-"
-        suffix = name[len(prefix) :]
-        return name.startswith(prefix) and suffix.isascii() and suffix.isdigit()
+        """Match the configured model's socket container."""
+        return name == vllm_container_name(model_name)
 
     def _find_all_vllm_containers(self, model_name: str) -> list[str]:
         """Find all vLLM container names for a model (running and stopped)."""
@@ -2288,7 +2409,83 @@ class LLMStack:
             return "starting"
         return "ready"
 
-    def show_status(self, model_names: list[str] | None = None) -> None:
+    def show_running_model_connections(
+        self,
+        model_names: list[str] | None = None,
+        *,
+        containers: list[dict[str, str]] | None = None,
+        proxy: tuple[str, str] | None = None,
+        model_display: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        """Show connection details for configured backends that are running."""
+        if containers is None:
+            result = run_command(
+                ["docker", "ps", "--format", "{{json .}}"], capture=True
+            )
+            if result.returncode != 0:
+                print("ERROR: Failed to query running Docker containers")
+                print(result.stderr.strip())
+                sys.exit(1)
+            containers = []
+            for line in result.stdout.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(f"ERROR: Invalid Docker connection response: {exc}")
+                    sys.exit(1)
+                if not isinstance(item, dict) or not all(
+                    isinstance(item.get(field), str)
+                    for field in ("Names", "State", "ID")
+                ):
+                    print("ERROR: Docker connection response is missing text fields")
+                    sys.exit(1)
+                containers.append(item)
+            proxy = self._managed_litellm_container()
+
+        groups: dict[str, list[tuple[str, str, dict[str, str]]]] = {}
+        for name in self.models if model_names is None else model_names:
+            for container in containers:
+                if container["State"] == "running" and self._container_matches_model(
+                    container["Names"], name
+                ):
+                    if model_display is None:
+                        model = self.models[name]
+                        label, mode = model.alias or name, model.display_mode()
+                    else:
+                        label, mode = model_display[name]
+                    category = startup_category(mode)
+                    groups.setdefault(category, []).append((name, label, container))
+
+        print("\n=== Running model connections ===")
+        if not groups:
+            print("No configured models are running.")
+            return
+        host = self.config.litellm_bind_host
+        if ":" in host:
+            host = f"[{host}]"
+        published = (
+            f"http://{host}:{self.config.litellm_port}/v1"
+            if proxy is not None and proxy[1] == "running"
+            else "(not published: LiteLLM is not running)"
+        )
+        for category, members in groups.items():
+            print("\n" + terminal_style(category, accent=True))
+            for name, label, container in members:
+                print(label)
+                print(f"  Model: {name}")
+                print(f"  Published endpoint: {published}")
+                log_path = self._docker_container_log_path(container["ID"])
+                print(f"  Log file: {log_path or '(not available)'}")
+                print(f"  Socket: {vllm_socket_path(name)}")
+
+    def show_status(
+        self,
+        model_names: list[str] | None = None,
+        *,
+        model_display: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
         """Show container and proxy state and current-run startup readiness."""
         result = run_command(
             ["docker", "ps", "-a", "--format", "{{json .}}"], capture=True
@@ -2319,7 +2516,7 @@ class LLMStack:
                 sys.exit(1)
             containers.append(cast(dict[str, str], container_fields))
 
-        pids = self._find_litellm_pids()
+        proxy = self._managed_litellm_container()
         print("\n=== Configured Model Status ===\n")
         rows = [
             (
@@ -2395,17 +2592,10 @@ class LLMStack:
 
         print("\nReadiness reflects startup logs, not current API health.")
         print("\n=== LiteLLM Status ===\n")
-        proxy_status = f"LiteLLM: {'running' if pids else 'stopped'}"
-        readiness = self._litellm_readiness(pids) if pids else "-"
-        if pids:
-            proxy_status += f" ({readiness})"
-        print(
-            terminal_style(proxy_status, code="32" if readiness == "ready" else "36")
-            if pids
-            else proxy_status
-        )
-        if pids:
-            print(f"  PID(s): {', '.join(pids)}")
+        print(f"LiteLLM: {proxy[1] if proxy else 'not created'}")
+        if proxy:
+            print(f"  Container: {litellm_container_name()} ({proxy[0][:12]})")
+            print("  Readiness: unknown")
         print(f"  Config: {self.config.litellm_config}")
         bind_host = self.config.litellm_bind_host or "(not configured)"
         bind_port = (
@@ -2414,16 +2604,19 @@ class LLMStack:
             else "(not configured)"
         )
         print(f"  Bind: {bind_host}:{bind_port}")
+        self.show_running_model_connections(
+            model_names, containers=containers, proxy=proxy, model_display=model_display
+        )
 
     def _print_container_reuse_notice(
-        self, container_name: str, model_name: str, port: int
+        self, container_name: str, model_name: str, port: int | None
     ) -> None:
         """Print a notice for reused containers."""
         print()
         print("=== Reusing existing vLLM container ===")
         print(f"Container: {container_name}")
         print(f"Model:     {model_name}")
-        print(f"Endpoint:  http://{self.config.vllm_bind_host}:{port}/v1")
+        print(f"Endpoint:  {vllm_socket_path(model_name)}")
         print()
         print("Important:")
         print("  Existing containers keep original Docker run settings.")
@@ -2445,16 +2638,10 @@ class LLMStack:
 
         for container in containers:
             state = self._docker_container_state(container)
-            port_str = container.split("-")[-1] if "-" in container else "unknown"
             symbol = "✓" if state == "running" else "✗"
 
             print(f"  {symbol} {container}")
             print(f"    State: {state or 'unknown'}")
-
-            if state == "running":
-                print(
-                    f"    Endpoint: http://{self.config.vllm_bind_host}:{port_str}/v1"
-                )
 
             print()
 
@@ -2469,19 +2656,15 @@ class LLMStack:
         for model_name in sorted(self.models.keys()):
             for container in self._find_all_vllm_containers(model_name):
                 state = self._docker_container_state(container)
-                port_str = container.split("-")[-1] if "-" in container else "unknown"
                 total += 1
 
                 if state == "running":
                     running_count += 1
-                    endpoint = f"http://{self.config.vllm_bind_host}:{port_str}/v1"
-                    print(
-                        f"✓ {model_name:<30} running    port {port_str}    {endpoint}"
-                    )
+                    print(f"✓ {model_name:<30} running")
                 else:
                     stopped_count += 1
                     print(
-                        f"✗ {model_name:<30} {state or 'unknown':<10} port {port_str}"
+                        f"✗ {model_name:<30} {state or 'unknown':<10} {container}"
                     )
 
         print()
@@ -2635,7 +2818,7 @@ Examples:
   Show configured model and proxy status:
   ---------------------------------------
 
-    {prog} {"--status":<42} # read-only status with Docker details and LiteLLM PIDs
+    {prog} {"--status":<42} # read-only status with Docker details
 
   Start models (model name or alias):
   -----------------------------------
@@ -2675,7 +2858,7 @@ Examples:
   ---------------
 
     {prog} {"mistral_7b --show-log-path":<42} # show Docker log file path
-    {prog} {"litellm --show-log-path":<42} # show LiteLLM log directory + latest log
+    {prog} {"litellm --show-log-path":<42} # show LiteLLM Docker log path
     {prog} {"all --show-log-path":<42} # show vLLM + LiteLLM log paths
     {prog} {"all --show-log":<42} # shows paths for all logs
 
@@ -2719,6 +2902,7 @@ Examples:
         show_log_path: bool = False,
         since: str | None = None,
         redact_values: tuple[str, ...] = (),
+        pretty_debug: bool = False,
     ) -> None:
         """Show Docker logs for one container."""
         state = self._docker_container_state(container_name)
@@ -2755,7 +2939,9 @@ Examples:
 
         command.append(container_name)
 
-        returncode = _stream_formatted_logs(command, redact_values=redact_values)
+        returncode = _stream_formatted_logs(
+            command, pretty_debug=pretty_debug, redact_values=redact_values
+        )
 
         if returncode != 0:
             print(f"ERROR: Failed to read logs for container: {container_name}")
@@ -2825,58 +3011,44 @@ Examples:
         follow: bool,
         show_log_path: bool,
     ) -> None:
-        """Show logs for the host-process LiteLLM instance."""
-        self._load_litellm_runtime_settings_from_file()
-        pretty_debug = self.litellm_debug or self.litellm_detailed_debug
-
-        logs_dir = self._litellm_logs_dir()
-        log_path = self._litellm_log_path()
-        state = "running" if self._find_litellm_pids() else "stopped"
-
-        print()
-        print("=== LiteLLM logs ===")
-        print(f"Process:   {state}")
-        print(f"Logs dir:  {logs_dir}")
-
-        if show_log_path:
-            print(f"Log path:  {log_path or '(none)'}")
-
-        print()
-
-        if log_path is None:
-            print(f"No LiteLLM log file found in {logs_dir}")
+        """Show logs only for this installation's verified LiteLLM container."""
+        proxy = self._managed_litellm_container()
+        if proxy is None:
+            print("No managed LiteLLM container found.")
             return
-
-        returncode = self._tail_file_logs(
-            log_path,
+        self._load_litellm_runtime_settings_from_file()
+        self.show_container_logs(
+            proxy[0],
             tail=tail,
             follow=follow,
-            pretty_debug=pretty_debug,
+            show_log_path=show_log_path,
+            pretty_debug=self.litellm_debug or self.litellm_detailed_debug,
+            redact_values=tuple(
+                value
+                for value in (
+                    os.environ.get("LITELLM_MASTER_KEY", ""),
+                    os.environ.get("LOCAL_VLLM_API_KEY", ""),
+                )
+                if value
+            ),
         )
-
-        if returncode != 0:
-            print(f"ERROR: Failed to read LiteLLM log file: {log_path}")
-            sys.exit(returncode)
 
     def show_litellm_log_path(self) -> None:
-        """Show LiteLLM logs directory and latest log file path."""
-        logs_dir = self._litellm_logs_dir()
-        log_path = self._litellm_log_path()
-        state = "running" if self._find_litellm_pids() else "stopped"
-
-        print()
-        print("=== LiteLLM log path ===")
-        print("litellm")
-        print(f"  state:    {state}")
-        print(f"  logs_dir: {logs_dir}")
-        print(f"  log_path: {log_path or '(none)'}")
-        print(
-            f"  exists:   {'yes' if log_path is not None and log_path.exists() else 'no'}"
-        )
-        print()
+        """Show the Docker log path of the verified LiteLLM container."""
+        proxy = self._managed_litellm_container()
+        if proxy is None:
+            print("No managed LiteLLM container found.")
+            return
+        path = self._docker_container_log_path(proxy[0])
+        print(f"\n{litellm_container_name()}")
+        print(f"  state:    {proxy[1]}")
+        print(f"  log_path: {path or '(not available)'}\n")
 
     def clean_litellm_logs(self, *, dry_run: bool = False) -> None:
-        """Clean/remove managed LiteLLM log files."""
+        """Clean the managed container log and legacy LiteLLM log files."""
+        proxy = self._managed_litellm_container()
+        if proxy is not None:
+            self._clean_docker_logs([proxy[0]], dry_run=dry_run, require_path=True)
         logs_dir = self._litellm_logs_dir(create=False)
 
         print()
@@ -2899,7 +3071,9 @@ Examples:
         failures: list[str] = []
         try:
             names = sorted(
-                name for name in os.listdir(directory) if name.endswith(".log")
+                name
+                for name in os.listdir(directory)
+                if name.startswith("litellm_") and name.endswith(".log")
             )
             safe_names: list[str] = []
             for name in names:
@@ -3031,6 +3205,12 @@ Examples:
             print("No vLLM containers found.")
             return
 
+        self._clean_docker_logs(containers, dry_run=dry_run)
+
+    def _clean_docker_logs(
+        self, containers: list[str], *, dry_run: bool, require_path: bool = False
+    ) -> None:
+        """Safely truncate Docker logs for previously verified containers."""
         print()
         print("=== Cleaning Docker logs ===")
 
@@ -3039,6 +3219,8 @@ Examples:
 
             if not log_path:
                 print(f"{container}: No log path found")
+                if require_path:
+                    sys.exit(1)
                 continue
 
             print(f"{container}")
@@ -3109,7 +3291,7 @@ Examples:
         self,
         model: ModelDeployment,
         model_dir: Path,
-        port: int,
+        port: int | None,
         runtime: dict[str, int | float | str | None],
         *,
         enable_log_requests: bool = False,
@@ -3117,7 +3299,16 @@ Examples:
         """Build the Docker command for a vLLM backend."""
         raw_info = model.model_info
         validate_model_info(model.name, raw_info)
+        validate_socket_isolation(model.name, raw_info)
         ipc_arg = docker_ipc_arg(raw_info.get("ipc"))
+        validate_socket_root(INSTALLED_BASE / "sockets")
+        socket_path = vllm_socket_path(model.name)
+        cache_parts = self.config.vllm_cache_volume.split(":")
+        if len(cache_parts) not in (2, 3) or not all(cache_parts):
+            raise ValueError("VLLM_CACHE_VOLUME must be SOURCE:DESTINATION[:OPTIONS]")
+        accessible_cache = ":".join(
+            [cache_parts[0], "/tmp/hls-hf-cache", *cache_parts[2:]]
+        )
 
         command = [
             "docker",
@@ -3125,20 +3316,17 @@ Examples:
             "-d",
             "--pull=never",
             "--name",
-            f"vllm-{docker_safe_name(model.name)}-{port}",
+            vllm_container_name(model.name),
             "--runtime=nvidia",
             "--gpus=all",
+            "--network=none",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
         ]
 
-        if ipc_arg:
-            command.append(ipc_arg)
-
-        if as_bool(raw_info.get("privileged", False)):
-            command.append("--privileged")
-
-        rust_frontend = as_bool(raw_info.get("use_rust_frontend", False))
-        if rust_frontend:
-            command.extend(["-e", "VLLM_USE_RUST_FRONTEND=1", "--entrypoint", "sh"])
+        command.append(ipc_arg or "--ipc=private")
 
         engine_ready_timeout = raw_info.get("engine_ready_timeout_s")
         if engine_ready_timeout is not None:
@@ -3149,22 +3337,33 @@ Examples:
         image = raw_info.get("docker_image", self.config.vllm_docker_image)
         command.extend(
             [
-                "-p",
-                f"{self.config.vllm_bind_host}:{port}:{self.config.vllm_container_port}",
+                "--mount",
+                f"type=bind,src={socket_path.parent},dst=/run/hls-socket",
                 "-v",
                 self.config.vllm_model_volume,
                 "-v",
                 self.config.vllm_cache_volume,
+                "-v",
+                accessible_cache,
                 "-v",
                 "/etc/timezone:/etc/timezone:ro",
                 "-v",
                 "/etc/localtime:/etc/localtime:ro",
                 "-e",
                 "VLLM_CONFIGURE_LOGGING=1",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "HF_HOME=/tmp/hls-hf-cache",
+                "-e",
+                "HF_HUB_OFFLINE=1",
+                "-e",
+                "HF_MODULES_CACHE=/tmp/hls-hf-modules",
                 "--label",
                 f"{RequestLogging.LABEL}=1",
+                "--entrypoint",
+                "sh",
                 image,
-                *([] if rust_frontend else ["sh"]),
                 "-c",
                 RequestLogging.STARTUP,
                 "hls-request-logging",
@@ -3178,18 +3377,17 @@ Examples:
                 "VLLM_FLASH_ATTN_SRC_DIR",
                 "-u",
                 "VLLM_LOG_LEVEL",
-                *(
-                    ["vllm", "serve", f"/models/{model_dir.name}"]
-                    if rust_frontend
-                    else [
-                        "python3",
-                        "-u",
-                        "-m",
-                        "vllm.entrypoints.openai.api_server",
-                        "--model",
-                        f"/models/{model_dir.name}",
-                    ]
-                ),
+            ]
+        )
+        if as_bool(raw_info.get("use_rust_frontend", False)):
+            command.extend(["vllm-rs", "serve", f"/models/{model_dir.name}"])
+        else:
+            command.extend([
+                "python3", "-u", "-m", "vllm.entrypoints.openai.api_server",
+                "--model", f"/models/{model_dir.name}",
+            ])
+        command.extend(
+            [
                 "--served-model-name",
                 model.name,
                 "--dtype",
@@ -3198,8 +3396,8 @@ Examples:
                 str(raw_info.get("max_model_len") or runtime["context_length"]),
                 "--gpu-memory-utilization",
                 str(runtime["gpu_memory_utilization"]),
-                "--host",
-                "0.0.0.0",
+                "--uds",
+                "/run/hls-socket/model.sock",
             ]
         )
 
@@ -3347,7 +3545,7 @@ Examples:
         self,
         model: ModelDeployment,
         model_dir: Path,
-        port: int,
+        port: int | None,
         runtime: dict[str, int | float | str | None],
         command: list[str],
     ) -> None:
@@ -3357,7 +3555,7 @@ Examples:
         ipc_mode = (
             f"{ipc_arg.split('=', 1)[1]} (configured)"
             if ipc_arg
-            else "not set (Docker default)"
+            else "private (launcher default)"
         )
 
         def _option(key: str, *flags: str) -> str:
@@ -3405,7 +3603,7 @@ Examples:
             f"Docker image:             {raw_info.get('docker_image', self.config.vllm_docker_image)} "
             f"({'model override' if raw_info.get('docker_image') is not None else 'shared setting'})"
         )
-        print(f"Container:                vllm-{docker_safe_name(model.name)}-{port}")
+        print(f"Container:                {vllm_container_name(model.name)}")
         print(f"Docker IPC mode:          {ipc_mode}")
         privileged_line = f"Docker privileged:         {privileged_display}"
         if as_bool(privileged):
@@ -3419,11 +3617,7 @@ Examples:
         print(f"Served model name:         {model.name}")
         print(f"License:                   {model.license}")
         print(f"Upstream:                  {model.upstream}")
-        print(
-            f"Bind:                      "
-            f"{self.config.vllm_bind_host}:{port} -> "
-            f"container:{self.config.vllm_container_port}"
-        )
+        print(f"Socket:                    {vllm_socket_path(model.name)}")
         print(f"Context length:            {runtime['context_length']}")
         print(
             f"vLLM max model length:     {_launcher_option('max_model_len', raw_info.get('max_model_len') or runtime['context_length'])}"
@@ -3526,14 +3720,13 @@ Examples:
         """Start a Dockerized vLLM backend.
 
         Handles checking for existing containers, reusing or recreating them,
-        port conflict detection, and building and executing the docker run
-        command.
+        and building and executing the isolated Docker run command.
 
         Safety:
         - Checks for existing containers before creating new ones
         - Respects --recreate flag (explicit user intent required)
         - Default behavior: reuse existing containers (no data loss)
-        - Validates port availability before binding
+        - Checks the per-model socket before binding
         - Respects dry_run flag throughout
         """
         validate_model_info(model.name, model.model_info)
@@ -3555,13 +3748,18 @@ Examples:
         except RuntimeError as exc:
             print(f"ERROR: {exc}")
             sys.exit(1)
-        container_name = f"vllm-{docker_safe_name(model.name)}-{options.port}"
-
-        if model.api_base_host and model.api_base_host != self.config.vllm_host:
-            print("WARNING: api_base host does not match VLLM_HOST from env")
-            print(f"  api_base host: {model.api_base_host}")
-            print(f"  VLLM_HOST:     {self.config.vllm_host}")
-            print()
+        container_name = vllm_container_name(model.name)
+        try:
+            command = self._build_vllm_command(
+                model,
+                model_dir,
+                options.port,
+                options.runtime,
+                enable_log_requests=options.enable_log_requests,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            sys.exit(1)
 
         existing_state = self._docker_container_state(container_name)
         reuse_stopped_container = (
@@ -3577,6 +3775,7 @@ Examples:
         )
         if existing_state is not None and not options.recreate:
             try:
+                self._validate_socket_container(model, container_name)
                 self._compare_reused_model_settings(model, container_name)
             except RuntimeError as exc:
                 print(f"ERROR: {exc}")
@@ -3663,15 +3862,6 @@ Examples:
                 print(f"Use --recreate or docker start {container_name}")
                 sys.exit(1)
 
-        if not options.dry_run and (
-            port_in_use(options.port, self.config.vllm_bind_host)
-            or self._docker_port_in_use(options.port)
-        ):
-            print(
-                f"ERROR: Port {options.port} is already in use on {self.config.vllm_bind_host}"
-            )
-            sys.exit(1)
-
         gpu_memory_utilization = options.runtime.get("gpu_memory_utilization")
         if not isinstance(gpu_memory_utilization, (int, float)):
             print("ERROR: Missing valid GPU memory utilization for preflight.")
@@ -3688,6 +3878,12 @@ Examples:
                 [model.name], gpu_memory_utilization, dry_run=options.dry_run
             )
         checks.check_nvidia_driver(dry_run=options.dry_run)
+        if not options.dry_run:
+            try:
+                prepare_model_socket(vllm_socket_path(model.name))
+            except (OSError, ValueError) as exc:
+                print(f"ERROR: Cannot prepare socket for {model.name}: {exc}")
+                sys.exit(1)
         if reuse_stopped_container:
             try:
                 self.request_logging.set_mode(
@@ -3702,13 +3898,6 @@ Examples:
             self._print_container_reuse_notice(container_name, model.name, options.port)
             return
 
-        command = self._build_vllm_command(
-            model,
-            model_dir,
-            options.port,
-            options.runtime,
-            enable_log_requests=options.enable_log_requests,
-        )
         self._print_vllm_start_summary(
             model, model_dir, options.port, options.runtime, command
         )
@@ -3726,7 +3915,7 @@ Examples:
         """Stop running vLLM containers for one model.
 
         Safety:
-        - Only stops containers matching vllm-{model_name}- pattern
+        - Only stops the configured model's socket container
         - Does not remove containers (can be restarted)
         - Respects dry_run flag
         """
@@ -3809,177 +3998,378 @@ Examples:
     # LiteLLM lifecycle
     # ------------------------------------------------------------------
 
-    def _check_litellm_security(self) -> str:
-        """Block compromised installations without executing their interpreter."""
-        venv = Path(self.config.litellm_venv_activate).parent.parent
+    def _litellm_ingress_state(self) -> str | None:
+        """Inspect the installation's transient listener, rejecting collisions."""
+        unit = litellm_ingress_unit()
         try:
-            version = check_litellm_environment(venv)
-            if version is None:
-                raise LiteLLMSecurityError(
-                    "Cannot determine the installed LiteLLM package version."
+            result = run_command(
+                [
+                    "systemctl",
+                    "--user",
+                    "--no-ask-password",
+                    "show",
+                    unit,
+                    "--property=LoadState,ActiveState,Description,Transient",
+                    "--no-pager",
+                ],
+                capture=True,
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot inspect LiteLLM ingress service {unit}: {exc}"
+            ) from exc
+        if result.returncode:
+            raise RuntimeError(
+                f"Cannot inspect LiteLLM ingress service {unit}: {result.stderr.strip()}"
+            )
+        fields: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition("=")
+            if not separator or key in fields:
+                raise RuntimeError(f"Invalid service inspection response for {unit}")
+            fields[key] = value
+        if fields.get("LoadState") == "not-found":
+            return None
+        description = f"HLS LiteLLM ingress {litellm_container_identity()}"
+        state = fields.get("ActiveState")
+        if (
+            fields.get("LoadState") != "loaded"
+            or fields.get("Transient") != "yes"
+            or fields.get("Description") != description
+            or state not in (
+                "active",
+                "inactive",
+                "failed",
+                "activating",
+                "deactivating",
+                "reloading",
+            )
+        ):
+            raise RuntimeError(f"Refusing to manage unrecognized ingress service {unit}")
+        return state
+
+    def _start_litellm_ingress(self, socket_path: Path) -> None:
+        """Start the host listener and wait until it has bound its address."""
+        unit = litellm_ingress_unit()
+        if self._litellm_ingress_state() is not None:
+            raise RuntimeError(f"LiteLLM ingress service already exists: {unit}")
+        command = [
+            "systemd-run",
+            "--user",
+            "--no-ask-password",
+            f"--unit={unit}",
+            f"--description=HLS LiteLLM ingress {litellm_container_identity()}",
+            "--service-type=notify",
+            "--property=NotifyAccess=main",
+            "--property=TimeoutStartSec=30",
+            "--collect",
+            "--",
+            sys.executable,
+            str(Path(__file__).resolve().with_name("hls_proxy_ingress.py")),
+            "--host",
+            self.config.litellm_bind_host,
+            "--port",
+            str(self.config.litellm_port),
+            "--socket",
+            str(socket_path),
+        ]
+        try:
+            result = run_command(command, capture=True)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot start LiteLLM ingress service {unit}: {exc}"
+            ) from exc
+        if result.returncode:
+            raise RuntimeError(
+                f"Cannot start LiteLLM ingress service {unit}: {result.stderr.strip()}"
+            )
+        if self._litellm_ingress_state() != "active":
+            raise RuntimeError(f"LiteLLM ingress service did not remain active: {unit}")
+
+    def _stop_litellm_ingress(self, *, dry_run: bool) -> None:
+        """Stop the verified listener even if its LiteLLM container is absent."""
+        try:
+            state = self._litellm_ingress_state()
+            if state is None or state in ("inactive", "failed"):
+                return
+            unit = litellm_ingress_unit()
+            print(f"Stopping LiteLLM ingress service: {unit}")
+            if dry_run:
+                print("Dry run only. LiteLLM ingress was not stopped.")
+                return
+            result = run_command(
+                ["systemctl", "--user", "--no-ask-password", "stop", unit],
+                capture=True,
+            )
+            if result.returncode:
+                raise RuntimeError(
+                    f"Cannot stop LiteLLM ingress service {unit}: {result.stderr.strip()}"
                 )
-            if (
-                Path(self.config.litellm_bin).resolve()
-                != (venv / "bin" / "litellm").resolve()
-            ):
-                raise LiteLLMSecurityError(
-                    "LITELLM_BIN must use the environment selected by "
-                    "LITELLM_VENV_ACTIVATE; refusing to run an unchecked executable."
-                )
-            return version
-        except LiteLLMSecurityError as error:
-            print(f"ERROR: {error}")
+            state = self._litellm_ingress_state()
+            if state not in (None, "inactive", "failed"):
+                raise RuntimeError(f"LiteLLM ingress service is still {state}: {unit}")
+        except (RuntimeError, OSError) as exc:
+            print(f"ERROR: {exc}")
             sys.exit(1)
 
-    def start_litellm(self, *, dry_run: bool = False, follow_log: bool = False) -> None:
-        """Start LiteLLM proxy.
+    def _proxy_configuration(self) -> tuple[str, list[str], str]:
+        """Build the container configuration and identify referenced environment keys."""
+        try:
+            data = yaml.safe_load(Path(self.config.litellm_config).read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise RuntimeError(f"Cannot read LiteLLM configuration: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("model_list"), list):
+            raise RuntimeError("LiteLLM configuration must contain a model_list")
+        settings = data.setdefault("litellm_settings", {})
+        if not isinstance(settings, dict):
+            raise RuntimeError("litellm_settings must be a mapping")
+        callbacks = settings.get("callbacks", [])
+        if isinstance(callbacks, str):
+            callbacks = [callbacks]
+        if not isinstance(callbacks, list) or not all(isinstance(item, str) for item in callbacks):
+            raise RuntimeError("litellm_settings.callbacks must be a string or list of strings")
+        callback = "hls_litellm_socket.socket_handler"
+        if callback not in callbacks:
+            callbacks.append(callback)
+        settings["callbacks"] = callbacks
+        general = data.get("general_settings")
+        if not isinstance(general, dict) or not isinstance(general.get("master_key"), str):
+            raise RuntimeError("LiteLLM general_settings.master_key is required")
+        master_key = resolve_env_value(general["master_key"])
+        if not master_key or master_key == "sk-change-me":
+            raise RuntimeError("Configure a non-placeholder LiteLLM master key")
 
-        When *follow_log* is True the process runs in the foreground and its
-        output is streamed through the log formatter so stack traces are
-        printed with real newlines.  Otherwise it is detached as a background
-        process.
+        keys: set[str] = set()
 
-        Safety:
-        - Enforces a single-instance policy for this LITELLM_CONFIG
-        - Checks if port is already in use before starting
-        - Respects dry_run flag
-        """
-        litellm_version = self._check_litellm_security()
-        existing_pids = self._find_litellm_pids()
-        my_pid = str(os.getpid())
+        def collect(value: object) -> None:
+            if isinstance(value, dict):
+                for item in value.values():
+                    collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+            elif isinstance(value, str) and value.startswith("os.environ/"):
+                name = value.removeprefix("os.environ/")
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    raise RuntimeError(f"Invalid environment reference: {value!r}")
+                if not os.environ.get(name):
+                    raise RuntimeError(f"Missing LiteLLM environment variable: {name}")
+                keys.add(name)
 
-        if my_pid in existing_pids:
-            existing_pids.remove(my_pid)
-
-        if existing_pids:
-            print("ERROR: Another LiteLLM instance is already running.")
-            print(
-                "Only one LiteLLM instance can run for this config path when "
-                f"started via {program_name()}."
-            )
-            print("Running LiteLLM PID(s):")
-
-            for pid in existing_pids:
-                print(f"  {pid}")
-
-            print()
-            print(
-                "Stop the existing instance first "
-                f"({program_name()} litellm --stop for this config, "
-                "or stop it manually)."
-            )
-            sys.exit(1)
-
-        if port_in_use(self.config.litellm_port, self.config.litellm_bind_host):
-            print(
-                f"LiteLLM port {self.config.litellm_port} appears to be in use on "
-                f"{self.config.litellm_bind_host}"
-            )
-            return
-
-        log_level = (
-            "DEBUG" if (self.litellm_debug or self.litellm_detailed_debug) else "INFO"
+        collect(data)
+        text = yaml.safe_dump(data, sort_keys=False)
+        identity = hashlib.sha256()
+        identity.update(text.encode("utf-8"))
+        identity.update(self.config.litellm_docker_image.encode("utf-8"))
+        identity.update(
+            f"{self.config.litellm_bind_host}:{self.config.litellm_port}".encode("utf-8")
         )
-        keep_alive_export = (
-            f"export AIOHTTP_KEEPALIVE_TIMEOUT={self.litellm_keep_alive:g} && "
-            if self.litellm_keep_alive is not None
-            else ""
-        )
-        debug_flag = (
-            " --detailed_debug"
-            if self.litellm_detailed_debug
-            else (" --debug" if self.litellm_debug else "")
-        )
-        venv_python = shlex.quote(
-            str(Path(self.config.litellm_venv_activate).parent / "python")
-        )
+        for key in sorted(keys):
+            identity.update(key.encode("utf-8") + b"\0" + os.environ[key].encode("utf-8") + b"\0")
+        for module in ("hls_litellm_socket.py", "hls_unix_sockets.py"):
+            identity.update(Path(__file__).resolve().with_name(module).read_bytes())
+        return text, sorted(keys), identity.hexdigest()
 
-        command = (
-            f"set -a && "
-            f"source {self.config.env_file} && "
-            f"set +a && "
-            f"export LITELLM_LOG={log_level} && "
-            f"{keep_alive_export}"
-            f"source {self.config.litellm_venv_activate} && "
-            # litellm CLI does bare `from proxy_server import` which only works when
-            # the proxy package directory is on PYTHONPATH
-            f"export PYTHONPATH=\"$({venv_python} -I -c 'import litellm,os;"
-            'print(os.path.dirname(litellm.__file__)+"/proxy")\')" && '
-            f"{self.config.litellm_bin} --config {self.config.litellm_config} "
-            f"--host {self.config.litellm_bind_host} "
-            f"--port {self.config.litellm_port}{debug_flag}"
-        )
-        log_path = self._new_litellm_log_path(create=not dry_run)
-
-        quoted_log_path = shlex.quote(str(log_path))
-        detached_command = f"{command} >> {quoted_log_path} 2>&1"
-        streaming_command = f"{command} 2>&1 | tee -a {quoted_log_path}"
-
-        print(
-            f"\n=== Starting LiteLLM router on "
-            f"{self.config.litellm_bind_host}:{self.config.litellm_port} ==="
-        )
-        print(f"LiteLLM version: {litellm_version}")
-        print(f"Config: {self.config.litellm_config}")
-        print(f"Log file: {log_path}")
-        print()
-
-        # Display configured models with their sampling parameters
-        print("Configured models:")
-        name_width = max((len(name) for name in self.models), default=0)
-        alias_width = max(
-            (
-                len(f"(alias: {model.alias})") if model.alias else 0
-                for model in self.models.values()
-            ),
-            default=0,
-        )
-        for model_name, model in self.models.items():
-            raw_info = model.model_info
-            override_gen_config = cast(
-                dict[str, Any], raw_info.get("override_generation_config") or {}
-            )
-            litellm_params = model.litellm_params or {}
-            sampling_parts = format_sampling_parameters(
-                override_gen_config, litellm_params
-            )
-
-            alias_str = f"(alias: {model.alias})" if model.alias else ""
-            sampling_str = f" [{', '.join(sampling_parts)}]" if sampling_parts else ""
-            print(
-                f"  - {model_name:<{name_width}} "
-                f"{alias_str:<{alias_width}}{sampling_str}".rstrip()
-            )
-
-        print(
-            "Unset sampling parameters: not set in the proxy or backend configuration; "
-            "LiteLLM, vLLM or model defaults may apply."
-        )
-        print()
-        print("LiteLLM command:", command)
-
-        if not dry_run:
-            record = {
-                "event": "litellm_start_attempt",
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "litellm_version": litellm_version,
-                "launcher_version": __version__,
+    def _validate_proxy_container(self, container_id: str, fingerprint: str) -> None:
+        """Verify the immutable configuration and isolation before reuse."""
+        result = run_command(["docker", "inspect", "-f", "{{json .}}", container_id], capture=True)
+        try:
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or "Docker inspect failed")
+            data = json.loads(result.stdout)
+            host = data["HostConfig"]
+            config = data["Config"]
+            mounts = data["Mounts"]
+            root = INSTALLED_BASE / "sockets"
+            expected = {
+                (str(root), "/s", False),
+                (str(root / "proxy"), "/s/proxy", True),
+                (str(INSTALLED_BASE / "config" / ".litellm-runtime.yaml"), "/plugin/config.yaml", False),
+                (str(Path(__file__).resolve().with_name("hls_litellm_socket.py")), "/plugin/hls_litellm_socket.py", False),
+                (str(Path(__file__).resolve().with_name("hls_unix_sockets.py")), "/plugin/hls_unix_sockets.py", False),
             }
+            actual = {(m["Source"], m["Destination"], m["RW"]) for m in mounts if m["Type"] == "bind"}
+            if (
+                config["Labels"].get(LITELLM_CONFIG_LABEL) != fingerprint
+                or config["Image"] != self.config.litellm_docker_image
+                or config["User"] != f"{os.getuid()}:{os.getgid()}"
+                or config["Entrypoint"] != ["/app/.venv/bin/uvicorn"]
+                or config["Cmd"] != [
+                    "litellm.proxy.proxy_server:app", "--uds", "/s/proxy/model.sock"
+                ]
+                or host["NetworkMode"] != "none"
+                or host["Privileged"] is not False
+                or host["ReadonlyRootfs"] is not True
+                or "ALL" not in host["CapDrop"]
+                or bool(host.get("CapAdd"))
+                or "no-new-privileges" not in host["SecurityOpt"]
+                or bool(host.get("PortBindings"))
+                or host.get("IpcMode") not in ("private", "none")
+                or host.get("PidMode") not in ("", "private")
+                or bool(host.get("Devices"))
+                or bool(host.get("DeviceRequests"))
+                or set(data["NetworkSettings"]["Networks"]) - {"none"}
+                or len(mounts) != len(expected)
+                or actual != expected
+            ):
+                raise ValueError("configuration or isolation differs")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(
+                f"Cannot reuse LiteLLM container: {exc}; use --start --recreate"
+            ) from exc
+
+    def _plan_litellm_start(
+        self, *, recreate: bool
+    ) -> tuple[str, list[str], str, tuple[str, str] | None]:
+        """Check proxy configuration before any batch services are changed."""
+        ipaddress.ip_address(self.config.litellm_bind_host)
+        if not 1 <= self.config.litellm_port <= 65535:
+            raise ValueError("LITELLM_PORT must be between 1 and 65535")
+        text, env_keys, fingerprint = self._proxy_configuration()
+        image = self.config.litellm_docker_image
+        if not image:
+            raise RuntimeError("LITELLM_DOCKER_IMAGE is required")
+        PreflightChecks(image, run_command).check_image_available()
+        proxy = self._managed_litellm_container()
+        if proxy and not recreate:
+            self._validate_proxy_container(proxy[0], fingerprint)
+            config_path = INSTALLED_BASE / "config" / ".litellm-runtime.yaml"
+            if config_path.is_symlink() or config_path.read_text(encoding="utf-8") != text:
+                raise RuntimeError("Proxy runtime configuration changed; use --start --recreate")
+        validate_socket_root(INSTALLED_BASE / "sockets")
+        self._litellm_ingress_state()
+        return text, env_keys, fingerprint, proxy
+
+    def _wait_for_litellm_socket(
+        self, container_id: str, socket_path: Path, *, timeout: float
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self._docker_container_state(container_id)
+            if state != "running":
+                raise RuntimeError(f"LiteLLM container is {state or 'unavailable'}")
             try:
-                with log_path.open("a", encoding="utf-8") as log:
-                    log.write(json.dumps(record) + "\n")
-            except OSError as error:
-                print(
-                    f"ERROR: Cannot write LiteLLM startup record to {log_path}: {error}"
-                )
-                sys.exit(1)
-            if follow_log:
-                _stream_formatted_logs(
-                    ["bash", "-lc", streaming_command],
-                    pretty_debug=self.litellm_debug or self.litellm_detailed_debug,
-                )
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(1)
+                    probe.connect(str(socket_path))
+                return
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("LiteLLM Unix socket did not become ready")
+                time.sleep(0.25)
+
+    def start_litellm(
+        self, *, dry_run: bool = False, follow_log: bool = False,
+        recreate: bool = False, timeout: float = 900,
+    ) -> None:
+        """Start the isolated proxy and its host ingress listener."""
+        started_container: str | None = None
+        try:
+            text, env_keys, fingerprint, proxy = self._plan_litellm_start(
+                recreate=recreate
+            )
+            image = self.config.litellm_docker_image
+            root = INSTALLED_BASE / "sockets"
+            socket_path = litellm_socket_path()
+            print(f"LiteLLM container: {litellm_container_name()}")
+            print(f"Host ingress: {self.config.litellm_bind_host}:{self.config.litellm_port}")
+            print(f"Socket: {socket_path}")
+            print("WARNING: Host ingress relies on UFW; verify its rules before allowing clients.")
+            if dry_run:
+                print("Dry run only. LiteLLM and ingress were not started.")
+                return
+            if proxy and recreate:
+                self.stop_litellm()
+                result = run_command(["docker", "rm", proxy[0]], capture=True)
+                if result.returncode:
+                    raise RuntimeError(f"Cannot remove LiteLLM container: {result.stderr.strip()}")
+                proxy = None
+            active_container_id = proxy[0] if proxy else None
+            if proxy and proxy[1] == "running":
+                self._wait_for_litellm_socket(proxy[0], socket_path, timeout=timeout)
+                ingress_state = self._litellm_ingress_state()
+                if ingress_state is None:
+                    self._start_litellm_ingress(socket_path)
+                elif ingress_state != "active":
+                    raise RuntimeError("Existing LiteLLM ingress is not active")
+                print("LiteLLM container is already running.")
             else:
-                start_background_process(["bash", "-lc", detached_command])
+                self._stop_litellm_ingress(dry_run=False)
+                prepare_model_socket(socket_path)
+                if proxy:
+                    result = run_command(["docker", "start", proxy[0]], capture=True)
+                else:
+                    config_path = INSTALLED_BASE / "config" / ".litellm-runtime.yaml"
+                    directory = open_directory_no_symlinks(config_path.parent)
+                    os.close(directory)
+                    generated = tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", dir=config_path.parent, delete=False
+                    )
+                    temporary_path = Path(generated.name)
+                    try:
+                        with generated:
+                            generated.write(text)
+                        os.replace(temporary_path, config_path)
+                    finally:
+                        temporary_path.unlink(missing_ok=True)
+                    command = [
+                        "docker", "run", "-d", "--pull=never", "--name", litellm_container_name(),
+                        "--label", f"{LITELLM_CONTAINER_LABEL}={litellm_container_identity()}",
+                        "--label", f"{LITELLM_CONFIG_LABEL}={fingerprint}",
+                        "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
+                        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
+                        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--pids-limit", "128",
+                        "--log-driver=json-file", "--log-opt=max-size=10m", "--log-opt=max-file=3",
+                        "--mount", f"type=bind,src={root},dst=/s,readonly",
+                        "--mount", f"type=bind,src={socket_path.parent},dst=/s/proxy",
+                        "--mount", f"type=bind,src={config_path},dst=/plugin/config.yaml,readonly",
+                    ]
+                    for module in ("hls_litellm_socket.py", "hls_unix_sockets.py"):
+                        source = Path(__file__).resolve().with_name(module)
+                        command.extend(["--mount", f"type=bind,src={source},dst=/plugin/{module},readonly"])
+                    for env in env_keys:
+                        command.extend(["--env", env])
+                    for env in (
+                        "PYTHONPATH=/plugin", "HOME=/tmp", "HLS_PROXY_CONFIG=/plugin/config.yaml",
+                        "HLS_PROXY_SOCKET_ROOT=/s", "CONFIG_FILE_PATH=/plugin/config.yaml",
+                        "LITELLM_LOCAL_MODEL_COST_MAP=True",
+                    ):
+                        command.extend(["--env", env])
+                    command.extend([
+                        "--entrypoint", "/app/.venv/bin/uvicorn", image,
+                        "litellm.proxy.proxy_server:app", "--uds", "/s/proxy/model.sock",
+                    ])
+                    result = run_command(command, capture=True)
+                if result.returncode:
+                    raise RuntimeError(f"Cannot start LiteLLM container: {result.stderr.strip()}")
+                container_id = result.stdout.strip()
+                if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+                    raise RuntimeError("Docker returned an invalid LiteLLM container ID")
+                active_container_id = container_id
+                started_container = container_id
+                self._wait_for_litellm_socket(container_id, socket_path, timeout=timeout)
+                self._start_litellm_ingress(socket_path)
+                started_container = None
+                print("LiteLLM and host ingress started.")
+            log_path = (
+                self._docker_container_log_path(active_container_id)
+                if active_container_id is not None
+                else None
+            )
+            print(f"Log file: {log_path or '(not available)'}")
+            if follow_log:
+                self.show_litellm_logs(tail="100", follow=True, show_log_path=False)
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"ERROR: Cannot start LiteLLM: {exc}")
+            if started_container is not None:
+                try:
+                    self._stop_litellm_ingress(dry_run=False)
+                except SystemExit:
+                    print("ERROR: Could not verify ingress shutdown after startup failure.")
+                result = run_command(["docker", "stop", started_container], capture=True)
+                if result.returncode:
+                    print(f"ERROR: Could not stop failed LiteLLM container: {result.stderr.strip()}")
+            sys.exit(1)
 
     def _find_litellm_pids(self) -> list[str]:
         """Find LiteLLM process IDs.
@@ -3992,7 +4382,6 @@ Examples:
         """
         pids: list[str] = []
         target_config = os.path.normpath(self.config.litellm_config)
-        configured_bin = os.path.normpath(self.config.litellm_bin)
         result = run_command(["pgrep", "-fa", "litellm"], capture=True)
 
         if result.returncode not in (0, 1):
@@ -4019,12 +4408,7 @@ Examples:
             if executable == "litellm":
                 return True
 
-            if os.path.normpath(argv[0]) == configured_bin:
-                return True
-
             if executable.startswith("python"):
-                if len(argv) > 1 and os.path.normpath(argv[1]) == configured_bin:
-                    return True
                 if len(argv) > 1 and Path(argv[1]).name == "litellm":
                     return True
 
@@ -4070,93 +4454,46 @@ Examples:
         return sorted(set(pids))
 
     def stop_litellm(self, *, dry_run: bool = False) -> None:
-        """Stop LiteLLM proxy processes.
-
-        Finds LiteLLM processes by matching command patterns and sends
-        SIGTERM signal to stop them gracefully.
-
-        Safety:
-        - Matches only processes that include this config path
-        - Shows PIDs before killing
-        - Uses SIGTERM (graceful shutdown) not SIGKILL
-        - Respects dry_run flag
-        - Includes self-PID protection
-        """
-        unique_pids = self._find_litellm_pids()
-
-        if not unique_pids:
-            print("No running LiteLLM process found.")
+        """Stop this installation's listener and verified LiteLLM container."""
+        self._stop_litellm_ingress(dry_run=dry_run)
+        proxy = self._managed_litellm_container()
+        if proxy is None or proxy[1] not in ("running", "restarting", "paused"):
+            print("No running managed LiteLLM container found.")
             return
-
-        my_pid = str(os.getpid())
-
-        if my_pid in unique_pids:
-            unique_pids.remove(my_pid)
-            print(f"Warning: Skipping self-PID {my_pid}")
-
-        if not unique_pids:
-            print("No running LiteLLM processes found (excluding self).")
-            return
-
-        print("\n=== Stopping LiteLLM ===")
-
-        for pid in unique_pids:
-            print(f"  {pid}")
-
+        container_id = proxy[0]
+        print(f"\n=== Stopping LiteLLM: {litellm_container_name()} ({container_id[:12]}) ===")
         if dry_run:
-            print("\nDry run only. LiteLLM was not stopped.")
+            print("Dry run only. LiteLLM was not stopped.")
             return
-
-        result = run_command(["kill", "-TERM"] + unique_pids, capture=True)
-
+        result = run_command(["docker", "stop", container_id], capture=True)
         if result.returncode != 0:
-            print("ERROR: Failed to stop LiteLLM")
+            print("ERROR: Failed to stop LiteLLM container")
             print(result.stderr.strip())
             sys.exit(1)
+        def remaining() -> list[str]:
+            inspected = run_command(
+                ["docker", "inspect", "-f", "{{.State.Status}}", container_id],
+                capture=True,
+            )
+            if inspected.returncode:
+                print(f"ERROR: Cannot verify LiteLLM container state: {inspected.stderr.strip()}")
+                sys.exit(1)
+            state = inspected.stdout.strip()
+            if state not in ("created", "running", "paused", "restarting", "removing", "exited", "dead"):
+                print(f"ERROR: Unexpected LiteLLM container state: {state!r}")
+                sys.exit(1)
+            return [container_id] if state in ("running", "restarting", "paused") else []
 
-        print("\nLiteLLM stop signal sent.")
         self._wait_for_stop(
             "LiteLLM",
-            lambda: [pid for pid in self._find_litellm_pids() if pid != my_pid],
+            remaining,
         )
 
-    def _start_litellm_for_batch(self, *, dry_run: bool, recreate: bool) -> None:
-        """Reuse this config's LiteLLM process, or explicitly restart it."""
-        litellm_version = self._check_litellm_security()
-        if recreate:
-            self.stop_litellm(dry_run=dry_run)
-            if dry_run:
-                print(f"LiteLLM version: {litellm_version}")
-                print("Dry run only. LiteLLM would be started after the stop.")
-                return
-
-            deadline = time.monotonic() + 10
-            while any(pid != str(os.getpid()) for pid in self._find_litellm_pids()):
-                if time.monotonic() >= deadline:
-                    raise StartupError("LiteLLM did not stop within 10 seconds")
-                time.sleep(0.1)
-        else:
-            pids = [pid for pid in self._find_litellm_pids() if pid != str(os.getpid())]
-            if pids:
-                if dry_run:
-                    print(
-                        f"LiteLLM version: {litellm_version} "
-                        "(installed package; running process version not verified)"
-                    )
-                print(
-                    "Reusing running LiteLLM for this configuration "
-                    f"(PID(s): {', '.join(pids)}); configuration is not reloaded."
-                )
-                return
-
-        if port_in_use(self.config.litellm_port, self.config.litellm_bind_host):
-            raise StartupError(
-                f"LiteLLM port {self.config.litellm_port} is already in use on "
-                f"{self.config.litellm_bind_host}; no matching LiteLLM process "
-                "is available for reuse"
-            )
-
-        self.start_litellm(dry_run=dry_run)
+    def _start_litellm_for_batch(
+        self, *, dry_run: bool, recreate: bool, timeout: float = 900
+    ) -> None:
+        """Start the proxy as part of a batch."""
+        self.start_litellm(dry_run=dry_run, recreate=recreate, timeout=timeout)
 
     # ------------------------------------------------------------------
     # CLI handlers
@@ -4294,11 +4631,11 @@ Examples:
             self.show_all_container_status()
             return True
         if target in LITELLM_TARGETS:
-            pids = self._find_litellm_pids()
+            proxy = self._managed_litellm_container()
             print("\n=== LiteLLM Status ===\n")
-            print(f"LiteLLM: {'running' if pids else 'stopped'}")
-            if pids:
-                print(f"  PID(s): {', '.join(pids)}")
+            print(f"LiteLLM: {proxy[1] if proxy else 'not created'}")
+            if proxy:
+                print(f"  Container: {litellm_container_name()} ({proxy[0][:12]})")
             return True
 
         resolved = self._resolve_model_name(args.model)
@@ -4371,18 +4708,15 @@ Examples:
         plan: list[tuple[ModelDeployment, StartOptions, BackendHandle]] = []
         models_to_start: list[ModelDeployment] = []
         recreating_running_model = False
-        ports: set[int] = set()
+        sockets: set[Path] = set()
         enable_log_requests = self._request_logging_enabled(args)
         for model in selected:
             runtime = self._resolve_runtime_settings(model)
-            port = model.api_base_port
-            if port is None or not 1 <= port <= 65535:
-                raise ValueError(
-                    f"No valid port configured in litellm_params.api_base for {model.name}"
-                )
-            if port in ports:
-                raise ValueError(f"Duplicate backend port {port} in selected models")
-            ports.add(port)
+            port = None
+            socket_path = vllm_socket_path(model.name)
+            if socket_path in sockets:
+                raise ValueError(f"Duplicate backend socket for {model.name}")
+            sockets.add(socket_path)
             if args.recreate and not model.allow_rebuild:
                 raise ValueError(
                     f"--recreate requires top-level rebuild: true for {model.name}"
@@ -4395,11 +4729,12 @@ Examples:
                 runtime,
                 enable_log_requests=enable_log_requests,
             )
-            container = f"vllm-{docker_safe_name(model.name)}-{port}"
+            container = vllm_container_name(model.name)
             state = self._docker_container_state(container)
             if state != "running" or args.recreate:
                 self._model_preflight_checks(model).check_image_available()
             if state is not None and not args.recreate:
+                self._validate_socket_container(model, container)
                 self.request_logging.validate(container, state, enable_log_requests)
             if (
                 state is not None
@@ -4414,20 +4749,6 @@ Examples:
                 recreating_running_model = True
             elif state != "running":
                 models_to_start.append(model)
-            if (
-                not args.dry_run
-                and state != "running"
-                and (
-                    port_in_use(port, self.config.vllm_bind_host)
-                    or self._docker_port_in_use(port)
-                )
-            ):
-                raise ValueError(f"Port {port} is already in use")
-            host = self.config.vllm_bind_host
-            if host in ("0.0.0.0", "::"):
-                host = "127.0.0.1" if host == "0.0.0.0" else "::1"
-            if ":" in host:
-                host = f"[{host}]"
             options = StartOptions(
                 port=port,
                 runtime=runtime,
@@ -4440,7 +4761,7 @@ Examples:
                 (
                     model,
                     options,
-                    BackendHandle(container, f"http://{host}:{port}/health"),
+                    BackendHandle(container, socket_path=str(socket_path)),
                 )
             )
         total = sum(model.gpu_memory_utilization for model in selected)
@@ -4516,16 +4837,15 @@ Examples:
                     errors = required_setting_errors(model.name, model.model_info)
                     if errors:
                         for selected_model in selected_models:
-                            container = (
-                                f"vllm-{docker_safe_name(selected_model.name)}-"
-                                f"{selected_model.api_base_port}"
-                            )
+                            container = vllm_container_name(selected_model.name)
                             self._warn_model_security_settings(
                                 selected_model, container, reuse=False
                             )
                         raise ValueError(errors[0])
+            if args.start and "litellm" in selected:
+                self._plan_litellm_start(recreate=args.recreate)
             plan = self._batch_start_plan(args, selected_models) if args.start else []
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             print(f"ERROR: {exc}")
             sys.exit(1)
         if not args.start:
@@ -4583,6 +4903,7 @@ Examples:
                             self._start_litellm_for_batch,
                             dry_run=args.dry_run,
                             recreate=args.recreate,
+                            timeout=args.startup_timeout,
                         ),
                         reused=False,
                         secrets=(),
@@ -4613,6 +4934,10 @@ Examples:
             program=program_name(),
             format_line=_format_log_line,
             diagnose=self._show_startup_failure_logs,
+            show_connections=partial(
+                self.show_running_model_connections,
+                [model.name for model in selected_models],
+            ),
         )
         if exit_code:
             sys.exit(exit_code)
@@ -4662,7 +4987,7 @@ Examples:
                         code="1;31",
                     )
                 )
-            self.show_status(report.model_names)
+            self.show_status(report.model_names, model_display=report.model_display)
             return
 
         if getattr(args, "check_config", False):
@@ -4760,14 +5085,17 @@ Examples:
 
         # Handle litellm target
         if args.model and args.model.lower() in LITELLM_TARGETS:
-            if args.recreate:
-                print("ERROR: --recreate is not allowed for litellm")
+            if args.recreate and not args.start:
+                print("ERROR: --recreate requires --start")
                 sys.exit(1)
 
             if args.start:
                 # Load models to display their sampling parameters
                 self.load_models()
-                self.start_litellm(dry_run=args.dry_run, follow_log=args.show_log)
+                self.start_litellm(
+                    dry_run=args.dry_run, follow_log=args.show_log,
+                    recreate=args.recreate,
+                )
                 return
 
             if args.stop:
@@ -4849,16 +5177,11 @@ Examples:
             sys.exit(1)
 
         model = self.models[resolved]
+        if args.start and not args.show_log:
+            self._run_batch(args)
+            return
         runtime = self._resolve_runtime_settings(model)
-        port = model.api_base_port
-        if port is None:
-            print(f"ERROR: No port found in LiteLLM config for model {model.name}")
-            print("Configure a port in litellm_params.api_base in config.yaml.")
-            sys.exit(1)
-
-        if port < 1 or port > 65535:
-            print(f"ERROR: Invalid port: {port}")
-            sys.exit(1)
+        port = None
 
         if args.start:
             log_since = datetime.datetime.now(datetime.timezone.utc).isoformat(
@@ -4888,7 +5211,7 @@ Examples:
                 )
 
             if args.show_log and not args.dry_run:
-                container_name = f"vllm-{docker_safe_name(model.name)}-{port}"
+                container_name = vllm_container_name(model.name)
 
                 print()
                 print("Waiting for container to be ready...")
@@ -4939,7 +5262,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--startup-logs",
         action="store_true",
-        help="Wait for readiness with bounded startup logs (also for one model)",
+        help="Show bounded startup logs while waiting for readiness",
     )
     parser.add_argument(
         "--quiet",
@@ -4977,7 +5300,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Show all configured models with Docker details, creation time, and "
-            "LiteLLM process status (must be used alone)"
+            "LiteLLM container status (must be used alone)"
         ),
     )
     parser.add_argument(
