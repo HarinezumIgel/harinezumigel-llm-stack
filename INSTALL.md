@@ -317,8 +317,9 @@ LiteLLM; preview without service changes:
 test_configured_models --recreate --preview
 ```
 
-Without `--preview`, actual tests stop configured services. Recreation requires
-confirmation and deletes container-local data. See the
+Without `--preview`, actual tests stop configured services. Recreation includes
+Caddy, LiteLLM and selected models; it requires confirmation and deletes
+container-local data and Docker logs, but preserves Caddy's CA data. See the
 [test_configured_models.py guide](README.md#test_configured_modelspy).
 
 ## Reinstall or update

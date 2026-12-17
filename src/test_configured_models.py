@@ -2,6 +2,8 @@
 """Preview or run sequential model smoke tests through the local LiteLLM proxy."""
 
 import argparse
+import contextlib
+from datetime import datetime
 import importlib.util
 import json
 import math
@@ -11,7 +13,7 @@ import ssl
 import subprocess
 import sys
 import time
-from typing import Any, cast
+from typing import Any, TextIO, cast
 from urllib.error import HTTPError
 from urllib.request import BaseHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -24,6 +26,64 @@ from hls_terminal import (
     terminal_style,
 )
 from hls_version import __version__
+
+
+class _SmokeLogStream:
+    def __init__(self, original: TextIO, log: TextIO) -> None:
+        self.original = original
+        self.log = log
+
+    def write(self, text: str) -> int:
+        written = self.original.write(text)
+        self.log.write(text)
+        self.log.flush()
+        return written
+
+    def flush(self) -> None:
+        self.original.flush()
+        self.log.flush()
+
+    def isatty(self) -> bool:
+        return self.original.isatty()
+
+    def fileno(self) -> int:
+        return self.original.fileno()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.original, name)
+
+
+def _smoke_log_context() -> Any:
+    configured_root = os.environ.get("INSTALL_ROOT")
+    install_root = (
+        Path(configured_root)
+        if configured_root
+        else Path(__file__).resolve().parent.parent
+    )
+    log_dir = install_root / "install_logs"
+    if not log_dir.is_dir():
+        return contextlib.nullcontext(None)
+
+    log_dir.chmod(0o700)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    log_path = log_dir / f"model-check-{timestamp}.log"
+    log = log_path.open("w", encoding="utf-8")
+    log_path.chmod(0o600)
+
+    class _Context:
+        def __enter__(self) -> None:
+            self.original_stdout = sys.stdout
+            self.original_stderr = sys.stderr
+            sys.stdout = cast(TextIO, _SmokeLogStream(self.original_stdout, log))
+            sys.stderr = cast(TextIO, _SmokeLogStream(self.original_stderr, log))
+            print(f"Smoke test log: {log_path}")
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            sys.stdout = self.original_stdout
+            sys.stderr = self.original_stderr
+            log.close()
+
+    return _Context()
 
 
 def _load_launcher() -> Any:
@@ -129,7 +189,20 @@ def _wait_for_proxy(
 
 
 def _run_launcher(model: str, *options: str) -> None:
-    subprocess.run(["harinezumigel-llm-stack", model, *options], check=True)
+    result = subprocess.run(
+        ["harinezumigel-llm-stack", model, *options],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if isinstance(result.stdout, str) and result.stdout:
+        sys.stdout.write(result.stdout)
+        if not result.stdout.endswith("\n"):
+            sys.stdout.write("\n")
+    if isinstance(result.stderr, str) and result.stderr:
+        sys.stderr.write(result.stderr)
+        if not result.stderr.endswith("\n"):
+            sys.stderr.write("\n")
 
 
 def _normalize_model_selections(selections: list[str] | None) -> list[str] | None:
@@ -216,7 +289,7 @@ def _test_model(
     return content.strip()[:200]
 
 
-def _main() -> int:
+def _main_impl() -> int:
     print_banner(f"{Path(sys.argv[0]).name} {__version__}")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -227,7 +300,7 @@ def _main() -> int:
     parser.add_argument(
         "--recreate",
         action="store_true",
-        help="Prompt for confirmation, then recreate each model before testing",
+        help="Prompt for confirmation, then recreate Caddy, LiteLLM and selected models",
     )
     parser.add_argument("--startup-timeout", type=float, default=1800)
     parser.add_argument(
@@ -250,13 +323,14 @@ def _main() -> int:
         print(
             "\n"
             + terminal_style(
-                "WARNING: --recreate removes and rebuilds each selected model "
-                "container. Container-local data will be lost.",
+                "WARNING: --recreate removes and rebuilds Caddy, LiteLLM, and "
+                "each selected model container. Container-local data and Docker "
+                "logs will be lost.",
                 code="1;31",
             )
         )
         try:
-            confirmation = input("Type 'yes' to recreate the selected models: ")
+            confirmation = input("Type 'yes' to recreate Caddy, LiteLLM and the selected models: ")
         except EOFError:
             confirmation = ""
         if confirmation.strip().lower() != "yes":
@@ -308,6 +382,7 @@ def _main() -> int:
                 f"{' with recreate' if args.recreate else ''} -> test -> stop"
             )
 
+    print(f"PLAN Caddy and LiteLLM: start{' with recreate' if args.recreate else ''} -> stop")
     if args.preview:
         print(
             "\nPreview only; no containers or requests changed. "
@@ -340,8 +415,9 @@ def _main() -> int:
             )
 
         print("\nStarting Caddy and LiteLLM for API checks.")
-        _run_launcher("caddy", "--start")
-        _run_launcher("litellm", "--start")
+        proxy_options = ("--start", "--recreate") if args.recreate else ("--start",)
+        _run_launcher("caddy", *proxy_options)
+        _run_launcher("litellm", *proxy_options)
         tls_context = None
         if scheme == "https":
             ca = (
@@ -409,6 +485,11 @@ def _main() -> int:
             print(f"{label}: {outcome}")
         print("Caddy, LiteLLM and configured model backends were stopped.")
     return 1 if failed else 0
+
+
+def _main() -> int:
+    with _smoke_log_context():
+        return _main_impl()
 
 
 if __name__ == "__main__":

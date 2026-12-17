@@ -1016,7 +1016,7 @@ test_configured_models
 # Test selected models by configured name or alias.
 test_configured_models --models guard bge-m3-embedder
 
-# Preview recreation, then recreate and test after confirmation.
+# Preview proxy and model recreation, then recreate and test after confirmation.
 test_configured_models --recreate --preview
 test_configured_models --recreate
 ```
@@ -1025,11 +1025,12 @@ test_configured_models --recreate
 |---|---|
 | `--preview` | Show the plan without service changes; also works with `--recreate` |
 | `--models NAME_OR_ALIAS ...` | Select models; defaults to all configured models |
-| `--recreate` | Rebuild selected containers; requires confirmation and top-level `rebuild: true` |
+| `--recreate` | Recreate Caddy, LiteLLM and selected model containers; requires confirmation and top-level `rebuild: true` for models |
 | `--startup-timeout SECONDS` | Startup deadline; default 1800 seconds |
 | `--max-tokens COUNT` | Maximum generated tokens; default 1024, capped by each model's output limit |
 
-Recreation deletes container-local data, not mounted model files.
+Recreation deletes container-local data and Docker logs, not mounted model files
+or Caddy's CA data.
 Results are reported as PASS, FAIL, or SKIP. Failed tests continue after cleanup;
 if a backend cannot be stopped, testing aborts to avoid overlapping models.
 These options belong to `test_configured_models`, not the launcher.

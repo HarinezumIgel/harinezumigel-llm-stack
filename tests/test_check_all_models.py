@@ -100,6 +100,7 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
         for name in self.models:
             self.assertIn(f"PLAN {name}:", output.getvalue())
         self.assertIn("start with recreate -> test -> stop", output.getvalue())
+        self.assertIn("Caddy and LiteLLM: start with recreate", output.getvalue())
 
     def test_reports_and_stops_before_next_model(self) -> None:
         for scenario in (
@@ -164,8 +165,8 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                 )
                 expected = [
                     call.run("all", "--stop"),
-                    call.run("caddy", "--start"),
-                    call.run("litellm", "--start"),
+                    call.run("caddy", "--start", "--recreate"),
+                    call.run("litellm", "--start", "--recreate"),
                     call.run("first", *start_options),
                 ]
                 if scenario != "startup_failure":
@@ -370,8 +371,9 @@ class TestModelChecks(unittest.TestCase):
                     )
                 if scenario in ("cancelled", "recreate"):
                     style.assert_any_call(
-                        "WARNING: --recreate removes and rebuilds each selected model "
-                        "container. Container-local data will be lost.",
+                        "WARNING: --recreate removes and rebuilds Caddy, LiteLLM, and "
+                        "each selected model container. Container-local data and Docker "
+                        "logs will be lost.",
                         code="1;31",
                     )
                 if scenario == "preview" or scenario == "cancelled":
@@ -384,8 +386,9 @@ class TestModelChecks(unittest.TestCase):
                 else:
                     self.assertEqual(run.call_count, 6)
                     self.assertEqual(run.call_args_list[0].args, ("all", "--stop"))
-                    self.assertEqual(run.call_args_list[1].args, ("caddy", "--start"))
-                    self.assertEqual(run.call_args_list[2].args, ("litellm", "--start"))
+                    proxy_options = ("--start", "--recreate") if scenario == "recreate" else ("--start",)
+                    self.assertEqual(run.call_args_list[1].args, ("caddy", *proxy_options))
+                    self.assertEqual(run.call_args_list[2].args, ("litellm", *proxy_options))
                     start_args = run.call_args_list[3].args
                     if scenario == "recreate":
                         self.assertIn("--recreate", start_args)
