@@ -5,12 +5,17 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
+from urllib.error import URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import test_configured_models as check
@@ -18,6 +23,9 @@ import test_configured_models as check
 
 class TestConfiguredModelRegeneration(unittest.TestCase):
     def setUp(self) -> None:
+        environment = patch.dict(os.environ, {"CADDY_INGRESS_MODE": "http"})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.models = {
             name: SimpleNamespace(
                 name=name,
@@ -29,12 +37,51 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
         stack = SimpleNamespace(
             models=self.models,
             config=SimpleNamespace(
-                model_root="/unused", litellm_bind_host="127.0.0.1", litellm_port=4000
+                model_root="/unused", caddy_bind_host="127.0.0.1", caddy_http_port=4000
             ),
             load_models=Mock(),
             check_config=Mock(return_value=SimpleNamespace(errors=[], warnings=[])),
         )
         self.launcher = SimpleNamespace(APP=None, LLMStack=Mock(return_value=stack))
+
+    def test_selects_https_and_explicit_ca_for_https_and_both(self) -> None:
+        self.launcher.INSTALLED_BASE = Path("/test-install")
+        for mode, expected in (
+            ("http", "http://127.0.0.1:4000"),
+            ("https", "https://127.0.0.1:4443"),
+            ("both", "https://127.0.0.1:4443"),
+        ):
+            context = Mock(spec=ssl.SSLContext)
+            with (
+                self.subTest(mode=mode),
+                patch.object(sys, "argv", ["check"]),
+                patch.dict(os.environ, {
+                    "LITELLM_MASTER_KEY": "proxy-key",
+                    "CADDY_INGRESS_MODE": mode,
+                    "CADDY_HTTPS_PORT": "4443",
+                }),
+                patch.object(check, "_load_launcher", return_value=self.launcher),
+                patch.object(check, "_missing_files", return_value=None),
+                patch.object(check, "_running_backends", return_value=[]),
+                patch.object(check, "_run_launcher"),
+                patch.object(check, "_wait_for_proxy") as wait,
+                patch.object(check, "_test_model", return_value="OK") as test,
+                patch.object(check.ssl, "create_default_context", return_value=context) as trust,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(check._main(), 0)
+                expected_context = None if mode == "http" else context
+                wait.assert_called_once_with(expected, "proxy-key", 1800, tls_context=expected_context)
+                self.assertTrue(all(
+                    item.args[0] == expected and item.kwargs["tls_context"] is expected_context
+                    for item in test.call_args_list
+                ))
+                if mode == "http":
+                    trust.assert_not_called()
+                else:
+                    trust.assert_called_once_with(
+                        cafile="/test-install/ingress/data/caddy/pki/authorities/local/root.crt"
+                    )
 
     def test_preview_does_not_prompt_or_change_services(self) -> None:
         with (
@@ -79,7 +126,10 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                     if scenario == "stop_failure":
                         raise subprocess.CalledProcessError(1, ["launcher", model])
 
-            def _test(base: str, key: str, model: SimpleNamespace, tokens: int) -> str:
+            def _test(
+                base: str, key: str, model: SimpleNamespace, tokens: int,
+                *, tls_context: ssl.SSLContext | None = None,
+            ) -> str:
                 if model.name == "first" and scenario == "request_failure":
                     raise ValueError("invalid response")
                 return "CHECK_OK"
@@ -114,6 +164,7 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                 )
                 expected = [
                     call.run("all", "--stop"),
+                    call.run("caddy", "--start"),
                     call.run("litellm", "--start"),
                     call.run("first", *start_options),
                 ]
@@ -124,6 +175,7 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                             "proxy-key",
                             self.models["first"],
                             1024,
+                            tls_context=None,
                         )
                     )
                 expected.append(call.run("first", "--stop"))
@@ -136,6 +188,7 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                                 "proxy-key",
                                 self.models["second"],
                                 1024,
+                                tls_context=None,
                             ),
                             call.run("second", "--stop"),
                         ]
@@ -146,6 +199,46 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
 
 
 class TestModelChecks(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is needed to generate a test certificate")
+    def test_https_request_verifies_temporary_ca(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            certificate = Path(directory) / "cert.pem"
+            private_key = Path(directory) / "key.pem"
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(private_key), "-out", str(certificate),
+                    "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=IP:127.0.0.1",
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(certificate, private_key)
+            server.socket = server_context.wrap_socket(server.socket, server_side=True)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                url = f"https://127.0.0.1:{server.server_port}/v1/models"
+                with self.assertRaises(URLError):
+                    check._request(url, "test-key")
+                trusted = ssl.create_default_context(cafile=str(certificate))
+                self.assertEqual(check._request(url, "test-key", tls_context=trusted), {"ok": True})
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+
     def test_missing_and_indexed_weights(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -173,7 +266,7 @@ class TestModelChecks(unittest.TestCase):
         stack = SimpleNamespace(
             models={"guard": model},
             config=SimpleNamespace(
-                model_root="/unused", litellm_bind_host="127.0.0.1", litellm_port=4000
+                model_root="/unused", caddy_bind_host="127.0.0.1", caddy_http_port=4000
             ),
             load_models=lambda: None,
             check_config=Mock(return_value=SimpleNamespace(errors=[], warnings=[])),
@@ -206,7 +299,10 @@ class TestModelChecks(unittest.TestCase):
                 ),
                 patch.object(check, "_run_launcher") as run,
                 patch.object(check, "_request") as request,
-                patch.dict(os.environ, {"LITELLM_MASTER_KEY": "private-proxy-key"}),
+                patch.dict(os.environ, {
+                    "LITELLM_MASTER_KEY": "private-proxy-key",
+                    "CADDY_INGRESS_MODE": "http",
+                }),
                 patch.object(
                     sys,
                     "argv",
@@ -286,16 +382,17 @@ class TestModelChecks(unittest.TestCase):
                     self.assertEqual(run.call_args_list[-1].args, ("all", "--stop"))
                     request.assert_not_called()
                 else:
-                    self.assertEqual(run.call_count, 5)
+                    self.assertEqual(run.call_count, 6)
                     self.assertEqual(run.call_args_list[0].args, ("all", "--stop"))
-                    self.assertEqual(run.call_args_list[1].args, ("litellm", "--start"))
-                    start_args = run.call_args_list[2].args
+                    self.assertEqual(run.call_args_list[1].args, ("caddy", "--start"))
+                    self.assertEqual(run.call_args_list[2].args, ("litellm", "--start"))
+                    start_args = run.call_args_list[3].args
                     if scenario == "recreate":
                         self.assertIn("--recreate", start_args)
                     else:
                         self.assertNotIn("--recreate", start_args)
-                    self.assertEqual(run.call_args_list[3].args, ("guard", "--stop"))
-                    self.assertEqual(run.call_args_list[4].args, ("all", "--stop"))
+                    self.assertEqual(run.call_args_list[4].args, ("guard", "--stop"))
+                    self.assertEqual(run.call_args_list[5].args, ("all", "--stop"))
                     self.assertEqual(request.call_count, 2)
                     self.assertTrue(
                         request.call_args_list[0].args[0].endswith("/v1/models")

@@ -95,7 +95,8 @@ terminal when creating the installation directory or installing system packages.
 If the Docker prerequisite check fails, run `docker info` as the same user to
 see whether the daemon is stopped or access is denied. Docker group membership
 grants root-equivalent privileges; do not run the installer as root.
-LiteLLM listener management also requires a working systemd user manager.
+Startup and LiteLLM stop require a working systemd user manager to verify and
+stop any recognized legacy listener safely.
 
 The installer does not install native LiteLLM or Prisma. It installs PyYAML
 if needed, using the system package manager or a hash-verified pip requirement.
@@ -157,7 +158,10 @@ Before logging or prompting, setup validates the stored `INSTALL_ROOT`.
 It must resolve to the located installation root.
 `MODEL_ROOT` must be absolute, must not contain `:`, and must not resolve to `/`.
 Invalid values stop setup with an error.
-Enter a valid LiteLLM bind IP explicitly, even when reconfiguring.
+Enter a valid Caddy bind IP explicitly, even when reconfiguring. Choose HTTPS,
+HTTP, or both and override either listener port if needed. The wizard displays
+both URLs and identifies which are enabled. HTTP sends credentials and requests
+in plaintext; restrict access to trusted networks.
 The wizard rejects native or backend TCP configuration. Newly initialized
 configuration files are private (mode `0600`).
 It suggests existing settings that you can accept or override, lets you keep or
@@ -198,11 +202,11 @@ nano /opt/hls_llm_stack/config/config.yaml
 ```
 
 - `env` — Keep `INSTALL_ROOT` consistent with the installed location. Set
-  `MODEL_ROOT`, choose reviewed `LITELLM_DOCKER_IMAGE` and
+  `MODEL_ROOT`, choose reviewed `CADDY_DOCKER_IMAGE`, `LITELLM_DOCKER_IMAGE` and
   `VLLM_DOCKER_IMAGE` values compatible with your
-  NVIDIA driver, and set `LITELLM_BIND_HOST` to `127.0.0.1` or your trusted
+  NVIDIA driver, and set `CADDY_BIND_HOST` to `127.0.0.1` or your trusted
   LAN IP. vLLM backends use Unix sockets rather than published ports.
-  The LiteLLM host listener relies on UFW. See the [network architecture and
+  Caddy uses host networking; restrict and verify firewall access. See the [network architecture and
   security isolation guidance](SECURITY.md#network-architecture--security-isolation).
 - **Before starting services, replace both `sk-change-me` placeholders with
   strong, randomly generated secrets.** The wizard allows blank or matching

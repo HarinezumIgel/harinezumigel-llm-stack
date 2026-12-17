@@ -19,7 +19,7 @@ title: Home
 [![Built with PyYAML](https://img.shields.io/badge/Built%20with-PyYAML-2C8EBB)](https://github.com/yaml/pyyaml)
 
 Manage [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
-The [LiteLLM](https://github.com/BerriAI/litellm) proxy also runs in a container.
+The [LiteLLM](https://github.com/BerriAI/litellm) proxy and a [Caddy](https://caddyserver.com/) ingress also run in containers.
 Select models or groups, check configuration, monitor startup, and inspect logs.
 Setup also installs [test_configured_models.py](#test_configured_modelspy) for
 sequential API smoke tests through LiteLLM.
@@ -123,14 +123,14 @@ enabling the required `trust_remote_code` setting.
 ## Use case: experiment with RAG encoders and rerankers
 
 The example defines two RAG groups: `rag` uses Qwen2.5-14B and BGE; `rag_old`
-uses Mistral, Snowflake, and mMARCO. Both include Guard, Judge, and LiteLLM.
-`code_assistence` selects Qwen4 (`coder`) and LiteLLM.
+uses Mistral, Snowflake, and mMARCO. Both include Guard, Judge, Caddy, and LiteLLM.
+`code_assistence` selects Qwen4 (`coder`), Caddy, and LiteLLM.
 
 ```yaml
 model_groups:
-  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
-  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
-  code_assistence: [coder, litellm]
+  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, caddy, litellm]
+  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, caddy, litellm]
+  code_assistence: [coder, caddy, litellm]
 ```
 
 `--start` creates missing containers and reuses existing ones; stopping does not
@@ -145,13 +145,14 @@ harinezumigel-llm-stack --group rag --stop &&
 
 ```text
 Client
-  -> host ingress listener (filtered by UFW)
-    -> LiteLLM proxy container (network none, Unix socket)
-    -> vLLM containers (network none, per-model Unix sockets)
-      -> NVIDIA GPU and model files mounted from /opt/models
+  -> UFW (host firewall; must allow only trusted clients)
+    -> Caddy container (host network; HTTPS by default, HTTP optional)
+      -> LiteLLM container (network none, Unix socket)
+        -> vLLM containers (network none, per-model Unix sockets)
+          -> NVIDIA GPU and model files mounted from /opt/models
 ```
 
-The CLI manages services and proxy socket routing. The client
+The CLI manages Caddy, LiteLLM, and vLLM containers and their Unix sockets. The client
 coordinates any guard/inference/judge pipeline. See the
 [security guide](https://github.com/HarinezumIgel/harinezumigel-llm-stack/blob/main/SECURITY.md)
 before exposing services.
@@ -193,7 +194,7 @@ Run the installed command from any directory. Active configuration is under
 `$INSTALL_ROOT/config/`, not the checkout. No shell export of `INSTALL_ROOT`
 is needed; its loaded value must match the launcher's installation location.
 `MODEL_ROOT` must be absolute and must not resolve to `/`.
-LiteLLM's future bind IP must be entered explicitly.
+The Caddy bind IP (`CADDY_BIND_HOST`) must be entered explicitly.
 `setup.py` remains checkout-only. To change settings without reinstalling, run
 the wizard from the repository root:
 
@@ -320,6 +321,7 @@ technologies, and the people behind them:
 - [vLLM](https://github.com/vllm-project/vllm) for model serving and inference.
 - [LiteLLM](https://github.com/BerriAI/litellm) for the OpenAI-compatible proxy
   and model routing.
+- [Caddy](https://caddyserver.com/) for HTTP(S) ingress and internal TLS.
 - [NVIDIA](https://www.nvidia.com/) for GPU computing, the
   [NGC vLLM images](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/vllm),
   and [NVIDIA Container Toolkit](https://github.com/NVIDIA/nvidia-container-toolkit)
@@ -340,5 +342,5 @@ Provided as is, without warranty. Read the
 and validate before production use. This project is not affiliated with
 LLMStack (llmstack.ai / Promptly).
 
-LiteLLM exposes an admin UI at `/ui`; do not assume API authentication hides it.
-Restrict network access or block that route at a reverse proxy.
+LiteLLM exposes an admin UI at `/ui`; Caddy blocks it by default
+(`CADDY_ALLOW_UI=true` enables it). Restrict network access to trusted clients.

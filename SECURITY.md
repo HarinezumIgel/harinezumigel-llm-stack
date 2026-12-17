@@ -12,33 +12,96 @@ container receives only its own socket directory; the parent socket directory
 is private to the launcher user. This does not isolate a model from data in
 its other mounts or from processes running as that user.
 
-LiteLLM uses Docker's `none` network and its socket callback. A host listener
-forwards to its Unix socket, with no Docker-published port. It relies on UFW:
-if UFW is disabled or its rules are absent, the listener may be reachable.
-UFW filtering and restart/reload behavior have not been verified. Existing port-based
-containers are not stopped or migrated automatically; inspect and stop them
-explicitly when appropriate.
-The listener forwards raw TCP without TLS and does not preserve the client's
-source IP for LiteLLM. Do not rely on LiteLLM-side client-IP controls.
+LiteLLM uses Docker's `none` network and its socket callback. Caddy runs in a
+separate Docker container with **host networking** and no published ports,
+and forwards requests to LiteLLM over its Unix socket. Host networking reduces
+network isolation: Caddy can reach host loopback services and external networks.
+Firewall rules must restrict access to its host listeners. UFW filtering and
+restart/reload behavior have not been verified; test the actual rules and do
+not assume Docker or the launcher enforces them.
 
-Isolated tests using the LiteLLM proxy and socket callback reached stand-in
-backends through separate Unix sockets for chat, embeddings, streamed tool
-calls, and reranking. A loopback-only test also forwarded a request through
-the host ingress and LiteLLM to a socket backend. These tests do not validate
-real models, production configuration, resource management, or UFW filtering.
+Caddy runs as the invoking non-root user with a read-only root filesystem,
+all capabilities dropped and `no-new-privileges`. Its socket and Caddyfile
+mounts are read-only; its persistent CA data mount is writable and private.
+A read-only socket directory does not prevent Caddy sending requests to LiteLLM.
+These controls reduce exposure, not the consequences of a Caddy compromise.
+Existing port-based containers are not migrated automatically.
 
-Bind `LITELLM_BIND_HOST` carefully, use a
+On each Caddy and LiteLLM start, the launcher displays the fixed container
+security baseline. It compares reusable containers with the required image
+and local image ID, command, user, network and IPC modes, capabilities,
+security options, mounts, tmpfs, PID limit, log settings, restart policy and
+other isolation settings. It also checks the effective environment without
+printing secret values. A mismatch is reported and blocks reuse; an explicit
+`--start --recreate` replaces the verified managed container. Inspection
+checks Docker's stored configuration, not the runtime's effective behavior.
+
+The default `https` mode uses Caddy's internal CA. Clients must explicitly
+trust its root certificate and use the configured IP in their URL. The CA's
+private key must remain secret. `http` and `both` are explicit choices; HTTP
+transmits API keys and requests without encryption. In `both` mode HTTP is
+not redirected to HTTPS. Caddy replaces incoming forwarding headers, but do
+not rely on LiteLLM-side client-IP controls without independently testing them.
+The unauthenticated `/__hls_ingress_ready` endpoint exposes only a fixed
+readiness response.
+
+### Request path
+
+```text
+  LAN client
+      |  HTTPS (default) or explicitly enabled HTTP
+      v
+  +------------------------------------------------------------+
+  | UFW (host firewall; must allow only trusted clients)       |
+  +------------------------------------------------------------+
+      |
+      v
+  +-----------------------------+   Docker, host network, no published ports
+  | Caddy                       |   CADDY_BIND_HOST, ports
+  |                             |   CADDY_HTTP_PORT / CADDY_HTTPS_PORT
+  | HTTP(S) -> Unix socket      |   HTTP only when explicitly selected
+  +-----------------------------+
+      |  Unix socket  $INSTALL_ROOT/sockets/proxy/model.sock
+      v
+  +-----------------------------+   Docker, network "none",
+  | LiteLLM container           |   no published ports
+  | hls_litellm_socket callback |   master key required
+  +-----------------------------+
+      |  one Unix socket per model  $INSTALL_ROOT/sockets/m-<hash>/model.sock
+      +-------------------+-------------------+
+      v                   v                   v
+  +-----------+       +-----------+       +-----------+  Docker, network "none",
+  | vLLM      |       | vLLM      |       | vLLM      |  private IPC, own socket
+  | model A   |       | model B   |       | model C   |  directory only
+  +-----------+       +-----------+       +-----------+
+
+  Launcher (harinezumigel-llm-stack, runs as your user): reads config/env and
+  config/config.yaml; creates the containers and sockets.
+```
+
+Only Caddy has host network access; LiteLLM and vLLM use Docker network `none`.
+
+Socket permissions are verified on every startup health check (and when waiting
+for LiteLLM): the socket directory must be owned by the launcher user with mode
+`0700`, the per-socket directory must be mode `0777` and owned by that user, and
+the socket must be a real socket (not a symlink) owned by that user. The
+launcher tightens the socket itself to `0600`. Any deviation aborts startup.
+
+Bind `CADDY_BIND_HOST` carefully, use a
 strong `LITELLM_MASTER_KEY`, and restrict access to trusted clients.
 
 ### LiteLLM admin UI
 
-LiteLLM serves an admin UI at `/ui`. Do not assume API authentication hides or
-protects that route. Restrict network access to trusted clients or block the
-route at a reverse proxy, and verify the resulting access controls.
+LiteLLM serves an admin UI at `/ui`. Caddy blocks `/ui` and `/ui/*` by
+default; `CADDY_ALLOW_UI=true` explicitly enables them. Restrict network
+access to trusted clients and verify the resulting access controls.
 
 ### Firewall Rules (`ufw`)
 
-The following UFW examples apply to a host process. They do **not** establish
+The following UFW examples apply to a host-network listener and use port 4443,
+the default `CADDY_HTTPS_PORT` (`CADDY_INGRESS_MODE=https`). Adjust the port to
+your configured `CADDY_HTTPS_PORT` or `CADDY_HTTP_PORT`, and open only the
+listeners your mode enables. They do **not** establish
 adequate protection for a Docker-published proxy port.
 
 #### Standard UFW Setup
@@ -46,19 +109,19 @@ adequate protection for a Docker-published proxy port.
 * **Allow access from a specific LAN IP (Recommended):**
   Restrict proxy access exclusively to trusted machines (e.g., your workstation at `192.168.100.10`):
   ```bash
-  sudo ufw allow from 192.168.100.10 to any port 4000 proto tcp comment 'Allow LiteLLM from Dev Workstation'
+  sudo ufw allow from 192.168.100.10 to any port 4443 proto tcp comment 'Allow Caddy HTTPS from Dev Workstation'
   ```
 
 * **Allow access from an entire LAN subnet:**
   ```bash
-  sudo ufw allow from 192.168.100.0/24 to any port 4000 proto tcp comment 'Allow LiteLLM from LAN'
+  sudo ufw allow from 192.168.100.0/24 to any port 4443 proto tcp comment 'Allow Caddy HTTPS from LAN'
   ```
 
 * **Allow access from anywhere (Use with caution):**
 
   If this option is choosen, protect LiteLLM by a strong `LITELLM_MASTER_KEY` or additional authentication layers:
   ```bash
-  sudo ufw allow 4000/tcp comment 'Allow public LiteLLM access'
+  sudo ufw allow 4443/tcp comment 'Allow public Caddy HTTPS access'
   ```
 
 #### Critical Security Note on Docker & UFW

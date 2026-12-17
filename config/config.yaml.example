@@ -25,6 +25,7 @@ model_groups:
     - judge
     - bge-m3
     - bge-reranker-v2-m3
+    - caddy
     - litellm
   rag_old:
     - inference_old
@@ -32,9 +33,14 @@ model_groups:
     - judge
     - mmarco-reranker
     - snowflake-embedder
+    - caddy
     - litellm
   code_assistence:
     - coder
+    - caddy
+    - litellm
+  caddy_litellm:
+    - caddy
     - litellm
 
 model_list:

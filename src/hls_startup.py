@@ -15,10 +15,12 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from hls_terminal import terminal_print as print, terminal_style
+from hls_unix_sockets import secure_model_socket
 
 
 class StartupError(RuntimeError):
@@ -51,6 +53,7 @@ class StartupJob:
     secrets: tuple[str, ...]
     monitor: bool = True
     mode: str = "inference"
+    readiness_in_launch: bool = False
 
 
 def startup_category(mode: str) -> str:
@@ -164,6 +167,8 @@ def run_startup(
             result = results_by_name[job.name]
             if job.backend is not None and job.backend.socket_path is not None:
                 endpoint = f"socket={job.backend.socket_path}"
+            elif job.readiness_in_launch:
+                endpoint = "launch checks passed" if result == "started" else ""
             else:
                 endpoint = (
                     f"port={job.port}"
@@ -221,6 +226,11 @@ def health_ready(url: str, timeout: float = 2.0) -> bool:
 
 def unix_health_ready(path: str, timeout: float = 2.0) -> bool:
     """Probe a backend's health endpoint through its Unix socket."""
+    try:
+        if not secure_model_socket(Path(path)):
+            return False
+    except (OSError, ValueError) as exc:
+        raise StartupError(f"Unsafe Unix socket {path}: {exc}") from exc
     connection = http.client.HTTPConnection("localhost", timeout=timeout)
     try:
         connection.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

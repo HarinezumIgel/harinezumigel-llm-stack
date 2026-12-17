@@ -60,6 +60,7 @@ class TestSetup(unittest.TestCase):
         answers: list[str],
         secrets: list[str] | None = None,
         image_presence: Callable[[str], tuple[bool | None, str | None]] | None = None,
+        ingress_answers: list[str] | None = None,
     ) -> str:
         output = io.StringIO()
         if image_presence is None:
@@ -69,10 +70,13 @@ class TestSetup(unittest.TestCase):
 
             image_presence = _missing_image
         remaining = iter(answers)
+        ingress = iter(ingress_answers or [])
 
         def _answer(prompt: str) -> str:
+            if "Caddy ingress mode" in prompt or "Caddy HTTPS port" in prompt:
+                return next(ingress, "")
             answer = next(remaining)
-            if "LiteLLM bind host" in prompt and not answer:
+            if "Caddy bind host" in prompt and not answer:
                 return "127.0.0.1"
             return answer
 
@@ -93,7 +97,8 @@ class TestSetup(unittest.TestCase):
             if line and not line.startswith("#") and "=" in line
         }
         self.assertEqual(
-            {name for name in variables if name.endswith("_PORT")}, {"LITELLM_PORT"}
+            {name for name in variables if name.endswith("_PORT")},
+            {"CADDY_HTTP_PORT", "CADDY_HTTPS_PORT"},
         )
         self.assertFalse(any(name.endswith("_API_BASE") for name in variables))
         models = yaml.safe_load(self.yaml.read_text(encoding="utf-8"))["model_list"]
@@ -109,7 +114,7 @@ class TestSetup(unittest.TestCase):
 
         def answer(prompt: str) -> str:
             prompts.append(prompt)
-            return "127.0.0.1" if "LiteLLM bind host" in prompt else ""
+            return "127.0.0.1" if "Caddy bind host" in prompt else ""
 
         with (
             patch("builtins.input", side_effect=answer),
@@ -310,7 +315,7 @@ class TestSetup(unittest.TestCase):
         old_yaml = self.yaml.read_bytes()
         output = self.run_wizard([""] * 12)
         values = setup._read_environment(self.env.read_text(encoding="utf-8"))
-        self.assertEqual(values["LITELLM_BIND_HOST"], "127.0.0.1")
+        self.assertEqual(values["CADDY_BIND_HOST"], "127.0.0.1")
         self.assertNotEqual(values["LITELLM_MASTER_KEY"], "sk-change-me")
         self.assertNotEqual(values["LITELLM_MASTER_KEY"], values["LOCAL_VLLM_API_KEY"])
         self.assertEqual(self.yaml.read_bytes(), old_yaml)
@@ -327,7 +332,7 @@ class TestSetup(unittest.TestCase):
         self.assertIn("Model root: /opt/models", output)
         self.assertIn("shared image used by all defined models", output)
         self.assertIn("overridden by model_info.docker_image", output)
-        self.assertIn("LiteLLM host ingress relies on UFW", output)
+        self.assertIn("Caddy uses host networking", output)
         self.assertIn("harinezumigel-llm-stack --check-config", output)
         self.assertNotIn("Restart LiteLLM to apply env changes.", output)
         backups = list((self.root / "old_configs").glob("env_*.bak"))
@@ -388,18 +393,18 @@ class TestSetup(unittest.TestCase):
         host_prompts = [
             item.args[0]
             for item in prompt.call_args_list
-            if "LiteLLM bind host" in item.args[0]
+            if "Caddy bind host" in item.args[0]
         ]
         self.assertEqual(len(host_prompts), 4)
         self.assertTrue(all("[" not in item for item in host_prompts))
         self.assertEqual(output.getvalue().count("Invalid value;"), 3)
         values = setup._read_environment(self.env.read_text())
-        self.assertEqual(values["LITELLM_BIND_HOST"], "192.0.2.5")
+        self.assertEqual(values["CADDY_BIND_HOST"], "192.0.2.5")
 
     def test_existing_bind_host_is_not_used_when_entry_is_blank(self) -> None:
         self.env.write_text(
             setup._update_environment(
-                self.env.read_text(), {"LITELLM_BIND_HOST": "192.0.2.7"}
+                self.env.read_text(), {"CADDY_BIND_HOST": "192.0.2.7"}
             )
         )
         output = io.StringIO()
@@ -414,7 +419,76 @@ class TestSetup(unittest.TestCase):
             setup.run_setup(self.root)
         self.assertIn("Invalid value;", output.getvalue())
         values = setup._read_environment(self.env.read_text())
-        self.assertEqual(values["LITELLM_BIND_HOST"], "2001:db8::1")
+        self.assertEqual(values["CADDY_BIND_HOST"], "2001:db8::1")
+
+    def test_setup_configures_each_ingress_mode_and_both_ports(self) -> None:
+        original_env = self.env.read_text()
+        for mode, host, http_enabled, https_enabled in (
+            ("https", "2001:db8::1", False, True),
+            ("both", "192.0.2.5", True, True),
+            ("http", "0.0.0.0", True, False),
+        ):
+            with self.subTest(mode=mode):
+                self.env.write_text(original_env)
+                output = self.run_wizard(
+                    ["", host, "8080"] + [""] * 12,
+                    ingress_answers=[mode, "8443"],
+                )
+                values = setup._read_environment(self.env.read_text())
+                self.assertEqual(values["CADDY_INGRESS_MODE"], mode)
+                self.assertEqual(values["CADDY_HTTP_PORT"], "8080")
+                self.assertEqual(values["CADDY_HTTPS_PORT"], "8443")
+                url_host = {"2001:db8::1": "[2001:db8::1]", "0.0.0.0": "<host-ip>"}.get(host, host)
+                self.assertIn(
+                    f"HTTP URL: http://{url_host}:8080/v1 ({'enabled' if http_enabled else 'disabled'})",
+                    output,
+                )
+                self.assertIn(
+                    f"HTTPS URL: https://{url_host}:8443/v1 ({'enabled' if https_enabled else 'disabled'})",
+                    output,
+                )
+                self.assertEqual("HTTP sends API keys and requests without encryption" in output, http_enabled)
+                self.assertIn("Recreate Caddy to apply ingress changes", output)
+
+    def test_setup_reprompts_for_invalid_ingress_and_conflicting_ports(self) -> None:
+        output = self.run_wizard(
+            ["", "192.0.2.5", "80", "8080"] + [""] * 12,
+            ingress_answers=["invalid", "both", "8080", "99999", "8443"],
+        )
+        self.assertEqual(output.count("Invalid value;"), 4)
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["CADDY_INGRESS_MODE"], "both")
+        self.assertEqual(values["CADDY_HTTP_PORT"], "8080")
+        self.assertEqual(values["CADDY_HTTPS_PORT"], "8443")
+
+    def test_setup_retains_existing_ingress_choices_by_default(self) -> None:
+        self.env.write_text(setup._update_environment(self.env.read_text(), {
+            "CADDY_BIND_HOST": "127.0.0.1",
+            "CADDY_INGRESS_MODE": "both",
+            "CADDY_HTTP_PORT": "8080",
+            "CADDY_HTTPS_PORT": "8443",
+        }))
+        output = self.run_wizard([""] * 12)
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["CADDY_INGRESS_MODE"], "both")
+        self.assertEqual(values["CADDY_HTTP_PORT"], "8080")
+        self.assertEqual(values["CADDY_HTTPS_PORT"], "8443")
+        self.assertIn("HTTP URL: http://127.0.0.1:8080/v1 (enabled)", output)
+        self.assertIn("HTTPS URL: https://127.0.0.1:8443/v1 (enabled)", output)
+
+    def test_setup_requires_specific_host_for_https(self) -> None:
+        output = io.StringIO()
+        answers = iter(["", "0.0.0.0", "", "both", "0.0.0.0", "192.0.2.5", ""] + [""] * 12)
+        with (
+            patch("builtins.input", side_effect=lambda _prompt: next(answers)),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        self.assertIn("HTTPS requires a specific bind IP", output.getvalue())
+        values = setup._read_environment(self.env.read_text())
+        self.assertEqual(values["CADDY_BIND_HOST"], "192.0.2.5")
+        self.assertEqual(values["CADDY_INGRESS_MODE"], "both")
 
     def test_image_prompt_shows_pull_commands_for_suggested_and_selected_images(
         self,
@@ -583,7 +657,7 @@ class TestSetup(unittest.TestCase):
         text = setup._update_environment(
             text,
             {
-                "LITELLM_BIND_HOST": "127.0.0.1",
+                "CADDY_BIND_HOST": "127.0.0.1",
                 "LITELLM_MASTER_KEY": "sk-existing-master",
                 "LOCAL_VLLM_API_KEY": "sk-existing-backend",
             },
@@ -1613,10 +1687,48 @@ class TestInstaller(unittest.TestCase):
         )
         self.installer.install_launcher()
         self.assertFalse((self.install / "src/setup.py").exists())
-        self.assertEqual(
-            (self.install / "src/hls_unix_sockets.py").read_bytes(),
-            (PROJECT / "src/hls_unix_sockets.py").read_bytes(),
+        for module in setup.RUNTIME_MODULES:
+            with self.subTest(module=module):
+                self.assertEqual(
+                    (self.install / "src" / module).read_bytes(),
+                    (PROJECT / "src" / module).read_bytes(),
+                )
+
+    def test_installed_launcher_loads_modular_runtime_for_help(self) -> None:
+        self.installer.install_launcher()
+        config = self.install / "config"
+        config.mkdir()
+        (config / "env").write_text(
+            "\n".join(
+                (
+                    f"INSTALL_ROOT={self.install}",
+                    "MODEL_ROOT=/models",
+                    "CADDY_BIND_HOST=127.0.0.1",
+                    "CADDY_HTTP_PORT=4000",
+                    "VLLM_DOCKER_IMAGE=vllm/vllm-openai:latest",
+                    "VLLM_MODEL_VOLUME=/models:/models:ro",
+                    "VLLM_CACHE_VOLUME=/cache:/cache",
+                    "LITELLM_DOCKER_IMAGE=litellm:latest",
+                )
+            )
+            + "\n",
+            encoding="utf-8",
         )
+        (config / "config.yaml").write_text("model_list: []\n", encoding="utf-8")
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(self.install / "src" / "harinezumigel-llm-stack.py"),
+                "--help",
+            ],
+            env={**os.environ, "NO_COLOR": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CLI options:", result.stdout)
+        self.assertIn("--start", result.stdout)
 
     def test_unrelated_directory_at_launcher_path_is_not_removed(self) -> None:
         link = self.home / ".local/bin/harinezumigel-llm-stack"
@@ -1666,34 +1778,71 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), self.install / "src/test_configured_models.py")
 
-    def test_local_helper_copies_then_fixes_installed_files(self) -> None:
+    def _local_helper_fixture(self) -> tuple[Path, Path, str, str]:
         self.installer.write_install_format()
         config = self.install / "config"
         config.mkdir()
         env = config / "env"
         model_config = config / "config.yaml"
-        env.write_text("previous environment\n")
-        model_config.write_text("model_list: []\n")
+        original_env = setup._update_environment(
+            (PROJECT / "config" / "env.example").read_text(),
+            {
+                "INSTALL_ROOT": str(self.install),
+                "LITELLM_MASTER_KEY": "private-proxy-key",
+                "LOCAL_VLLM_API_KEY": "private-backend-key",
+            },
+        )
+        original_env = "\n".join(
+            line for line in original_env.splitlines()
+            if not line.startswith("CADDY_")
+        ) + "\nLITELLM_BIND_HOST=192.0.2.10\nLITELLM_PORT=4001\n"
+        original_models = (PROJECT / "config" / "config.yaml.example").read_text()
+        original_models = original_models.replace(
+            "  caddy_litellm:\n    - caddy\n    - litellm\n", ""
+        ).replace("    - caddy\n    - litellm\n", "    - litellm\n")
+        env.write_text(original_env)
+        env.chmod(0o600)
+        model_config.write_text(original_models)
+        return env, model_config, original_env, original_models
+
+    def test_local_helper_preserves_and_migrates_installed_files(self) -> None:
+        env, model_config, original_env, original_models = self._local_helper_fixture()
         venv = self.install / "venv"
         venv.mkdir()
         marker = venv / "keep"
         marker.write_text("existing environment")
-        with redirect_stdout(io.StringIO()):
-            fix_settings.copy_deployment(PROJECT, self.install)
-            with patch.dict(
-                fix_settings.SETTINGS, {"LOCAL_VLLM_API_KEY": "test-key"}, clear=True
-            ):
-                fix_settings.fix_settings(env)
-            fix_settings.enable_qwen4_remote_code(model_config)
+        ca = self.install / "ingress" / "data" / "root.crt"
+        ca.parent.mkdir(parents=True)
+        ca.write_text("keep certificate")
+        output = io.StringIO()
+        with patch.object(fix_settings, "_install_root", return_value=self.install), redirect_stdout(output):
+            fix_settings.main()
         backups = list((self.install / "old_configs").glob("*.bak"))
-        self.assertIn("previous environment\n", [p.read_text() for p in backups])
-        self.assertIn("model_list: []\n", [p.read_text() for p in backups])
+        self.assertIn(original_env, [p.read_text() for p in backups])
+        self.assertIn(original_models, [p.read_text() for p in backups])
         self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in backups))
-        self.assertIn("LOCAL_VLLM_API_KEY=test-key", env.read_text())
-        self.assertIn(f"INSTALL_ROOT={self.install}", env.read_text())
-        models = yaml.safe_load(model_config.read_text())["model_list"]
-        qwen4 = next(model for model in models if model["model_name"] == QWEN4)
-        self.assertTrue(qwen4["model_info"]["trust_remote_code"])
+        values = fix_settings._environment_values(env.read_text())
+        self.assertEqual(values["LITELLM_MASTER_KEY"], "private-proxy-key")
+        self.assertEqual(values["LOCAL_VLLM_API_KEY"], "private-backend-key")
+        self.assertEqual(values["CADDY_BIND_HOST"], "192.0.2.10")
+        self.assertEqual(values["CADDY_HTTP_PORT"], "4001")
+        self.assertEqual(values["CADDY_HTTPS_PORT"], "4443")
+        self.assertEqual(values["CADDY_INGRESS_MODE"], "https")
+        self.assertNotIn("LITELLM_BIND_HOST", values)
+        self.assertNotIn("LITELLM_PORT", values)
+        expected = yaml.safe_load(original_models)
+        qwen4 = next(model for model in expected["model_list"] if model["model_name"] == QWEN4)
+        qwen4["model_info"]["trust_remote_code"] = True
+        for members in expected["model_groups"].values():
+            if "litellm" in members and "caddy" not in members:
+                members.insert(members.index("litellm"), "caddy")
+        expected["model_groups"]["caddy_litellm"] = ["caddy", "litellm"]
+        self.assertEqual(yaml.safe_load(model_config.read_text()), expected)
+        self.assertNotIn("private-proxy-key", output.getvalue())
+        self.assertNotIn("private-backend-key", output.getvalue())
+        self.assertIn("checkpoint-provided code", output.getvalue())
+        self.assertIn("Updated explicit service groups", output.getvalue())
+        self.assertIn("host firewall", output.getvalue())
         launcher = self.install / "src/harinezumigel-llm-stack.py"
         self.assertEqual(
             launcher.read_bytes(), (PROJECT / "src" / launcher.name).read_bytes()
@@ -1705,26 +1854,86 @@ class TestInstaller(unittest.TestCase):
         )
         self.assertTrue(os.access(checker, os.X_OK))
         self.assertFalse((self.install / "src/fix_settings.py").exists())
-        self.assertTrue((config / "installer-pyyaml-requirements.txt").is_file())
+        self.assertTrue((env.parent / "installer-pyyaml-requirements.txt").is_file())
         self.assertEqual(env.stat().st_mode & 0o077, 0)
         self.assertEqual(marker.read_text(), "existing environment")
+        self.assertEqual(ca.read_text(), "keep certificate")
+        self.assertEqual(fix_settings._updated_environment(env.read_text(), self.install), env.read_text())
 
-    def test_local_helper_warns_about_reset_and_socket_limitations(self) -> None:
-        output = io.StringIO()
-        with (
-            patch.object(fix_settings, "_install_root", return_value=self.install),
-            patch.object(fix_settings, "copy_deployment") as copy,
-            patch.object(fix_settings, "fix_settings") as update,
-            patch.object(fix_settings, "enable_qwen4_remote_code") as enable,
-            redirect_stdout(output),
+    def test_local_helper_rejects_ambiguous_or_unsafe_ingress_before_writes(self) -> None:
+        env, model_config, original_env, original_models = self._local_helper_fixture()
+        for invalid, message in (
+            (original_env.replace("192.0.2.10", "0.0.0.0"), "specific CADDY_BIND_HOST"),
+            (original_env + "CADDY_BIND_HOST=192.0.2.11\n", "conflicts"),
+            (original_env + "OTHER=${LITELLM_PORT}\n", "references a legacy"),
+            (original_env + "LITELLM_PORT=4002\n", "Duplicate"),
         ):
+            with self.subTest(message=message):
+                env.write_text(invalid)
+                with patch.object(fix_settings, "_install_root", return_value=self.install):
+                    with self.assertRaisesRegex(ValueError, message):
+                        fix_settings.main()
+                self.assertEqual(env.read_text(), invalid)
+                self.assertEqual(model_config.read_text(), original_models)
+                self.assertFalse((self.install / "src").exists())
+
+    def test_local_helper_preserves_explicit_ingress_mode_and_ports(self) -> None:
+        _, _, original_env, _ = self._local_helper_fixture()
+        text = original_env + (
+            "CADDY_INGRESS_MODE=both\n"
+            "CADDY_HTTPS_PORT=9443\n"
+        )
+        values = fix_settings._environment_values(
+            fix_settings._updated_environment(text, self.install)
+        )
+        self.assertEqual(values["CADDY_INGRESS_MODE"], "both")
+        self.assertEqual(values["CADDY_HTTP_PORT"], "4001")
+        self.assertEqual(values["CADDY_HTTPS_PORT"], "9443")
+
+    def test_local_helper_reports_enabled_security_risks_without_keys(self) -> None:
+        env, model_config, original_env, original_models = self._local_helper_fixture()
+        env.write_text(original_env + "CADDY_INGRESS_MODE=both\nCADDY_ALLOW_UI=true\n")
+        env.chmod(0o644)
+        model_config.write_text(original_models.replace(
+            "      trust_remote_code: false", "      trust_remote_code: true"
+        ))
+        output = io.StringIO()
+        with patch.object(fix_settings, "_install_root", return_value=self.install), redirect_stdout(output):
             fix_settings.main()
-        copy.assert_called_once_with(PROJECT, self.install)
-        update.assert_called_once_with(self.install / "config" / "env")
-        enable.assert_called_once_with(self.install / "config" / "config.yaml")
-        self.assertIn("resets configured API keys", output.getvalue())
-        self.assertIn("LiteLLM host ingress relies on UFW", output.getvalue())
-        self.assertIn("LiteLLM host ingress relies on UFW", output.getvalue())
+        self.assertIn("HTTP ingress transmits API credentials without encryption", output.getvalue())
+        self.assertIn("LiteLLM UI is exposed", output.getvalue())
+        self.assertIn("checkpoint-provided code", output.getvalue())
+        self.assertIn("authorities/local/root.crt", output.getvalue())
+        self.assertIn("accessible by other users", output.getvalue())
+        self.assertNotIn("private-proxy-key", output.getvalue())
+        self.assertNotIn("private-backend-key", output.getvalue())
+
+    def test_local_helper_rejects_conflicting_service_group(self) -> None:
+        env, model_config, original_env, original_models = self._local_helper_fixture()
+        model_config.write_text(original_models.replace(
+            "model_groups:\n", "model_groups:\n  caddy_litellm:\n    - custom\n"
+        ))
+        with patch.object(fix_settings, "_install_root", return_value=self.install):
+            with self.assertRaisesRegex(ValueError, "caddy_litellm group conflicts"):
+                fix_settings.main()
+        self.assertEqual(env.read_text(), original_env)
+        self.assertFalse((self.install / "src").exists())
+
+    def test_local_helper_preserves_custom_groups_and_migrates_proxy_aliases(self) -> None:
+        original = (
+            "model_groups:\n"
+            "  custom:\n    - model\n"
+            "  old_proxy:\n    - llm-lite  # keep comment\n"
+            "model_list: []\n"
+        )
+        updated, changed = fix_settings._updated_groups(original, self.install / "config.yaml")
+        groups = yaml.safe_load(updated)["model_groups"]
+        self.assertEqual(groups["custom"], ["model"])
+        self.assertEqual(groups["old_proxy"], ["caddy", "llm-lite"])
+        self.assertEqual(groups["caddy_litellm"], ["caddy", "litellm"])
+        self.assertIn("- llm-lite  # keep comment", updated)
+        self.assertEqual(changed, ["old_proxy", "caddy_litellm"])
+        self.assertEqual(fix_settings._updated_groups(updated, self.install / "config.yaml"), (updated, []))
 
     def test_local_helper_makes_copied_commands_executable(self) -> None:
         self.installer.write_install_format()
@@ -1753,18 +1962,15 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(setup_source.read_text(), "checkout only\n")
 
     def test_local_helper_backup_failure_prevents_copying(self) -> None:
-        self.installer.write_install_format()
-        config = self.install / "config"
-        config.mkdir()
-        env = config / "env"
-        env.write_text("keep original")
-        with patch(
-            "fix_settings.tempfile.NamedTemporaryFile",
-            side_effect=OSError("backup failed"),
+        env, model_config, original_env, original_models = self._local_helper_fixture()
+        with (
+            patch.object(fix_settings, "_install_root", return_value=self.install),
+            patch("fix_settings.tempfile.NamedTemporaryFile", side_effect=OSError("backup failed")),
+            self.assertRaisesRegex(OSError, "backup failed"),
         ):
-            with self.assertRaisesRegex(OSError, "backup failed"):
-                fix_settings.copy_deployment(PROJECT, self.install)
-        self.assertEqual(env.read_text(), "keep original")
+            fix_settings.main()
+        self.assertEqual(env.read_text(), original_env)
+        self.assertEqual(model_config.read_text(), original_models)
         self.assertFalse((self.install / "src").exists())
 
     def test_local_helper_refuses_symlinked_destination(self) -> None:

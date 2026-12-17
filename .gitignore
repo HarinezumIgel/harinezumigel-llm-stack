@@ -58,6 +58,9 @@ htmlcov/
 # Continue
 .continue
 
+# VS Code
+.vscode
+
 # Deployment
 push-to-github.sh
 deploy.py

@@ -59,13 +59,11 @@ def _open_trusted_directory(path: Path) -> int:
             os.close(directory)
 
 
-def prepare_model_socket(socket_path: Path) -> None:
-    """Create private socket directories and remove only an inactive socket."""
+def _prepare_socket_directory(socket_path: Path) -> int:
     root = socket_path.parent.parent
     parent = _open_trusted_directory(root.parent)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        # Containers lack DAC override; the private parent protects this writable mount.
         for component, mode in ((root.name, 0o700), (socket_path.parent.name, 0o777)):
             created = False
             try:
@@ -83,6 +81,23 @@ def prepare_model_socket(socket_path: Path) -> None:
                 raise ValueError(
                     f"Socket directory must be owned by this user and mode {mode:04o}: {component}"
                 )
+        result = parent
+        parent = -1
+        return result
+    finally:
+        if parent >= 0:
+            os.close(parent)
+
+
+def prepare_socket_directory(socket_path: Path) -> None:
+    """Prepare a socket's directories without disturbing an active socket."""
+    os.close(_prepare_socket_directory(socket_path))
+
+
+def prepare_model_socket(socket_path: Path) -> None:
+    """Create private socket directories and remove only an inactive socket."""
+    parent = _prepare_socket_directory(socket_path)
+    try:
         try:
             info = os.stat(socket_path.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
@@ -99,3 +114,40 @@ def prepare_model_socket(socket_path: Path) -> None:
                 raise ValueError(f"Socket is already in use: {socket_path}")
     finally:
         os.close(parent)
+
+
+def secure_model_socket(socket_path: Path) -> bool:
+    """Verify the socket and its private directories; tighten the socket to 0600.
+
+    Returns False while the socket does not exist yet. Raises ValueError when the
+    directory chain or the socket node is not exactly what the launcher created.
+    """
+    root = socket_path.parent.parent
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = _open_trusted_directory(root.parent)
+    try:
+        for component, mode in ((root.name, 0o700), (socket_path.parent.name, 0o777)):
+            child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
+                raise ValueError(
+                    f"Socket directory must be owned by this user and mode {mode:04o}: "
+                    f"{component}"
+                )
+        try:
+            info = os.stat(socket_path.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError(f"Socket must be a socket owned by this user: {socket_path}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            # The private parent chain keeps this by-name change from being redirected.
+            os.chmod(socket_path.name, 0o600, dir_fd=directory)
+            info = os.stat(socket_path.name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISSOCK(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+                raise ValueError(f"Cannot restrict socket permissions: {socket_path}")
+        return True
+    finally:
+        os.close(directory)

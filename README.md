@@ -13,7 +13,8 @@
 [![Built with LiteLLM](https://img.shields.io/badge/Built%20with-LiteLLM-FF6F61)](https://github.com/BerriAI/litellm)
 [![Built with PyYAML](https://img.shields.io/badge/Built%20with-PyYAML-2C8EBB)](https://github.com/yaml/pyyaml)
 
-Manage a containerized [LiteLLM](https://github.com/BerriAI/litellm) proxy and
+Manage a containerized [LiteLLM](https://github.com/BerriAI/litellm) proxy behind
+a [Caddy](https://caddyserver.com/) HTTP(S) ingress, plus
 [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
 Select models or groups, check configuration, monitor startup, and inspect logs.
 Your host architecture, GPU, and driver must support the selected vLLM image.
@@ -104,16 +105,17 @@ enabling `trust_remote_code`. See the
 ## Use case: experiment with RAG encoders and rerankers
 
 A group is a named, ordered selection in `model_groups` in `config.yaml`.
-`--group rag` applies the command to that group's models and LiteLLM.
+`--group rag` applies the command to that group's models, Caddy and LiteLLM.
 The example defines two RAG groups: `rag` uses Qwen2.5-14B and BGE;
 `rag_old` uses Mistral, Snowflake, and mMARCO. Both include Guard, Judge,
-and LiteLLM. The `code_assistence` group selects Qwen4 (`coder`) and LiteLLM:
+and both services. The `code_assistence` group selects Qwen4 (`coder`) and both services:
 
 ```yaml
 model_groups:
-  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, litellm]
-  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, litellm]
-  code_assistence: [coder, litellm]
+  rag: [inference, guard, judge, bge-m3, bge-reranker-v2-m3, caddy, litellm]
+  rag_old: [inference_old, guard, judge, mmarco-reranker, snowflake-embedder, caddy, litellm]
+  code_assistence: [coder, caddy, litellm]
+  caddy_litellm: [caddy, litellm]
 ```
 
 Download every selected model's checkpoint and effective Docker image first.
@@ -187,8 +189,11 @@ Related LiteLLM security resources:
 ## Components at a glance
 
 The CLI reads `config/env` and `config/config.yaml` and starts network-isolated
-vLLM containers with per-model Unix sockets. LiteLLM uses those sockets and a
-host ingress listener protected by the host's UFW policy.
+vLLM containers with per-model Unix sockets. LiteLLM uses those sockets; a
+host-networked Caddy container provides HTTP(S) ingress. Configure and verify
+host firewall rules independently.
+See the [request path diagram](SECURITY.md#request-path) for how a client request
+reaches the proxy and the model backends.
 Model files must be downloaded separately.
 Review [Docker and UFW security](SECURITY.md#critical-security-note-on-docker--ufw).
 
@@ -218,7 +223,7 @@ python3 ./setup.py --configure-only \
 Substitute your installation root. The wizard suggests current
 installed settings, not checkout defaults. Without `--install-root`,
 `--configure-only` uses `INSTALL_ROOT` from the checkout's `config/env.example`.
-Setup requires an explicitly entered LiteLLM bind IP.
+Setup requires an explicitly entered Caddy bind IP (`CADDY_BIND_HOST`).
 Existing `/opt/litellm` installations are not moved or deleted automatically;
 see [installation-root guidance](INSTALL.md#choose-the-installation-directory).
 
@@ -247,7 +252,7 @@ substitute your chosen root if different.
 ## Configure the deployment
 
 vLLM starts with Docker networking disabled and a per-model Unix socket. LiteLLM
-also uses Docker's `none` network; its host listener relies on UFW. Existing
+also uses Docker's `none` network; Caddy uses host networking. Existing
 port-based containers are ignored by model commands, including status, logs, and
 stop; manage them separately with Docker. Remove `ipc: host`
 and disable `privileged` for each installed model before starting it; the example
@@ -302,29 +307,51 @@ Edit `/opt/hls_llm_stack/config/env`:
   [backend image verification](SECURITY.md#nvidia-backend-image-pinning).
 - Replace **both** placeholder keys: `LITELLM_MASTER_KEY` authenticates clients
   to the proxy; `LOCAL_VLLM_API_KEY` authenticates proxy-to-backend requests.
-- The example specifies a LAN IP for future LiteLLM ingress. Replace it with
-  your host's IP, or use `LITELLM_BIND_HOST=127.0.0.1` for host-local clients.
+- The example specifies a LAN IP for Caddy ingress. Replace it with
+  your host's IP, or use `CADDY_BIND_HOST=127.0.0.1` for host-local clients.
 
 **Example: Copilot connects over the LAN; LiteLLM and vLLM run on the same
 target host (`192.168.100.50`).**
 
 ```dotenv
-LITELLM_BIND_HOST=192.168.100.50
-LITELLM_PORT=4000
+CADDY_BIND_HOST=192.168.100.50
+CADDY_HTTP_PORT=4000
+CADDY_HTTPS_PORT=4443
+CADDY_INGRESS_MODE=https
 ```
 
-Once proxy integration and ingress protection are implemented, configure
-Copilot's API base URL as `http://192.168.100.50:4000/v1` and use your
-`LITELLM_MASTER_KEY` for authentication. The intended request path is:
+Configure Copilot's API base URL as `https://192.168.100.50:4443/v1`, trust
+the Caddy root certificate on the client, and use your `LITELLM_MASTER_KEY`
+for authentication. The request path is:
 
 ```text
-Copilot -> 192.168.100.50:4000 (LiteLLM) -> per-model Unix socket (vLLM)
+Copilot -> Caddy -> LiteLLM Unix socket -> per-model Unix socket -> vLLM
 ```
 
-`LITELLM_BIND_HOST` is the supported setting; **`LITELLM_HOST` is not used**.
-Binding LiteLLM to its LAN IP is sufficient for LAN clients; `0.0.0.0` is not
-required. Allow only intended clients through the firewall, and restrict access
-to LiteLLM's `/ui` admin route.
+`CADDY_BIND_HOST` must be a specific IP for HTTPS, not a wildcard. Allow only
+intended clients through the firewall. Caddy blocks LiteLLM's `/ui` by default.
+
+`CADDY_INGRESS_MODE` is `https` (default), `http`, or `both`. HTTP exposes
+credentials and requests in plaintext; `both` does not redirect HTTP to HTTPS.
+Setup prompts for the mode and both ports and displays the resulting URLs.
+The shipped example uses `https` with ports 4000 (HTTP) and 4443 (HTTPS); an
+installed deployment may choose another mode, so check its `config/env`. Open
+only the ports for the listeners your mode enables.
+`CADDY_ALLOW_UI` defaults to `false` and `CADDY_MAX_REQUEST_MB` to `256`.
+Increase the request limit if your large-context or multimodal requests need it.
+The pinned `CADDY_DOCKER_IMAGE` must be downloaded explicitly; startup never
+pulls it. Caddy creates an internal CA on first HTTPS startup. Its public root
+certificate is `$INSTALL_ROOT/ingress/data/caddy/pki/authorities/local/root.crt`:
+copy that certificate to clients using a trusted channel and configure each
+client to trust it. Keep the rest of `ingress/data`, including private keys,
+private; it survives Caddy recreation.
+
+Existing installations must manually replace `LITELLM_BIND_HOST` and
+`LITELLM_PORT` with `CADDY_BIND_HOST` and `CADDY_HTTP_PORT`, and add the other
+`CADDY_*` entries from the example. Old ingress names are not accepted.
+Starting Caddy or LiteLLM verifies and stops the recognized legacy systemd
+listener; inability to verify it blocks startup. Recreate an existing LiteLLM
+container once after upgrading to apply the updated proxy configuration.
 
 vLLM backends use individual sockets derived from `model_name`; no backend
 ports or `*_API_BASE` variables are needed. The launcher expands env references
@@ -378,25 +405,27 @@ and proxy settings. The following sections explain these parts together.
 |---|---|
 | `model_list` | List of model entries, each with `model_name`, `litellm_params`, and `model_info` |
 | `model_list[].rebuild` | Boolean permission for explicit container recreation; defaults to false |
-| `model_groups` | Named, ordered lists of model names, CLI aliases, or LiteLLM targets; no nesting or `all` |
+| `model_groups` | Named, ordered lists of model names, CLI aliases, `caddy`, or LiteLLM targets; no nesting or `all` |
 | `litellm_settings.keep_alive` | Positive number of seconds, exported as `AIOHTTP_KEEPALIVE_TIMEOUT` |
 | `litellm_settings.debug` | Enable proxy debug output; defaults to false, with `set_verbose` as a fallback when `debug` is omitted |
 | `litellm_settings.detailed_debug` | Enable detailed proxy debug output; defaults to false |
 | `router_settings.model_group_alias` | Map API aliases to configured model names; separate from CLI aliases |
 | `general_settings.master_key` | LiteLLM client authentication; use `os.environ/LITELLM_MASTER_KEY` |
 
-`litellm_params` supplies the backend `model`, `api_base`, and `api_key`, plus
-LiteLLM request settings such as `request_timeout` and `num_retries`. Other proxy
-settings are interpreted by the installed LiteLLM version, not forwarded as
-vLLM command-line options.
+`litellm_params` supplies the backend `model` and `api_key`, plus LiteLLM
+request settings such as `request_timeout` and `num_retries`. The socket
+integration supplies the backend `api_base`; the example does not need a TCP
+address. Other proxy settings are interpreted by the installed LiteLLM version,
+not forwarded as vLLM command-line options.
 
 #### The Qwen4 entry
 
-This example illustrates the supplied Qwen4 FP8 profile and its `coder`
-CLI alias. It is separate from the `inference` model in the `rag` group.
-This example is for reference: **do not replace the existing
-`qwen4-35b-a3b-fp8` entry for this walkthrough**, and do not add a duplicate
-model or a second `model_list` key. The other model entries remain as supplied.
+The following entry matches the Qwen4 FP8 profile in
+[config.yaml.example](config/config.yaml.example). Its CLI alias is `coder`;
+it is separate from the `inference` model in the `rag` group. It is shown for
+reference: edit the existing entry rather than adding a duplicate model or a
+second `model_list` key. Installed configuration may differ.
+
 Download the image and complete checkpoint first. Before enabling
 `trust_remote_code`, review the checkpoint code and dependencies and assess
 the risks; the declared requirement blocks startup while it remains false.
@@ -428,7 +457,9 @@ model_list:
       max_num_seqs: 1
       dtype: auto
       generation_config: auto
+      # This checkpoint requires remote code; review it before opting in.
       trust_remote_code: false
+      # Startup checks this requirement; it is not a safety audit.
       required_settings:
         trust_remote_code:
           value: true
@@ -481,6 +512,7 @@ model_groups:
     - judge
     - bge-m3
     - bge-reranker-v2-m3
+    - caddy
     - litellm
   rag_old:
     - inference_old
@@ -488,17 +520,22 @@ model_groups:
     - judge
     - mmarco-reranker
     - snowflake-embedder
+    - caddy
     - litellm
   code_assistence:
     - coder
+    - caddy
+    - litellm
+  caddy_litellm:
+    - caddy
     - litellm
 ```
 
-Members are configured model names, aliases, or LiteLLM targets. Nested groups
+Members are configured model names, aliases, `caddy`, or LiteLLM targets. Nested groups
 and `all` are not allowed. Selection is ordered, with duplicates removed in
 first-seen order. Positional models and `--group` cannot be combined.
-Putting LiteLLM last starts it after backend readiness; stop operations also
-follow the declared order.
+Group actions follow the declared members and order. Starting a single model
+does not start Caddy or LiteLLM.
 
 #### Additional configuration keys
 
@@ -707,9 +744,9 @@ harinezumigel-llm-stack --group code_assistence --stop &&
   harinezumigel-llm-stack --group rag --start
 ```
 
-This intentionally includes `litellm` in both groups, so switching restarts the
-proxy as well as changing GPU workloads. If you want the proxy to stay up,
-omit it from both groups and manage it separately with `litellm --start/--stop`.
+This includes `caddy` and `litellm` in both groups, so switching restarts both
+services. To keep them up, omit both from those groups and manage them with
+`--group caddy_litellm --start/--stop` or their individual targets.
 LiteLLM can list configured models whose backends are currently stopped;
 requests to those backends will fail.
 
@@ -721,11 +758,12 @@ harinezumigel-llm-stack all --stop --dry-run
 harinezumigel-llm-stack all --stop
 ```
 
-`litellm --stop` stops the installation's host ingress listener and LiteLLM
-container. `all --stop` does the same before stopping configured vLLM models.
-The listener is supervised as a transient systemd user service; these stop
-commands require the user's systemd manager to be available. The transient
-service does not start automatically after reboot.
+`caddy --stop` and `litellm --stop` stop only their selected containers;
+`all --stop` stops both before the configured vLLM models. No selected service
+is started implicitly. Caddy and LiteLLM support `--start --recreate` and
+individual `--stream-log` commands. Recreation removes the old container and
+its Docker logs but preserves Caddy's CA data. Neither container automatically
+restarts after reboot.
 
 ### Startup, reuse, and failures
 
@@ -741,18 +779,11 @@ service does not start automatically after reboot.
   Single-model `--stream-log` follows logs instead of bounded monitoring.
 - `--startup-timeout SECONDS` sets a per-backend deadline (default 900).
   `--quiet` suppresses routine startup logs, not progress or failure diagnostics.
-- Request logging is off by default, including on recreation. Add
-  `--request-logging` to `--start` to enable vLLM per-request logs, including
-  resolved `SamplingParams` such as `temperature`, in the existing container
-  logs. `--enable-log-requests` is an alias; `--disable-log-requests` explicitly
-  selects the default. These options require a vLLM selection and do not affect
-  LiteLLM. Request logs may include prompt content.
-- Existing containers require a one-time `--start --recreate` to gain per-start
-  logging control (requires `rebuild: true`). After that, stop and start the
-  container with or without `--request-logging` to change the setting without
-  another recreation. If it is already running with the opposite setting, the
-  launcher refuses to start it rather than interrupting it. Use
-  `MODEL --show-log` or `MODEL --stream-log` to view logs.
+- Containers created by the previous launcher use an obsolete shell entrypoint
+  and must be explicitly recreated once with `MODEL --start --recreate`
+  (`rebuild: true` is required). Existing containers are never automatically
+  recreated or stopped. Use `MODEL --show-log` or `MODEL --stream-log` to view
+  container logs.
 - Failure or timeout stops the sequence with an error, diagnostics, a startup
   summary and a nonzero exit. Earlier starts remain running; later targets are
   not started and are reported as not loaded. Ctrl+C stops monitoring/further
@@ -790,7 +821,7 @@ name and its alias are interchangeable in CLI selections.
 (including `--help`).
 The supplied encoder aliases are `bge-m3-embedder` and `snowflake-embedder`;
 cross-encoder aliases are `bge-reranker` and `mmarco-reranker`. Each start
-command below selects one backend, without requiring a group or starting LiteLLM.
+command below selects one backend without starting Caddy or LiteLLM.
 All four names also work as LiteLLM API aliases after restarting the proxy to
 reload its configuration. The older API alias `mmark-xencoder` remains supported.
 Container lookup matches the model's full Docker-safe name followed by a numeric
@@ -804,7 +835,6 @@ port, so similarly prefixed model names are not included in its logs or stops.
 | Start the BGE cross-encoder by CLI alias | `harinezumigel-llm-stack bge-reranker --start` |
 | Select several backends without a group | `harinezumigel-llm-stack inference guard judge --start` |
 | Wait for one backend with bounded startup logs | `harinezumigel-llm-stack inference_old --start --startup-logs` |
-| Enable per-request sampling logs | `harinezumigel-llm-stack inference_old --start --request-logging` |
 | Use a different readiness deadline | `harinezumigel-llm-stack --group rag --start --startup-timeout 600` |
 | Preview selected recreation | `harinezumigel-llm-stack --group rag --start --recreate --dry-run` |
 | Check configuration without starting services | `harinezumigel-llm-stack --check-config` |
@@ -819,8 +849,10 @@ port, so similarly prefixed model names are not included in its logs or stops.
 ### Configuration and status
 
 Use `--status` alone to list configured models, Docker container details,
-backend startup readiness, and LiteLLM container status. LiteLLM readiness is
-not yet checked. Unrelated containers are excluded.
+backend startup readiness, and separate Caddy and LiteLLM container states.
+Caddy's configured ingress mode and bind addresses are shown, not checked for
+current health. LiteLLM readiness is not yet checked. Unrelated containers are
+excluded.
 
 Startup displays running-model connections before the startup summary; `--status`
 shows the same grouped details: the published LiteLLM API base, model name,
@@ -930,8 +962,8 @@ harinezumigel-llm-stack all --clean-log
   reported as skipped.
   The Docker cleanup truncates only the current log; rotated Docker logs remain.
 - **Groups:** clean only the selected members' logs. Proxy logs are included
-  only if `litellm` is a member of the group.
-- **`all`:** clean configured vLLM backend logs and LiteLLM proxy logs.
+  only if the corresponding `caddy` or `litellm` target is a member.
+- **`all`:** clean configured vLLM backend, Caddy and LiteLLM logs.
 
 Cleanup deletes diagnostic history, not model weights or configuration. Services
 are not restarted; running backends can immediately write new log entries.
@@ -943,7 +975,7 @@ With the `rag` group running, replace the example host IP and placeholder key
 with your own:
 
 ```bash
-curl http://192.168.100.50:4000/v1/chat/completions \
+curl --cacert PATH_TO_CADDY_ROOT_CERT https://192.168.100.50:4443/v1/chat/completions \
   -H 'Authorization: Bearer YOUR_LITELLM_MASTER_KEY' \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen2_5_14b_instruct","messages":[{"role":"user","content":"Explain retrieval-augmented generation briefly."}],"max_tokens":128}'
@@ -1022,7 +1054,7 @@ usage or full help. Use `harinezumigel-llm-stack --help` when you want the guide
 | Request authentication failure | Use `LITELLM_MASTER_KEY` for clients; verify `litellm_params.api_key` references `LOCAL_VLLM_API_KEY` for backends. Recreate/restart affected services after key changes. |
 | API model not found / invalid model | Use YAML `model_name` or a configured `router_settings.model_group_alias`, not a CLI-only alias. For BGE embeddings use `bge-m3-embedder` (or `bge-m3`), not `BAAI/bge-m3`. Keep `litellm_params.model` consistent with the backend's served name. |
 | Configuration changes ignored | Recreate LiteLLM for proxy routing or API-alias changes. Recreate affected vLLM containers when their startup settings change. |
-| Proxy cannot start | Check the local LiteLLM image, Docker logs, systemd user manager, and host listener address. |
+| Proxy cannot start | Check both local images, Caddy and LiteLLM logs, the systemd user manager for legacy-listener verification, and the bind address. |
 
 For startup failures, inspect the relevant model's `--show-log --tail 100`
 and preview `--start --recreate --dry-run` before changing the deployment.
@@ -1040,8 +1072,8 @@ and preview `--start --recreate --dry-run` before changing the deployment.
 - Model lifecycle operations target configured `vllm-` containers; LiteLLM
   process operations match its configuration path. Review selections before
   broad operations such as `all --stop` or log cleanup.
-- Use strong keys, restrict config/backup permissions, and protect the proxy
-  and `/ui` when proxy ingress is implemented.
+- Use strong keys, restrict config/backup permissions, and protect the Caddy
+  listener and `/ui` (blocked by default; `CADDY_ALLOW_UI=true` enables it).
 - Keep debug logging off for sensitive workloads; do not publish raw logs,
   credentials, or request data. See [SECURITY.md](SECURITY.md) for scope and
   vulnerability reporting.
@@ -1066,9 +1098,11 @@ and `default`. For low-contrast palettes, use `NO_COLOR=1`.
 ## Development and project information
 
 The launcher entry point and lifecycle logic live in
-`src/harinezumigel-llm-stack.py`; `hls_selection.py`, `hls_startup.py`,
-`hls_preflight.py`, and `hls_terminal.py` separate selection, monitoring,
-GPU/image checks, and terminal presentation.
+`src/harinezumigel-llm-stack.py`. Lifecycle operations are split across the
+`hls_stack_*.py` runtime modules, with shared data models and utilities in
+`hls_stack_support.py`; `hls_selection.py`, `hls_startup.py`, `hls_preflight.py`,
+and `hls_terminal.py` provide selection, monitoring, GPU/image checks, and
+terminal presentation.
 
 From your existing checkout root:
 
@@ -1117,6 +1151,7 @@ technologies, and the people behind them:
 - [vLLM](https://github.com/vllm-project/vllm) for model serving and inference.
 - [LiteLLM](https://github.com/BerriAI/litellm) for the OpenAI-compatible proxy
   and model routing.
+- [Caddy](https://caddyserver.com/) for HTTP(S) ingress and internal TLS.
 - [NVIDIA](https://www.nvidia.com/) for GPU computing, the
   [NGC vLLM images](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/vllm),
   and [NVIDIA Container Toolkit](https://github.com/NVIDIA/nvidia-container-toolkit)

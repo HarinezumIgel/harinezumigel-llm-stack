@@ -24,9 +24,10 @@ from typing import Any, cast
 import yaml
 
 from test_harinezumigel_llm_stack import harinezumigel_llm_stack as app
+import hls_stack_support as runtime_deps
 import hls_startup
 import hls_terminal
-from hls_unix_sockets import model_socket_path, prepare_model_socket
+from hls_unix_sockets import model_socket_path, prepare_model_socket, secure_model_socket
 import fix_settings
 import test_configured_models as model_checker
 
@@ -76,6 +77,25 @@ class TestModelSocketPath(unittest.TestCase):
                 prepare_model_socket(path)
             self.assertEqual(path.read_text(), "do not remove")
 
+    def test_secure_tightens_socket_and_rejects_unsafe_nodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = model_socket_path(Path(directory) / "sockets", "model")
+            prepare_model_socket(path)
+            self.assertFalse(secure_model_socket(path))
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(path))
+                path.chmod(0o777)
+                self.assertTrue(secure_model_socket(path))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            path.unlink()
+            path.write_text("not a socket")
+            with self.assertRaisesRegex(ValueError, "must be a socket"):
+                secure_model_socket(path)
+            path.unlink()
+            path.parent.parent.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "mode 0700"):
+                secure_model_socket(path)
+
     def test_prepare_rejects_untrusted_socket_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = model_socket_path(Path(directory) / "sockets", "model")
@@ -101,6 +121,18 @@ class TestModelSocketPath(unittest.TestCase):
 
 
 class TestUnixHealthReadiness(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(hls_startup, "secure_model_socket", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unix_health_rejects_unsafe_socket(self):
+        with patch.object(
+            hls_startup, "secure_model_socket", side_effect=ValueError("bad mode")
+        ):
+            with self.assertRaisesRegex(hls_startup.StartupError, "bad mode"):
+                hls_startup.unix_health_ready("/run/hls/model.sock")
+
     def test_unix_health_endpoint_and_missing_socket(self):
         class HealthHandler(BaseHTTPRequestHandler):
             status = 200
@@ -251,13 +283,24 @@ class TestMultiModel(unittest.TestCase):
         patch.object(
             self.stack, "_docker_security_settings", return_value=(False, False)
         ).start()
+        patch.object(self.stack, "_validate_socket_container").start()
         patch.object(self.stack, "_compare_reused_model_settings").start()
-        patch.object(app, "port_in_use", return_value=False).start()
+        patch.object(runtime_deps, "prepare_model_socket").start()
+        patch.object(runtime_deps, "port_in_use", return_value=False).start()
         patch.object(self.stack, "_build_vllm_command", return_value=[]).start()
-        patch.object(self.stack.request_logging, "validate").start()
-        patch.object(self.stack.request_logging, "set_mode").start()
         self.vram_check = patch.object(
             self.stack.preflight_checks, "check_gpu_memory"
+        ).start()
+        check_image_available = app.PreflightChecks.check_image_available
+
+        def check_test_images(checks: Any, *args: Any, **kwargs: Any) -> Any:
+            if checks.image == "litellm/test":
+                return None
+            return check_image_available(checks, *args, **kwargs)
+
+        patch.object(
+            app.PreflightChecks, "check_image_available",
+            autospec=True, side_effect=check_test_images,
         ).start()
         self.image_check = patch.object(
             self.stack.preflight_checks, "check_image_available"
@@ -270,10 +313,16 @@ class TestMultiModel(unittest.TestCase):
         ).start()
         self.start = patch.object(self.stack, "start_vllm").start()
         self.start_litellm = patch.object(self.stack, "start_litellm").start()
+        self.start_caddy = patch.object(self.stack, "start_caddy").start()
+        patch.object(self.stack, "_plan_caddy_start").start()
+        patch.object(
+            self.stack, "_plan_litellm_start", return_value=("", [], "", None)
+        ).start()
         self.connections = patch.object(
             self.stack, "show_running_model_connections"
         ).start()
         self.stop_litellm = patch.object(self.stack, "stop_litellm").start()
+        self.stop_caddy = patch.object(self.stack, "stop_caddy").start()
         patch.object(self.stack, "_find_litellm_pids", return_value=[]).start()
         self.monitor = patch.object(hls_startup.StartupMonitor, "wait").start()
         self.started_at = patch.object(
@@ -281,7 +330,7 @@ class TestMultiModel(unittest.TestCase):
             "container_started_at",
             return_value="2026-10-26T15:06:24.359526098Z",
         ).start()
-        patch.object(app, "container_started_at", self.started_at).start()
+        patch.object(runtime_deps, "container_started_at", self.started_at).start()
 
     def write_config(self):
         self.config_path.write_text(yaml.safe_dump(self.data), encoding="utf-8")
@@ -299,7 +348,15 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("--cap-drop=ALL", command)
         self.assertEqual(command[command.index("HF_HUB_OFFLINE=1") - 1], "-e")
         self.assertEqual(command[command.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
-        self.assertEqual(command[command.index("--entrypoint") + 1], "sh")
+        self.assertEqual(command[command.index("--entrypoint") + 1], "env")
+        self.assertNotIn("-c", command)
+        self.assertNotIn("--enable-log-requests", command)
+        self.assertFalse(any("request-logging" in arg for arg in command))
+        entry = command.index("--entrypoint")
+        self.assertEqual(
+            command[entry + 3:entry + 9],
+            ["-u", "VLLM_VERSION", "-u", "VLLM_FLASH_ATTN_SRC_DIR", "-u", "VLLM_LOG_LEVEL"],
+        )
         self.assertNotIn("-p", command)
         self.assertEqual(
             command[command.index("--uds") + 1], "/run/hls-socket/model.sock"
@@ -342,8 +399,9 @@ class TestMultiModel(unittest.TestCase):
             os.environ,
             {
                 "MODEL_ROOT": "/models",
-                "LITELLM_BIND_HOST": "127.0.0.1",
-                "LITELLM_PORT": "4000",
+                "CADDY_BIND_HOST": "127.0.0.1",
+                "CADDY_HTTP_PORT": "4000",
+                "LITELLM_DOCKER_IMAGE": "litellm/test",
                 "VLLM_DOCKER_IMAGE": "image",
                 "VLLM_MODEL_VOLUME": "/models:/models",
                 "VLLM_CACHE_VOLUME": "/cache:/cache",
@@ -400,8 +458,7 @@ class TestMultiModel(unittest.TestCase):
     def test_batch_rejects_socket_collisions_before_launch(self):
         args = self.args("first", "second", "--start", "--dry-run")
         selected = [self.stack.models["model_a"], self.stack.models["model_b"]]
-        with patch.object(
-            app, "vllm_socket_path", return_value=Path("/run/hls/model.sock")
+        with patch.object(runtime_deps, "vllm_socket_path", return_value=Path("/run/hls/model.sock")
         ):
             with self.assertRaisesRegex(ValueError, "Duplicate backend socket"):
                 self.stack._batch_start_plan(args, selected)
@@ -422,9 +479,8 @@ class TestMultiModel(unittest.TestCase):
             )
         )
         with (
-            patch.object(app, "prepare_model_socket") as prepare,
-            patch.object(
-                app, "run_command",
+            patch.object(runtime_deps, "prepare_model_socket") as prepare,
+            patch.object(runtime_deps, "run_command",
                 return_value=SimpleNamespace(returncode=0, stdout="container-id", stderr=""),
             ) as run,
             patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
@@ -453,7 +509,7 @@ class TestMultiModel(unittest.TestCase):
                 "PortBindings": None,
                 "SecurityOpt": ["no-new-privileges"],
             },
-            "Config": {"Cmd": ["--uds", "/run/hls-socket/model.sock"]},
+            "Config": {"Entrypoint": ["env"], "Cmd": ["--uds", "/run/hls-socket/model.sock"]},
             "Mounts": [
                 {
                     "Type": "bind",
@@ -465,8 +521,8 @@ class TestMultiModel(unittest.TestCase):
             "NetworkSettings": {"Networks": {"none": {}}},
         }
         result = SimpleNamespace(returncode=0, stdout=json.dumps(details), stderr="")
-        with patch.object(app, "run_command", return_value=result):
-            self.stack._validate_socket_container(model, "container")
+        with patch.object(runtime_deps, "run_command", return_value=result):
+            app.LLMStack._validate_socket_container(self.stack, model, "container")
             for key, value in (
                 ("NetworkMode", "bridge"),
                 ("Privileged", True),
@@ -481,7 +537,76 @@ class TestMultiModel(unittest.TestCase):
                     }
                     result.stdout = json.dumps(modified)
                     with self.assertRaisesRegex(RuntimeError, "Cannot safely reuse"):
-                        self.stack._validate_socket_container(model, "container")
+                        app.LLMStack._validate_socket_container(self.stack, model, "container")
+
+    def test_legacy_entrypoint_is_not_started_or_recreated(self):
+        model = self.stack.models["model_a"]
+        details = {"HostConfig": {}, "Config": {"Entrypoint": ["sh"], "Cmd": []}}
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(details), stderr="")
+        options = app.StartOptions(
+            port=8101,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=False,
+            reuse_existing=True,
+            recreate=False,
+        )
+        for state in ("exited", "running"):
+            with (
+                self.subTest(state=state),
+                patch.object(self.stack, "_docker_container_state", return_value=state),
+                patch.object(
+                    self.stack, "_validate_socket_container",
+                    side_effect=partial(app.LLMStack._validate_socket_container, self.stack),
+                ),
+                patch.object(runtime_deps, "run_command", return_value=result),
+                patch.object(self.stack, "_docker_start_container") as start,
+                patch.object(self.stack, "_docker_stop_container") as stop,
+                patch.object(self.stack, "_docker_remove_container") as remove,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit),
+            ):
+                app.LLMStack.start_vllm(self.stack, model, options)
+            self.assertIn("--start --recreate", output.getvalue())
+            start.assert_not_called()
+            stop.assert_not_called()
+            remove.assert_not_called()
+
+    def test_batch_refuses_container_with_invalid_socket_isolation(self):
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="running"),
+            patch.object(
+                self.stack, "_validate_socket_container",
+                side_effect=RuntimeError("socket isolation settings do not match"),
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            self.run_command("--group", "rag", "--start")
+        self.assertIn("socket isolation settings do not match", self.output.getvalue())
+        self.start.assert_not_called()
+        self.monitor.assert_not_called()
+
+    def test_batch_refuses_legacy_entrypoint_before_launching_anything(self):
+        details = {"HostConfig": {}, "Config": {"Entrypoint": ["sh"], "Cmd": []}}
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(details), stderr="")
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(
+                self.stack, "_validate_socket_container",
+                side_effect=partial(app.LLMStack._validate_socket_container, self.stack),
+            ),
+            patch.object(runtime_deps, "run_command", return_value=result),
+            self.assertRaises(SystemExit),
+        ):
+            self.run_command("--group", "rag", "--start")
+        self.assertIn("--start --recreate", self.output.getvalue())
+        self.start.assert_not_called()
+        self.start_litellm.assert_not_called()
+        self.monitor.assert_not_called()
+
+    def test_removed_request_logging_options_are_rejected(self):
+        for flag in ("--request-logging", "--enable-log-requests", "--disable-log-requests"):
+            with self.subTest(flag=flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.args("first", "--start", flag)
 
     def args(self, *args: str) -> argparse.Namespace:
         with patch.object(sys, "argv", ["llm", *args]):
@@ -495,8 +620,10 @@ class TestMultiModel(unittest.TestCase):
         env_file = self.root / "env"
         env_file.write_text(
             "MODEL_ROOT=/models\nLITELLM_VENV_ACTIVATE=/venv/bin/activate\n"
-            "LITELLM_BIN=/venv/bin/litellm\nLITELLM_BIND_HOST=localhost\n"
-            "LITELLM_PORT=4000\nVLLM_HOST=localhost\nVLLM_BIND_HOST=localhost\n"
+            "LITELLM_BIN=/venv/bin/litellm\nCADDY_BIND_HOST=127.0.0.1\n"
+            "CADDY_HTTP_PORT=4000\nCADDY_HTTPS_PORT=4443\nCADDY_INGRESS_MODE=http\n"
+            f"CADDY_DOCKER_IMAGE=caddy@sha256:{'a' * 64}\n"
+            "LITELLM_DOCKER_IMAGE=litellm/test\nVLLM_HOST=localhost\nVLLM_BIND_HOST=localhost\n"
             "VLLM_CONTAINER_PORT=8000\nVLLM_DOCKER_IMAGE=vllm/test\n"
             "VLLM_MODEL_VOLUME=/models:/models\nVLLM_CACHE_VOLUME=/cache:/cache\n"
             + extra,
@@ -538,7 +665,7 @@ class TestMultiModel(unittest.TestCase):
         self.check_env("LITELLM_DOCKER_IMAGE=litellm/test\n")
         with patch.dict(os.environ, {}, clear=True), patch.object(
             app.PreflightChecks, "check_image_available",
-            autospec=True, side_effect=RuntimeError("image not found"),
+            side_effect=RuntimeError("image not found"),
         ) as check:
             report = self.stack.check_config()
         check.assert_called_once()
@@ -633,7 +760,7 @@ class TestMultiModel(unittest.TestCase):
             patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
             patch.object(self.output, "isatty", return_value=True),
             patch.object(self.stack, "_check_config_image", side_effect=_check_image),
-            patch.object(app, "run_command") as run,
+            patch.object(runtime_deps, "run_command") as run,
             self.assertRaises(SystemExit) as error,
         ):
             run.side_effect = _missing_image
@@ -662,9 +789,7 @@ class TestMultiModel(unittest.TestCase):
         download = f"docker pull docker.io/vllm/test:new@{digest}"
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [], 1, "", "Error: No such image: vllm/test"
                 ),
@@ -695,9 +820,7 @@ class TestMultiModel(unittest.TestCase):
         image_id = f"sha256:{'a' * 64}"
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess([], 0, image_id, ""),
             ),
             patch.object(app.PreflightChecks, "check_image_update", return_value=None),
@@ -732,7 +855,7 @@ class TestMultiModel(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(app, "run_command", side_effect=_run) as run,
+            patch.object(runtime_deps, "run_command", side_effect=_run) as run,
             patch.object(app.PreflightChecks, "check_image_update", return_value=None),
             self.assertRaises(SystemExit) as error,
         ):
@@ -758,9 +881,7 @@ class TestMultiModel(unittest.TestCase):
         image_id = f"sha256:{'a' * 64}"
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess([], 0, image_id, ""),
             ),
             patch.object(app.PreflightChecks, "check_image_update", return_value=None),
@@ -835,8 +956,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            patch.object(runtime_deps, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
             ) as run,
             patch.object(
                 app.PreflightChecks,
@@ -873,8 +993,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            patch.object(runtime_deps, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
             ),
             patch.object(
                 app.PreflightChecks,
@@ -912,8 +1031,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            patch.object(runtime_deps, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
             ),
             patch.object(
                 app.PreflightChecks,
@@ -939,7 +1057,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(app, "run_command") as run,
+            patch.object(runtime_deps, "run_command") as run,
         ):
             report = self.stack.check_config()
         run.assert_not_called()
@@ -955,8 +1073,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
+            patch.object(runtime_deps, "run_command", return_value=subprocess.CompletedProcess([], 0, "")
             ) as run,
             patch.object(app.PreflightChecks, "check_image_update", return_value=None),
         ):
@@ -981,8 +1098,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(
-                app, "run_command", side_effect=FileNotFoundError("docker missing")
+            patch.object(runtime_deps, "run_command", side_effect=FileNotFoundError("docker missing")
             ),
         ):
             report = self.stack.check_config()
@@ -1025,7 +1141,10 @@ class TestMultiModel(unittest.TestCase):
         launcher = SimpleNamespace(APP=None, LLMStack=Mock(return_value=self.stack))
         for interactive, no_color in ((True, False), (False, False), (True, True)):
             output = io.StringIO()
-            environment = {"TERM": "xterm", "LITELLM_MASTER_KEY": "test-key"}
+            environment = {
+                "TERM": "xterm", "LITELLM_MASTER_KEY": "test-key",
+                "CADDY_INGRESS_MODE": "http",
+            }
             if no_color:
                 environment["NO_COLOR"] = "1"
             with (
@@ -1089,9 +1208,7 @@ class TestMultiModel(unittest.TestCase):
                 "_check_config_image",
                 side_effect=partial(app.LLMStack._check_config_image, self.stack),
             ),
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess([], 1, "", "No such image"),
             ),
             patch.object(self.stack, "show_status") as show,
@@ -1131,7 +1248,7 @@ class TestMultiModel(unittest.TestCase):
     def test_diagnostic_app_config_accepts_missing_env_for_reporting(self):
         with patch.dict(os.environ, {}, clear=True):
             config = app.AppConfig.from_env(diagnostic=True)
-            self.assertEqual(config.litellm_port, 0)
+            self.assertEqual(config.caddy_http_port, 0)
             self.assertEqual(config.model_root, "")
             report = app.LLMStack(
                 replace(
@@ -1198,8 +1315,7 @@ class TestMultiModel(unittest.TestCase):
         ]
         with (
             patch.object(app.PreflightChecks, "check_image_available"),
-            patch.object(
-                app, "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [], 0, "\n".join(json.dumps(item) for item in containers), ""
                 ),
@@ -1267,6 +1383,70 @@ class TestMultiModel(unittest.TestCase):
             self.args("first", "--group", "rag", "--start")
         self.assertEqual(error.exception.code, 2)
 
+    def test_group_start_only_selects_declared_members(self):
+        selected = self.stack._select_models(self.args("--group", "rag", "--start"))
+        self.assertEqual(selected, ["model_a", "model_b"])
+        self.assertEqual(self.stack._select_models(self.args("first", "--start")), ["model_a"])
+        self.assertNotIn(
+            "litellm", self.stack._select_models(self.args("--group", "rag", "--stop"))
+        )
+        self.stack.model_groups["proxy"] = ["first", "litellm"]
+        selected = self.stack._select_models(self.args("--group", "proxy", "--start"))
+        self.assertEqual(selected, ["model_a", "litellm"])
+
+    def test_explicit_caddy_and_litellm_group_starts_in_order(self):
+        self.data["model_groups"]["caddy_litellm"] = ["caddy", "litellm"]
+        self.write_config()
+        events = []
+        self.start_caddy.side_effect = lambda **_: events.append("caddy")
+        self.start_litellm.side_effect = lambda **_: events.append("litellm")
+        self.run_command("--group", "caddy_litellm", "--start")
+        self.assertEqual(events, ["caddy", "litellm"])
+        self.start.assert_not_called()
+        self.assertEqual(self.output.getvalue().count("launch checks passed"), 2)
+
+    def test_proxy_dry_run_does_not_claim_launch_checks_passed(self):
+        self.data["model_groups"]["caddy_litellm"] = ["caddy", "litellm"]
+        self.write_config()
+        self.run_command("--group", "caddy_litellm", "--start", "--dry-run")
+        self.assertNotIn("launch checks passed", self.output.getvalue())
+
+    def test_caddy_and_litellm_are_independent_targets(self):
+        self.run_command("caddy", "--start", "--recreate")
+        self.start_caddy.assert_called_once_with(
+            dry_run=False, follow_log=False, recreate=True, timeout=900
+        )
+        self.start_litellm.assert_not_called()
+        self.start.assert_not_called()
+        self.run_command("caddy", "--stop")
+        self.stop_caddy.assert_called_once_with(dry_run=False)
+        self.stop_litellm.assert_not_called()
+        self.start_caddy.reset_mock()
+        self.run_command("litellm", "--start", "--recreate")
+        self.start_litellm.assert_called_once_with(
+            dry_run=False, follow_log=False, recreate=True
+        )
+        self.start_caddy.assert_not_called()
+
+    def test_caddy_stream_log_selects_only_caddy(self):
+        with patch.object(self.stack, "show_caddy_logs") as logs:
+            self.run_command("caddy", "--stream-log")
+        logs.assert_called_once_with(tail="all", follow=True, show_log_path=False)
+        self.start_caddy.assert_not_called()
+        self.start_litellm.assert_not_called()
+
+    def test_caddy_is_reserved_for_the_service(self):
+        self.data["model_list"][0]["model_info"]["alias"] = "CaDdY"
+        self.write_config()
+        with redirect_stdout(self.output), self.assertRaises(SystemExit):
+            self.stack.load_models()
+        self.assertIn("reserved for the ingress service", self.output.getvalue())
+
+    def test_check_config_rejects_conflicting_caddy_ports(self):
+        self.check_env("CADDY_INGRESS_MODE=both\nCADDY_HTTPS_PORT=4000\n")
+        report = self.stack.check_config()
+        self.assertTrue(any("HTTP and HTTPS ingress ports must be different" in error for error in report.errors))
+
     def test_group_starts_in_order_and_deduplicates(self):
         self.run_command("--group", "rag", "--start")
         self.assertEqual(
@@ -1275,9 +1455,10 @@ class TestMultiModel(unittest.TestCase):
         )
         self.assertEqual(self.monitor.call_count, 2)
         self.assertEqual(
-            self.monitor.call_args_list[0].args[0].health_url,
-            "http://127.0.0.1:8101/health",
+            self.monitor.call_args_list[0].args[0].socket_path,
+            str(app.vllm_socket_path("model_a")),
         )
+        self.start_litellm.assert_not_called()
         self.assertIn("ready", self.output.getvalue())
 
     def test_group_can_start_litellm_in_order(self):
@@ -1305,9 +1486,9 @@ class TestMultiModel(unittest.TestCase):
             [
                 ("start", "litellm"),
                 ("start", "model_a"),
-                ("ready", "vllm-model_a-8101"),
+                ("ready", app.vllm_container_name("model_a")),
                 ("start", "model_b"),
-                ("ready", "vllm-model_b-8102"),
+                ("ready", app.vllm_container_name("model_b")),
             ],
         )
 
@@ -1316,21 +1497,16 @@ class TestMultiModel(unittest.TestCase):
         self.write_config()
         events: list[str] = []
 
-        def _stop(**_: Any) -> None:
-            events.append("stop")
-
         def _start(**_: Any) -> None:
             events.append("start")
 
-        self.stop_litellm.side_effect = _stop
         self.start_litellm.side_effect = _start
-        with patch.object(self.stack, "_find_litellm_pids", side_effect=[["123"], []]):
-            self.run_command("--group", "stack", "--start", "--recreate")
+        self.run_command("--group", "stack", "--start", "--recreate")
 
-        self.assertEqual(events, ["stop", "start"])
+        self.assertEqual(events, ["start"])
         self.assertTrue(self.start.call_args.args[1].recreate)
-        self.stop_litellm.assert_called_once_with(dry_run=False)
-        self.start_litellm.assert_called_once_with(dry_run=False)
+        self.stop_litellm.assert_not_called()
+        self.start_litellm.assert_called_once_with(dry_run=False, recreate=True, timeout=900)
 
     def test_litellm_recreate_dry_run_reports_stop_and_start_without_actions(self):
         self.data["model_groups"]["proxy"] = ["litellm"]
@@ -1338,9 +1514,8 @@ class TestMultiModel(unittest.TestCase):
 
         self.run_command("--group", "proxy", "--start", "--recreate", "--dry-run")
 
-        self.stop_litellm.assert_called_once_with(dry_run=True)
-        self.start_litellm.assert_not_called()
-        self.assertIn("LiteLLM would be started after the stop", self.output.getvalue())
+        self.stop_litellm.assert_not_called()
+        self.start_litellm.assert_called_once_with(dry_run=True, recreate=True, timeout=900)
 
     def test_litellm_only_group_starts_without_readiness_monitor(self):
         self.data["model_groups"]["proxy"] = ["litellm"]
@@ -1348,59 +1523,67 @@ class TestMultiModel(unittest.TestCase):
 
         self.run_command("--group", "proxy", "--start")
 
-        self.start_litellm.assert_called_once_with(dry_run=False)
+        self.start_litellm.assert_called_once_with(dry_run=False, recreate=False, timeout=900)
         self.start.assert_not_called()
         self.monitor.assert_not_called()
         self.assertIn("started", self.output.getvalue())
-        self.assertIn("no readiness check", self.output.getvalue())
+        self.assertIn("launch checks passed", self.output.getvalue())
 
-    def test_group_start_reuses_matching_litellm(self):
-        self.data["model_groups"]["proxy"] = ["litellm"]
-        self.write_config()
-        with patch.object(self.stack, "_find_litellm_pids", return_value=["123"]):
-            self.run_command("--group", "proxy", "--start")
-
-        self.start_litellm.assert_not_called()
-        self.stop_litellm.assert_not_called()
-        self.assertIn("Reusing running LiteLLM", self.output.getvalue())
-        self.assertIn("configuration is not reloaded", self.output.getvalue())
-
-    def test_group_dry_run_reuses_matching_litellm_without_changes(self):
-        with patch.object(self.stack, "_find_litellm_pids", return_value=["123"]):
-            with redirect_stdout(self.output):
-                self.stack._start_litellm_for_batch(dry_run=True, recreate=False)
-        self.start_litellm.assert_not_called()
-        self.stop_litellm.assert_not_called()
-        self.assertIn("Reusing running LiteLLM", self.output.getvalue())
-
-    def test_group_start_does_not_reuse_self_pid(self):
-        with patch.object(
-            self.stack, "_find_litellm_pids", return_value=[str(os.getpid())]
+    def test_start_reuses_verified_running_litellm(self):
+        proxy = ("a" * 64, "running")
+        with (
+            patch.object(self.stack, "_plan_litellm_start", return_value=("", [], "", proxy)) as plan,
+            patch.object(self.stack, "_stop_litellm_ingress"),
+            patch.object(self.stack, "_wait_for_litellm_socket") as wait,
+            patch.object(self.stack, "_docker_container_log_path", return_value=None),
+            patch.object(runtime_deps, "run_command") as run,
+            redirect_stdout(self.output),
         ):
-            self.stack._start_litellm_for_batch(dry_run=False, recreate=False)
-        self.start_litellm.assert_called_once_with(dry_run=False)
+            app.LLMStack.start_litellm(self.stack)
+        plan.assert_called_once_with(recreate=False)
+        wait.assert_called_once_with(proxy[0], app.litellm_socket_path(), timeout=900)
+        run.assert_not_called()
+        self.assertIn("already running", self.output.getvalue())
 
-    def test_group_start_fails_on_unrelated_port_use(self):
+    def test_litellm_dry_run_does_not_change_container(self):
+        with (
+            patch.object(self.stack, "_plan_litellm_start", return_value=("", [], "", ("a" * 64, "running"))),
+            patch.object(self.stack, "_stop_litellm_ingress") as legacy,
+            patch.object(runtime_deps, "run_command") as run,
+            redirect_stdout(self.output),
+        ):
+            app.LLMStack.start_litellm(self.stack, dry_run=True, recreate=True)
+        legacy.assert_not_called()
+        run.assert_not_called()
+        self.assertIn("Dry run only", self.output.getvalue())
+
+    def test_group_start_forwards_litellm_timeout(self):
+        self.stack._start_litellm_for_batch(dry_run=False, recreate=False, timeout=12)
+        self.start_litellm.assert_called_once_with(dry_run=False, recreate=False, timeout=12)
+
+    def test_group_start_blocks_litellm_preflight_failure(self):
         self.data["model_groups"]["proxy"] = ["litellm"]
         self.write_config()
-        with patch.object(app, "port_in_use", return_value=True):
-            with patch.object(self.stack, "show_litellm_logs"):
-                with self.assertRaises(SystemExit) as error:
-                    self.run_command("--group", "proxy", "--start")
+        with patch.object(self.stack, "_plan_litellm_start", side_effect=RuntimeError("unsafe proxy")):
+            with self.assertRaises(SystemExit) as error:
+                self.run_command("--group", "proxy", "--start")
         self.assertEqual(error.exception.code, 1)
-        self.assertIn("no matching LiteLLM process", self.output.getvalue())
+        self.assertIn("unsafe proxy", self.output.getvalue())
         self.start_litellm.assert_not_called()
         self.stop_litellm.assert_not_called()
 
-    def test_litellm_restart_timeout_does_not_start_another_process(self):
-        with patch.object(self.stack, "_find_litellm_pids", return_value=["123"]):
-            with patch.object(app.time, "monotonic", side_effect=[0, 11]):
-                with self.assertRaisesRegex(
-                    hls_startup.StartupError, "did not stop within 10 seconds"
-                ):
-                    self.stack._start_litellm_for_batch(dry_run=False, recreate=True)
-        self.stop_litellm.assert_called_once_with(dry_run=False)
-        self.start_litellm.assert_not_called()
+    def test_litellm_reuse_timeout_does_not_start_another_container(self):
+        with (
+            patch.object(self.stack, "_plan_litellm_start", return_value=("", [], "", ("a" * 64, "running"))),
+            patch.object(self.stack, "_stop_litellm_ingress"),
+            patch.object(self.stack, "_wait_for_litellm_socket", side_effect=RuntimeError("socket timeout")),
+            patch.object(runtime_deps, "run_command") as run,
+            redirect_stdout(self.output),
+            self.assertRaises(SystemExit),
+        ):
+            app.LLMStack.start_litellm(self.stack, timeout=12)
+        run.assert_not_called()
+        self.assertIn("socket timeout", self.output.getvalue())
 
     def test_starts_wait_sequentially(self):
         events: list[tuple[str, str]] = []
@@ -1526,7 +1709,7 @@ class TestMultiModel(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
             patch.object(self.output, "isatty", return_value=True),
-            patch.object(app, "run_command") as run,
+            patch.object(runtime_deps, "run_command") as run,
             redirect_stdout(self.output),
             self.assertRaises(SystemExit),
         ):
@@ -1569,7 +1752,7 @@ class TestMultiModel(unittest.TestCase):
         )
         with (
             patch.object(self.stack.preflight_checks, "check_nvidia_driver") as driver,
-            patch.object(app, "run_command") as run,
+            patch.object(runtime_deps, "run_command") as run,
             redirect_stdout(self.output),
         ):
             app.LLMStack.start_vllm(self.stack, model, options)
@@ -1640,7 +1823,7 @@ class TestMultiModel(unittest.TestCase):
                 "_find_running_vllm_containers",
                 side_effect=[["vllm-model_a-8101"], []],
             ),
-            patch.object(app, "run_command") as run,
+            patch.object(runtime_deps, "run_command") as run,
         ):
             self.run_command("--group", "rag", "--start", "--recreate", "--dry-run")
         run.assert_not_called()
@@ -1652,20 +1835,19 @@ class TestMultiModel(unittest.TestCase):
         )
         self.assertIn("Container was not stopped", self.output.getvalue())
 
-    def test_conflicting_ports_have_no_side_effects(self):
+    def test_matching_legacy_ports_do_not_conflict_for_socket_backends(self):
         self.data["model_list"][1]["litellm_params"][
             "api_base"
         ] = "http://localhost:8101/v1"
         self.write_config()
-        with self.assertRaises(SystemExit):
-            self.run_command("--group", "rag", "--start")
-        self.start.assert_not_called()
+        self.run_command("--group", "rag", "--start")
+        self.assertEqual(self.start.call_count, 2)
 
-    def test_port_conflict_has_no_side_effects(self):
-        with patch.object(app, "port_in_use", side_effect=[False, True]):
-            with self.assertRaises(SystemExit):
-                self.run_command("--group", "rag", "--start")
-        self.start.assert_not_called()
+    def test_backend_start_does_not_probe_tcp_ports(self):
+        with patch.object(runtime_deps, "port_in_use") as port_probe:
+            self.run_command("--group", "rag", "--start")
+        port_probe.assert_not_called()
+        self.assertEqual(self.start.call_count, 2)
 
     def test_removed_deployment_overrides_are_not_cli_options(self):
         for option in [
@@ -1702,10 +1884,11 @@ class TestMultiModel(unittest.TestCase):
     def test_group_ps_reports_litellm_status(self):
         self.data["model_groups"]["proxy"] = ["litellm"]
         self.write_config()
-        with patch.object(self.stack, "_find_litellm_pids", return_value=["123"]):
+        with patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")):
             self.run_command("--group", "proxy", "--ps")
         self.assertIn("LiteLLM: running", self.output.getvalue())
-        self.assertIn("PID(s): 123", self.output.getvalue())
+        self.assertIn("Container:", self.output.getvalue())
+        self.assertIn("aaaaaaaaaaaa", self.output.getvalue())
         self.assertNotIn("Socket:", self.output.getvalue())
         self.assertNotIn("Log file:", self.output.getvalue())
 
@@ -1749,7 +1932,7 @@ class TestMultiModel(unittest.TestCase):
                     self.run_command("--group", "rag", "--start", "--quiet")
         self.assertEqual(error.exception.code, 1)
         self.assertEqual(self.start.call_count, 1)
-        self.assertEqual(logs.call_args.args[0], "vllm-model_a-8101")
+        self.assertEqual(logs.call_args.args[0], app.vllm_container_name("model_a"))
         self.assertEqual(logs.call_args.kwargs["tail"], "100")
         self.assertIn("sk-test-secret", logs.call_args.kwargs["redact_values"])
         self.assertIn("has not been loaded.", self.output.getvalue())
@@ -1760,9 +1943,7 @@ class TestMultiModel(unittest.TestCase):
         self.monitor.side_effect = hls_startup.StartupError("readiness timeout")
         with (
             patch.object(self.stack, "_docker_container_state", return_value="running"),
-            patch.object(
-                app,
-                "container_started_at",
+            patch.object(runtime_deps, "container_started_at",
                 return_value="2026-10-26T15:06:24.359526098Z",
             ),
             patch.object(self.stack, "show_container_logs") as logs,
@@ -1816,9 +1997,10 @@ class TestMultiModel(unittest.TestCase):
                     text.index("=== Startup summary ==="),
                 )
                 summary = text.split("=== Startup summary ===", 1)[1]
-                self.assertRegex(summary, r"first\s+ready\s+port=8101")
-                self.assertRegex(summary, r"second\s+failed\s+port=8102")
-                self.assertRegex(summary, r"LiteLLM\s+not loaded\s+no readiness check")
+                self.assertIn(f"first                    ready            socket={app.vllm_socket_path('model_a')}", summary)
+                self.assertIn(f"second                   failed           socket={app.vllm_socket_path('model_b')}", summary)
+                self.assertRegex(summary, r"LiteLLM\s+not loaded")
+                self.assertNotIn("launch checks passed", summary)
 
     def test_interrupt_leaves_containers_and_returns_130(self):
         self.monitor.side_effect = KeyboardInterrupt
@@ -1876,15 +2058,18 @@ class TestMultiModel(unittest.TestCase):
                     ["model_a", "model_b"],
                 )
 
-    def test_single_model_default_does_not_wait(self):
+    def test_single_model_default_waits_for_socket_without_starting_services(self):
         self.run_command("first", "--start")
-        self.monitor.assert_not_called()
+        self.monitor.assert_called_once()
         self.start.assert_called_once()
-        self.assertIn("add --stream-log", self.output.getvalue())
-        self.assertIn(
-            f"{app.program_name()} first --stream-log", self.output.getvalue()
+        self.start_litellm.assert_not_called()
+        self.start_caddy.assert_not_called()
+
+    def test_single_litellm_start_forwards_explicit_timeout(self):
+        self.run_command("litellm", "--start", "--startup-timeout", "12")
+        self.start_litellm.assert_called_once_with(
+            dry_run=False, recreate=False, timeout=12
         )
-        self.assertNotIn("group/batch startup", self.output.getvalue())
 
     def test_missing_action_reports_error_without_help(self):
         for target in ("first", "litellm"):
@@ -1952,8 +2137,8 @@ class TestMultiModel(unittest.TestCase):
 
     def test_stream_filters_at_latest_container_start(self):
         with (
-            patch.object(app, "run_command") as inspect,
-            patch.object(app, "_stream_formatted_logs", return_value=0) as stream,
+            patch.object(runtime_deps, "run_command") as inspect,
+            patch.object(runtime_deps, "_stream_formatted_logs", return_value=0) as stream,
             redirect_stdout(self.output),
         ):
             inspect.return_value = subprocess.CompletedProcess(
@@ -2053,18 +2238,22 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn(current, self.output.getvalue())
         self.assertNotIn("vllm-model_a-8101", self.output.getvalue())
 
-    def test_stop_waits_for_litellm_process_exit(self):
+    def test_stop_waits_for_litellm_container_exit(self):
         with (
-            patch.object(
-                self.stack, "_find_litellm_pids", side_effect=[["123"], ["123"], []]
-            ),
-            patch.object(app, "run_command") as command,
+            patch.object(self.stack, "_stop_litellm_ingress"),
+            patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
+            patch.object(runtime_deps, "run_command") as command,
             patch.object(app.time, "sleep") as sleep,
             redirect_stdout(self.output),
         ):
-            command.return_value.returncode = 0
+            command.side_effect = [
+                subprocess.CompletedProcess([], 0, "", ""),
+                subprocess.CompletedProcess([], 0, "running", ""),
+                subprocess.CompletedProcess([], 0, "exited", ""),
+            ]
             app.LLMStack.stop_litellm(self.stack)
-        command.assert_called_once_with(["kill", "-TERM", "123"], capture=True)
+        self.assertEqual(command.call_args_list[0].args[0], ["docker", "stop", "a" * 64])
+        self.assertEqual(command.call_count, 3)
         sleep.assert_called_once_with(0.1)
         self.assertIn("Verified stopped: LiteLLM", self.output.getvalue())
 
@@ -2085,7 +2274,7 @@ class TestMultiModel(unittest.TestCase):
                 "_find_running_vllm_containers",
                 side_effect=[["vllm-model_a-8101"], []],
             ) as find,
-            patch.object(app, "run_command") as command,
+            patch.object(runtime_deps, "run_command") as command,
             redirect_stdout(self.output),
         ):
             command.return_value.returncode = 0
@@ -2095,20 +2284,22 @@ class TestMultiModel(unittest.TestCase):
 
     def test_stop_dry_run_does_not_wait_or_signal(self):
         with (
-            patch.object(self.stack, "_find_litellm_pids", return_value=["123"]),
+            patch.object(self.stack, "_stop_litellm_ingress") as legacy,
+            patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
             patch.object(
                 self.stack,
                 "_find_running_vllm_containers",
                 return_value=["vllm-model_a-8101"],
             ),
             patch.object(self.stack, "_wait_for_stop") as wait,
-            patch.object(app, "run_command") as command,
+            patch.object(runtime_deps, "run_command") as command,
             redirect_stdout(self.output),
         ):
             app.LLMStack.stop_litellm(self.stack, dry_run=True)
             self.stack.stop_vllm("model_a", dry_run=True)
         wait.assert_not_called()
         command.assert_not_called()
+        legacy.assert_called_once_with(dry_run=True)
 
     def test_stop_all_verifies_each_configured_model(self):
         with (
@@ -2117,7 +2308,7 @@ class TestMultiModel(unittest.TestCase):
                 "_find_running_vllm_containers",
                 side_effect=[["vllm-model_a-8101"], ["vllm-model_b-8102"], [], []],
             ) as find,
-            patch.object(app, "run_command") as command,
+            patch.object(runtime_deps, "run_command") as command,
             redirect_stdout(self.output),
         ):
             command.return_value.returncode = 0
@@ -2127,7 +2318,7 @@ class TestMultiModel(unittest.TestCase):
 
     def test_container_stop_verification_query_failure_is_not_success(self):
         with (
-            patch.object(app, "run_command") as command,
+            patch.object(runtime_deps, "run_command") as command,
             redirect_stdout(self.output),
             self.assertRaises(SystemExit),
         ):
@@ -2276,377 +2467,23 @@ class TestMultiModel(unittest.TestCase):
         self.run_command("first", "--start", "--startup-logs")
         self.monitor.assert_called_once()
 
-    def test_request_logging_requires_start(self):
-        for selection in ((), ("first",), ("--group", "rag"), ("all",), ("litellm",)):
-            for action in ((), ("--stop",), ("--show-log",), ("--list",)):
-                with (
-                    self.subTest(selection=selection, action=action),
-                    redirect_stderr(io.StringIO()) as errors,
-                    self.assertRaises(SystemExit) as error,
-                ):
-                    self.args(*selection, *action, "--enable-log-requests")
-                self.assertEqual(error.exception.code, 2)
-                self.assertIn(
-                    "--enable-log-requests requires --start", errors.getvalue()
-                )
 
-    def test_request_logging_rejects_non_backend_start_actions(self):
-        for selection in (
-            ("--start",),
-            ("litellm", "--start"),
-            ("first", "--start", "--stop"),
-            ("first", "--start", "--ps"),
-            ("first", "--start", "--list"),
-            ("first", "--start", "--show-log-path"),
-            ("first", "--start", "--clean-log"),
-        ):
-            with (
-                self.subTest(selection=selection),
-                redirect_stderr(io.StringIO()),
-                self.assertRaises(SystemExit) as error,
-            ):
-                self.args(*selection, "--enable-log-requests")
-            self.assertEqual(error.exception.code, 2)
 
-    def test_request_logging_is_forwarded_to_selected_backends(self):
-        for selection in (
-            ("first",),
-            ("first", "--startup-logs"),
-            ("first", "second"),
-            ("--group", "rag"),
-            ("first", "litellm"),
-            ("first", "--recreate"),
-        ):
-            with self.subTest(selection=selection):
-                self.start.reset_mock()
-                self.run_command(
-                    *selection, "--start", "--enable-log-requests", "--dry-run"
-                )
-                self.assertTrue(self.start.called)
-                for call in self.start.call_args_list:
-                    self.assertTrue(call.args[1].enable_log_requests)
 
-    def test_request_logging_defaults_off_for_all_starts(self):
-        for args, expected in (
-            (("first", "--start"), False),
-            (("first", "--start", "--recreate"), False),
-            (("--group", "rag", "--start", "--recreate"), False),
-        ):
-            with self.subTest(args=args):
-                self.start.reset_mock()
-                self.run_command(*args, "--dry-run")
-                self.assertTrue(self.start.called)
-                self.assertTrue(
-                    all(
-                        call.args[1].enable_log_requests is expected
-                        for call in self.start.call_args_list
-                    )
-                )
 
-    def test_request_logging_alias_and_conflicts(self):
-        args = self.args("first", "--start", "--request-logging")
-        self.assertTrue(args.enable_log_requests)
-        self.run_command("first", "--start", "--request-logging", "--dry-run")
-        self.assertTrue(self.start.call_args.args[1].enable_log_requests)
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.args("first", "--start", "--request-logging", "--disable-log-requests")
 
-    def test_request_logging_shell_honors_each_mode(self):
-        mode_file = self.root / "logging-mode"
-        script = app.RequestLogging.STARTUP.replace(
-            app.RequestLogging.FILE, str(mode_file)
-        )
-        command: list[str] = [
-            "sh",
-            "-c",
-            script,
-            "hls-request-logging",
-            "off",
-            "printf",
-            "%s\\n",
-            "model",
-        ]
-        for content, expected in (
-            (None, "model\n"),
-            ("on\n", "model\n--enable-log-requests\n"),
-            ("off\n", "model\n"),
-            ("invalid\n", None),
-        ):
-            with self.subTest(content=content):
-                if content is not None:
-                    mode_file.write_text(content, encoding="ascii")
-                result = subprocess.run(command, capture_output=True, text=True)
-                if expected is None:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("Invalid request logging", result.stderr)
-                else:
-                    self.assertEqual(result.returncode, 0)
-                    self.assertEqual(result.stdout, expected)
 
-    def test_request_logging_inspects_actual_running_process(self):
-        inspect = subprocess.CompletedProcess([], 0, "1\n", "")
-        for active in (False, True):
-            for requested in (False, True):
-                with (
-                    self.subTest(active=active, requested=requested),
-                    patch.object(
-                        self.stack.request_logging,
-                        "_run_command",
-                        side_effect=[
-                            inspect,
-                            subprocess.CompletedProcess(
-                                [], 0, "on\n" if active else "off\n", ""
-                            ),
-                        ],
-                    ),
-                ):
-                    if active == requested:
-                        app.RequestLogging.validate(
-                            self.stack.request_logging,
-                            "vllm-model-8101",
-                            "running",
-                            requested,
-                        )
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "stop it"):
-                            app.RequestLogging.validate(
-                                self.stack.request_logging,
-                                "vllm-model-8101",
-                                "running",
-                                requested,
-                            )
 
-    def test_request_logging_recognizes_rust_process(self):
-        commands = []
 
-        def runner(command):
-            commands.append(command)
-            if command[1] == "inspect":
-                return subprocess.CompletedProcess(command, 0, "1\n", "")
-            code = (
-                "from pathlib import Path; "
-                "Path.read_bytes = lambda self: "
-                "b'/usr/local/bin/vllm-rs\\0serve\\0--enable-log-requests\\0'; "
-                + command[-1]
-            )
-            return subprocess.run(
-                [sys.executable, "-c", code], capture_output=True, text=True
-            )
 
-        with patch.object(self.stack.request_logging, "_run_command", side_effect=runner):
-            app.RequestLogging.validate(
-                self.stack.request_logging, "rust-container", "running", True
-            )
-        self.assertEqual(len(commands), 2)
 
-    def test_legacy_stopped_container_requires_one_time_recreation(self):
-        with (
-            patch.object(
-                self.stack.request_logging,
-                "_run_command",
-                return_value=subprocess.CompletedProcess([], 0, "<no value>\n", ""),
-            ),
-            self.assertRaisesRegex(RuntimeError, "--recreate"),
-        ):
-            app.RequestLogging.validate(
-                self.stack.request_logging, "vllm-model-8101", "exited", False
-            )
 
-    def test_request_logging_inspection_errors_are_not_ignored(self):
-        for responses in (
-            [subprocess.CompletedProcess([], 1, "", "inspect failed")],
-            [
-                subprocess.CompletedProcess([], 0, "1\n", ""),
-                subprocess.CompletedProcess([], 1, "", "exec failed"),
-            ],
-            [
-                subprocess.CompletedProcess([], 0, "1\n", ""),
-                subprocess.CompletedProcess([], 0, "unexpected\n", ""),
-            ],
-        ):
-            with (
-                self.subTest(responses=responses),
-                patch.object(
-                    self.stack.request_logging, "_run_command", side_effect=responses
-                ),
-                self.assertRaises(RuntimeError),
-            ):
-                app.RequestLogging.validate(
-                    self.stack.request_logging, "vllm-model-8101", "running", False
-                )
 
-    def test_batch_request_logging_mismatch_blocks_every_launch(self):
-        with (
-            patch.object(self.stack, "_docker_container_state", return_value="running"),
-            patch.object(
-                self.stack.request_logging,
-                "validate",
-                side_effect=RuntimeError("logging mismatch"),
-            ),
-            self.assertRaises(SystemExit),
-        ):
-            self.run_command("--group", "rag", "--start")
-        self.start.assert_not_called()
-        self.monitor.assert_not_called()
-        self.assertIn("logging mismatch", self.output.getvalue())
 
-    def test_setting_request_logging_copies_mode_and_dry_run_is_read_only(self):
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                copied: list[str] = []
 
-                def _copy(
-                    command: list[str], **_kwargs: Any
-                ) -> subprocess.CompletedProcess[str]:
-                    copied.append(Path(command[2]).read_text(encoding="ascii"))
-                    self.assertEqual(
-                        command[3], f"vllm-model-8101:{app.RequestLogging.FILE}"
-                    )
-                    return subprocess.CompletedProcess(command, 0, "", "")
 
-                with patch.object(
-                    self.stack.request_logging, "_run_command", side_effect=_copy
-                ) as run:
-                    app.RequestLogging.set_mode(
-                        self.stack.request_logging,
-                        "vllm-model-8101",
-                        enabled,
-                        dry_run=True,
-                    )
-                    run.assert_not_called()
-                    app.RequestLogging.set_mode(
-                        self.stack.request_logging,
-                        "vllm-model-8101",
-                        enabled,
-                        dry_run=False,
-                    )
-                self.assertEqual(copied, ["on\n" if enabled else "off\n"])
 
-    def test_request_logging_can_be_disabled_for_recreation(self):
-        for selection in (("first",), ("--group", "rag")):
-            with self.subTest(selection=selection):
-                self.start.reset_mock()
-                self.run_command(
-                    *selection,
-                    "--start",
-                    "--recreate",
-                    "--disable-log-requests",
-                    "--dry-run",
-                )
-                self.assertTrue(self.start.called)
-                self.assertTrue(
-                    all(
-                        not call.args[1].enable_log_requests
-                        for call in self.start.call_args_list
-                    )
-                )
 
-    def test_disabling_request_logging_requires_start(self):
-        for args in (("first", "--disable-log-requests"),):
-            with (
-                self.subTest(args=args),
-                redirect_stderr(io.StringIO()) as errors,
-                self.assertRaises(SystemExit) as error,
-            ):
-                self.args(*args)
-            self.assertEqual(error.exception.code, 2)
-            self.assertIn(
-                "--disable-log-requests requires --start",
-                errors.getvalue(),
-            )
-
-    def test_request_logging_rejects_litellm_only_group(self):
-        self.data["model_groups"]["proxy"] = ["litellm"]
-        self.write_config()
-        with self.assertRaises(SystemExit) as error:
-            self.run_command("--group", "proxy", "--start", "--enable-log-requests")
-        self.assertEqual(error.exception.code, 1)
-        self.assertIn("requires at least one vLLM backend", self.output.getvalue())
-        self.start.assert_not_called()
-        self.start_litellm.assert_not_called()
-        with redirect_stdout(self.output), self.assertRaises(SystemExit) as error:
-            self.run_command(
-                "--group",
-                "proxy",
-                "--start",
-                "--recreate",
-                "--disable-log-requests",
-            )
-        self.assertEqual(error.exception.code, 1)
-        self.assertIn("requires at least one vLLM backend", self.output.getvalue())
-        self.start.assert_not_called()
-        self.start_litellm.assert_not_called()
-
-    def test_request_logging_reaches_docker_command_and_dry_run(self):
-        model = self.stack.models["model_a"]
-        runtime = self.stack._resolve_runtime_settings(model)
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                command = app.LLMStack._build_vllm_command(
-                    self.stack,
-                    model,
-                    self.root / model.name,
-                    8101,
-                    runtime,
-                    enable_log_requests=enabled,
-                )
-                index = command.index("hls-request-logging")
-                self.assertEqual(command[index + 1], "on" if enabled else "off")
-                self.assertIn(app.RequestLogging.STARTUP, command)
-                self.assertNotIn("--enable-log-requests", command)
-                options = app.StartOptions(
-                    port=8101,
-                    runtime=runtime,
-                    dry_run=True,
-                    reuse_existing=True,
-                    recreate=False,
-                    enable_log_requests=enabled,
-                )
-                with (
-                    patch.object(
-                        self.stack, "_build_vllm_command", return_value=command
-                    ) as build,
-                    patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
-                    patch.object(app, "run_command") as run,
-                    redirect_stdout(io.StringIO()) as output,
-                ):
-                    app.LLMStack.start_vllm(self.stack, model, options)
-                self.assertEqual(build.call_args.kwargs["enable_log_requests"], enabled)
-                self.assertIn("hls-request-logging", output.getvalue())
-                run.assert_not_called()
-
-    def test_request_logging_refuses_reuse_when_validation_fails(self):
-        model = self.stack.models["model_a"]
-        options = app.StartOptions(
-            port=8101,
-            runtime=self.stack._resolve_runtime_settings(model),
-            dry_run=True,
-            reuse_existing=True,
-            recreate=False,
-            enable_log_requests=True,
-        )
-        for state in ("running", "exited"):
-            with (
-                self.subTest(state=state),
-                patch.object(self.stack, "_docker_container_state", return_value=state),
-                patch.object(
-                    self.stack.request_logging,
-                    "validate",
-                    side_effect=RuntimeError("logging mismatch"),
-                ),
-                redirect_stdout(io.StringIO()) as output,
-                self.assertRaises(SystemExit),
-            ):
-                app.LLMStack.start_vllm(self.stack, model, options)
-            self.assertIn("logging mismatch", output.getvalue())
-
-    def test_request_logging_is_documented_in_help(self):
-        help_text = app._build_argument_parser().format_help()
-        self.assertIn("--request-logging", help_text)
-        self.assertIn("--enable-log-requests", help_text)
-        self.assertIn("--disable-log-requests", help_text)
-        self.assertIn("requires --start", help_text)
-        self.assertIn("mistral --start --request-logging", self.stack.generate_help())
 
     def test_single_model_explicit_timeout_enables_monitoring(self):
         self.run_command("first", "--start", "--startup-timeout", "12")
@@ -2675,22 +2512,14 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("--start --recreate", self.output.getvalue())
         self.start.assert_not_called()
 
-    def test_litellm_model_summary_is_aligned_and_command_is_labeled(self):
-        first = self.stack.models["model_a"]
-        second = self.stack.models["model_b"]
-        first.alias = "a"
-        second.alias = "longer-alias"
-        first.model_info["override_generation_config"] = {"temperature": 0.0}
-        second.model_info["override_generation_config"] = {"temperature": 0.7}
-        self.stack.models = {"short": first, "longer-model-name": second}
+    def test_litellm_dry_run_shows_required_container_settings(self):
         with redirect_stdout(self.output):
             app.LLMStack.start_litellm(self.stack, dry_run=True)
         text = self.output.getvalue()
-        rows = [line for line in text.splitlines() if line.startswith("  - ")]
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[0].index("(alias:"), rows[1].index("(alias:"))
-        self.assertEqual(rows[0].index("[temperature"), rows[1].index("[temperature"))
-        self.assertIn("LiteLLM command: set -a", text)
+        self.assertIn("LiteLLM required container settings:", text)
+        self.assertIn("network: none", text)
+        self.assertIn("all capabilities dropped", text)
+        self.assertIn("Dry run only", text)
 
     def test_docker_launch_is_synchronous_and_reports_failure(self):
         model = self.stack.models["model_a"]
@@ -2705,7 +2534,7 @@ class TestMultiModel(unittest.TestCase):
             self.stack.preflight_checks, "check_gpu_memory"
         ) as vram_check:
             with patch.object(self.stack.preflight_checks, "check_nvidia_driver"):
-                with patch.object(app, "run_command") as run:
+                with patch.object(runtime_deps, "run_command") as run:
                     run.return_value = subprocess.CompletedProcess(
                         ["docker"],
                         125,
@@ -2882,7 +2711,7 @@ class TestMultiModel(unittest.TestCase):
             "model_info.trust_remote_code must be true", self.output.getvalue()
         )
         self.assertIn("Review the model code", self.output.getvalue())
-        self.stack._build_vllm_command.assert_not_called()
+        self.stack._build_vllm_command.assert_called_once()
 
         model.model_info["trust_remote_code"] = True
         self.output.seek(0)
@@ -2950,7 +2779,7 @@ class TestMultiModel(unittest.TestCase):
                             "message": "Review remote code.",
                         }
                     }
-                command = ["hls-request-logging"]
+                command = ["python3", "-m", "vllm.entrypoints.openai.api_server"]
                 if actual:
                     command.append("--trust-remote-code")
                 docker_data: dict[str, Any] = {
@@ -2974,9 +2803,7 @@ class TestMultiModel(unittest.TestCase):
                             app.LLMStack._compare_reused_model_settings, self.stack
                         ),
                     ),
-                    patch.object(
-                        app,
-                        "run_command",
+                    patch.object(runtime_deps, "run_command",
                         return_value=subprocess.CompletedProcess(
                             [], 0, json.dumps(docker_data), ""
                         ),
@@ -3038,7 +2865,7 @@ class TestMultiModel(unittest.TestCase):
             model.model_info["privileged"] = configured
             docker_data = {
                 "HostConfig": {"Privileged": actual},
-                "Config": {"Cmd": ["hls-request-logging"]},
+                "Config": {"Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server"]},
             }
             with (
                 self.subTest(state=state, configured=configured, actual=actual),
@@ -3055,9 +2882,7 @@ class TestMultiModel(unittest.TestCase):
                         app.LLMStack._compare_reused_model_settings, self.stack
                     ),
                 ),
-                patch.object(
-                    app,
-                    "run_command",
+                patch.object(runtime_deps, "run_command",
                     return_value=subprocess.CompletedProcess(
                         [], 0, json.dumps(docker_data), ""
                     ),
@@ -3093,7 +2918,7 @@ class TestMultiModel(unittest.TestCase):
                 json.dumps(
                     {
                         "HostConfig": {},
-                        "Config": {"Cmd": ["hls-request-logging"]},
+                        "Config": {"Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server"]},
                     }
                 ),
                 "",
@@ -3101,7 +2926,7 @@ class TestMultiModel(unittest.TestCase):
         ):
             with (
                 self.subTest(result=result),
-                patch.object(app, "run_command", return_value=result),
+                patch.object(runtime_deps, "run_command", return_value=result),
                 redirect_stdout(io.StringIO()),
                 self.assertRaisesRegex(
                     RuntimeError, "critical.*privileged|Reuse is blocked"
@@ -3154,9 +2979,7 @@ class TestMultiModel(unittest.TestCase):
                     app.LLMStack._compare_reused_model_settings, self.stack
                 ),
             ),
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [],
                     0,
@@ -3164,7 +2987,7 @@ class TestMultiModel(unittest.TestCase):
                         {
                             "HostConfig": {},
                             "Config": {
-                                "Cmd": ["hls-request-logging", "--trust-remote-code"]
+                                "Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server", "--trust-remote-code"]
                             },
                         }
                     ),
@@ -3202,7 +3025,7 @@ class TestMultiModel(unittest.TestCase):
                         "HostConfig": {},
                         "Config": {
                             "Cmd": [
-                                "hls-request-logging",
+                                "python3", "-m", "vllm.entrypoints.openai.api_server",
                                 "--trust-remote-code",
                                 "--trust-remote-code",
                             ]
@@ -3224,7 +3047,7 @@ class TestMultiModel(unittest.TestCase):
                         app.LLMStack._compare_reused_model_settings, self.stack
                     ),
                 ),
-                patch.object(app, "run_command", return_value=result),
+                patch.object(runtime_deps, "run_command", return_value=result),
                 patch.object(self.stack, "_docker_start_container") as start,
                 redirect_stdout(io.StringIO()) as output,
                 self.assertRaises(SystemExit),
@@ -3254,7 +3077,7 @@ class TestMultiModel(unittest.TestCase):
         )
         docker_data: dict[str, Any] = {
             "HostConfig": {"Privileged": False},
-            "Config": {"Cmd": ["hls-request-logging", "--trust-remote-code"]},
+            "Config": {"Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server", "--trust-remote-code"]},
         }
         with (
             patch.object(self.stack, "_docker_container_state", return_value="exited"),
@@ -3265,9 +3088,7 @@ class TestMultiModel(unittest.TestCase):
                     app.LLMStack._compare_reused_model_settings, self.stack
                 ),
             ),
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [], 0, json.dumps(docker_data), ""
                 ),
@@ -3317,14 +3138,13 @@ class TestMultiModel(unittest.TestCase):
 
     def test_reused_container_security_inspection_and_failure(self):
         for output, expected in (
-            ('true ["hls-request-logging","on","--trust-remote-code"]', (True, True)),
-            ('false ["hls-request-logging","off"]', (False, False)),
+            ('true ["python3","-m","vllm.entrypoints.openai.api_server","--trust-remote-code"]', (True, True)),
+            ('false ["python3","-u","-m","vllm.entrypoints.openai.api_server"]', (False, False)),
+            ('true ["/usr/local/bin/vllm-rs","serve","/models/test","--trust-remote-code"]', (True, True)),
         ):
             with (
                 self.subTest(output=output),
-                patch.object(
-                    app,
-                    "run_command",
+                patch.object(runtime_deps, "run_command",
                     return_value=subprocess.CompletedProcess([], 0, output, ""),
                 ),
             ):
@@ -3332,6 +3152,21 @@ class TestMultiModel(unittest.TestCase):
                     app.LLMStack._docker_security_settings(self.stack, "example"),
                     expected,
                 )
+        for command in (
+            ["echo", "vllm.entrypoints.openai.api_server"],
+            ["echo", "vllm-rs", "not-serve"],
+        ):
+            with (
+                self.subTest(command=command),
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, f"false {json.dumps(command)}", ""
+                    ),
+                ),
+                self.assertRaisesRegex(RuntimeError, "Cannot determine security settings"),
+            ):
+                app.LLMStack._docker_security_settings(self.stack, "example")
         model = self.stack.models["model_a"]
         model.model_info.update(privileged=True, trust_remote_code=True)
         with (
@@ -3369,9 +3204,8 @@ class TestMultiModel(unittest.TestCase):
             "Config": {
                 "Env": ["VLLM_ENGINE_READY_TIMEOUT_S=300"],
                 "Cmd": [
-                    "hls-request-logging",
-                    "off",
                     "python3",
+                    "-u",
                     "-m",
                     "vllm.entrypoints.openai.api_server",
                     "--model",
@@ -3391,7 +3225,7 @@ class TestMultiModel(unittest.TestCase):
         }
         for different in (False, True):
             docker_data["HostConfig"]["Privileged"] = different
-            docker_data["Config"]["Cmd"][12] = "3" if different else "2"
+            docker_data["Config"]["Cmd"][11] = "3" if different else "2"
             for no_color in (False, True):
                 environment = {"TERM": "xterm"}
                 if no_color:
@@ -3401,9 +3235,7 @@ class TestMultiModel(unittest.TestCase):
                     self.subTest(different=different, no_color=no_color),
                     patch.dict(os.environ, environment, clear=True),
                     patch.object(output, "isatty", return_value=True),
-                    patch.object(
-                        app,
-                        "run_command",
+                    patch.object(runtime_deps, "run_command",
                         return_value=subprocess.CompletedProcess(
                             [], 0, json.dumps(docker_data), ""
                         ),
@@ -3469,7 +3301,7 @@ class TestMultiModel(unittest.TestCase):
             "HostConfig": {},
             "Config": {
                 "Cmd": [
-                    "hls-request-logging",
+                    "python3", "-m", "vllm.entrypoints.openai.api_server",
                     "--speculative-config",
                     '{"method":"ngram","num_speculative_tokens":3}',
                     "--attention-config",
@@ -3479,9 +3311,7 @@ class TestMultiModel(unittest.TestCase):
         }
         output = io.StringIO()
         with (
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [], 0, json.dumps(docker_data), ""
                 ),
@@ -3507,13 +3337,11 @@ class TestMultiModel(unittest.TestCase):
         model.model_info = {"load_format": "instanttensor", "alias": "first"}
         docker_data: dict[str, Any] = {
             "HostConfig": {},
-            "Config": {"Cmd": ["hls-request-logging", "--load-format"]},
+            "Config": {"Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server", "--load-format"]},
         }
         output = io.StringIO()
         with (
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [], 0, json.dumps(docker_data), ""
                 ),
@@ -3528,12 +3356,37 @@ class TestMultiModel(unittest.TestCase):
         self.assertNotIn("Setting", output.getvalue())
         self.assertNotIn("No differences detected", output.getvalue())
 
+    def test_reused_reasoning_settings_include_separate_parser_without_exposing_json(self):
+        model = self.stack.models["model_a"]
+        model.model_info = {
+            "reasoning_config": {"reasoning_parser": "qwen4", "private": "secret-value"}
+        }
+        command = [
+            "python3", "-m", "vllm.entrypoints.openai.api_server", "--reasoning-config", '{"private":"secret-value"}',
+            "--reasoning-parser", "qwen4",
+        ]
+        for parser in ("qwen4", "other"):
+            command[-1] = parser
+            data = {"HostConfig": {}, "Config": {"Cmd": command}}
+            output = io.StringIO()
+            with (
+                self.subTest(parser=parser),
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                ),
+                redirect_stdout(output),
+            ):
+                app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+            text = output.getvalue()
+            self.assertEqual("No differences detected" in text, parser == "qwen4")
+            self.assertEqual("reasoning_config" in text, parser == "other")
+            self.assertNotIn("secret-value", text)
+
     def test_model_comparison_inspection_failure_is_explicit(self):
         output = io.StringIO()
         with (
-            patch.object(
-                app,
-                "run_command",
+            patch.object(runtime_deps, "run_command",
                 return_value=subprocess.CompletedProcess(
                     [], 1, "", "inspection failed"
                 ),
@@ -3713,7 +3566,7 @@ class TestMultiModel(unittest.TestCase):
                         patch.object(
                             self.stack, "_docker_start_container"
                         ) as start_existing,
-                        patch.object(app, "run_command") as launch,
+                        patch.object(runtime_deps, "run_command") as launch,
                         redirect_stdout(self.output),
                     ):
                         launch.return_value = subprocess.CompletedProcess(
@@ -3726,7 +3579,7 @@ class TestMultiModel(unittest.TestCase):
                             self.assertEqual(launch.call_count, int(not dry_run))
                         else:
                             start_existing.assert_called_once_with(
-                                "vllm-model_a-8101", dry_run=dry_run
+                                app.vllm_container_name("model_a"), dry_run=dry_run
                             )
                             launch.assert_not_called()
 
@@ -3749,7 +3602,7 @@ class TestMultiModel(unittest.TestCase):
                     side_effect=SystemExit(1),
                 ),
                 patch.object(self.stack, "_docker_start_container") as start_existing,
-                patch.object(app, "run_command") as launch,
+                patch.object(runtime_deps, "run_command") as launch,
                 redirect_stdout(self.output),
             ):
                 with self.assertRaises(SystemExit):
@@ -3983,7 +3836,7 @@ class TestMultiModel(unittest.TestCase):
                     lambda: self.stack._print_vllm_start_summary(
                         model, self.root / model.name, 8101, runtime, []
                     ),
-                    "Generation config:         ",
+                    f'{"Generation config:":<29} ',
                 ),
             ):
                 output = io.StringIO()
@@ -4012,34 +3865,21 @@ class TestMultiModel(unittest.TestCase):
                 model, self.root / model.name, 8101, runtime, command
             )
         summary = output.getvalue()
-        self.assertIn(
-            "Trust remote code:         False (vLLM default; --trust-remote-code not passed)",
-            summary,
-        )
-        self.assertIn(
-            "Docker privileged:         False (Docker default; --privileged not passed)",
-            summary,
-        )
-        self.assertIn(
-            "Enable prefix caching:     False (configured; flag not passed, vLLM default applies)",
-            summary,
-        )
-        self.assertIn("Chunked prefill:           False (configured)", summary)
-        self.assertIn("Data type:                 auto (launcher default)", summary)
-        self.assertIn("Generation config:         vllm (launcher default)", summary)
-        self.assertIn(
-            "Reasoning parser:          qwen4 (configured in reasoning_config)", summary
-        )
+        for label, value in (
+            ("Trust remote code", "False (vLLM default; --trust-remote-code not passed)"),
+            ("Docker privileged", "False (Docker default; --privileged not passed)"),
+            ("Enable prefix caching", "False (configured; flag not passed, vLLM default applies)"),
+            ("Chunked prefill", "False (configured)"),
+            ("Data type", "auto (launcher default)"),
+            ("Generation config", "vllm (launcher default)"),
+            ("Reasoning parser", "qwen4 (configured in reasoning_config)"),
+        ):
+            self.assertIn(f'{label + ":":<29} {value}', summary)
 
     def test_security_lines_and_recreation_notice_are_yellow(self):
         model = self.stack.models["model_a"]
         runtime = self.stack._resolve_runtime_settings(model)
-        for privileged, remote_code in (
-            (False, False),
-            (False, True),
-            (True, False),
-            (True, True),
-        ):
+        for privileged, remote_code in ((False, False), (False, True)):
             model.model_info.update(
                 privileged=privileged, trust_remote_code=remote_code
             )
@@ -4070,7 +3910,7 @@ class TestMultiModel(unittest.TestCase):
                     ("Docker privileged:", privileged),
                     ("Trust remote code:", remote_code),
                 ):
-                    line = f"{label}         True (configured)"
+                    line = f"{label:<29} True (configured)"
                     self.assertEqual(
                         yellow + line + "\033[0m" in text, enabled and not no_color
                     )
@@ -4243,11 +4083,11 @@ class TestMultiModel(unittest.TestCase):
             ):
                 with self.subTest(group=group):
                     selected = stack._select_models(self.args("--group", group))
-                    self.assertEqual(selected, common + pair + ["litellm"])
+                    self.assertEqual(selected, common + pair + ["caddy", "litellm"])
                     self.assertAlmostEqual(
                         sum(
                             stack.models[name].gpu_memory_utilization
-                            for name in selected[:-1]
+                            for name in selected if name in stack.models
                         ),
                         expected_budget,
                     )
@@ -4257,7 +4097,7 @@ class TestMultiModel(unittest.TestCase):
                     model = stack.models[name]
                     self.assertEqual(model.model_info["mode"], mode)
                     self.assertEqual(model.model_info["model_dir"], directory)
-                    self.assertEqual(model.api_base, f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(model.api_base, "")
                     self.assertEqual(model.backend_model, f"hosted_vllm/{name}")
                     self.assertEqual(model.context_length, context)
                     runtime = stack._resolve_runtime_settings(model)
@@ -4270,9 +4110,8 @@ class TestMultiModel(unittest.TestCase):
                     self.assertEqual(
                         command[command.index("--model") + 1], f"/models/{directory}"
                     )
-                    self.assertEqual(
-                        command[command.index("-p") + 1], f"127.0.0.1:{port}:8000"
-                    )
+                    self.assertNotIn("-p", command)
+                    self.assertEqual(command[command.index("--uds") + 1], "/run/hls-socket/model.sock")
                     self.assertTrue(model.allow_rebuild)
 
     def test_invalid_groups_rejected(self):

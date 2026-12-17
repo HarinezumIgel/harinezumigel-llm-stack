@@ -37,18 +37,32 @@ from hls_install_format import (
 
 from hls_paths import (
     InstallationPathError,
+    read_install_root,
     validate_install_dir,
 )
 
 REPOSITORY = Path(__file__).resolve().parent
 RUNTIME_MODULES = (
+    "hls_env.py",
+    "hls_stack_base.py",
+    "hls_stack_support.py",
+    "hls_stack_config.py",
+    "hls_stack_docker.py",
+    "hls_stack_status.py",
+    "hls_stack_logs.py",
+    "hls_stack_vllm.py",
+    "hls_stack_litellm.py",
+    "hls_stack_caddy.py",
+    "hls_stack_cli.py",
+    "hls_stack_parser.py",
     "hls_install_format.py",
+    "hls_caddy.py",
+    "hls_container_security.py",
     "hls_litellm_socket.py",
     "hls_paths.py",
     "hls_model_validation.py",
     "hls_preflight.py",
     "hls_proxy_ingress.py",
-    "hls_request_logging.py",
     "hls_safe_logs.py",
     "hls_selection.py",
     "hls_startup.py",
@@ -75,18 +89,7 @@ def _configured_install_root(repository: Path) -> Path:
         raise InstallError(
             f"Missing {example}; run setup.py from a complete repository checkout."
         )
-    assignments = [
-        line.partition("=")[2].strip()
-        for line in example.read_text(encoding="utf-8").splitlines()
-        if re.match(r"^\s*(?:export\s+)?INSTALL_ROOT=", line)
-    ]
-    if len(assignments) != 1:
-        raise ValueError(f"{example} must contain exactly one INSTALL_ROOT assignment.")
-    values = shlex.split(assignments[0], comments=True)
-    if len(values) != 1 or not values[0]:
-        raise ValueError(f"Cannot safely read INSTALL_ROOT in {example}.")
-    install_root = Path(values[0])
-
+    install_root = read_install_root(example)
     _validate_install_root(install_root)
     return install_root
 
@@ -682,8 +685,13 @@ EXAMPLE_BIND_HOST = "192.168.100.50"
 PLACEHOLDER_KEYS = ("", "sk-change-me")
 ENV_KEYS = (
     "MODEL_ROOT",
-    "LITELLM_BIND_HOST",
-    "LITELLM_PORT",
+    "CADDY_BIND_HOST",
+    "CADDY_HTTP_PORT",
+    "CADDY_HTTPS_PORT",
+    "CADDY_INGRESS_MODE",
+    "CADDY_ALLOW_UI",
+    "CADDY_MAX_REQUEST_MB",
+    "CADDY_DOCKER_IMAGE",
     "LITELLM_DOCKER_IMAGE",
     "VLLM_DOCKER_IMAGE",
     "VLLM_MODEL_VOLUME",
@@ -1053,7 +1061,8 @@ def _warn(text: str) -> str:
 def _print_socket_migration_notice() -> None:
     print(
         _warn(
-            "WARNING: LiteLLM host ingress relies on UFW rules. The vLLM socket launcher rejects "
+            "WARNING: Caddy uses host networking; restrict access with host firewall rules. "
+            "The vLLM socket launcher rejects "
             "privileged containers and shared IPC. Run "
             "harinezumigel-llm-stack --check-config "
             "before starting models."
@@ -1156,10 +1165,31 @@ def _valid_model_root(value: str) -> bool:
 
 def _valid_ip_address(value: str) -> bool:
     try:
-        ipaddress.ip_address(value)
+        address = ipaddress.ip_address(value)
     except ValueError:
         return False
-    return True
+    return not isinstance(address, ipaddress.IPv6Address) or address.scope_id is None
+
+
+def _valid_ingress_port(value: str) -> bool:
+    if not value.isascii() or not value.isdigit():
+        return False
+    try:
+        return 1024 <= int(value) <= 65535
+    except ValueError:
+        return False
+
+
+def _print_ingress_urls(values: dict[str, str]) -> None:
+    address = ipaddress.ip_address(values["CADDY_BIND_HOST"])
+    host = "<host-ip>" if address.is_unspecified else (
+        f"[{address}]" if address.version == 6 else str(address)
+    )
+    mode = values["CADDY_INGRESS_MODE"]
+    for scheme, setting in (("http", "CADDY_HTTP_PORT"), ("https", "CADDY_HTTPS_PORT")):
+        enabled = mode in (scheme, "both")
+        print(f"{scheme.upper()} URL: {scheme}://{host}:{values[setting]}/v1 "
+              f"({'enabled' if enabled else 'disabled'})")
 
 
 def run_setup(install_dir: Path) -> None:
@@ -1230,7 +1260,7 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     print(_heading("Every value below can be overridden."))
     print(
         "Press Enter to accept a suggested value shown in brackets, or type "
-        "your own value. The LiteLLM bind host must be entered explicitly. "
+        "your own value. The Caddy bind host must be entered explicitly. "
         "Everything can also be changed later "
         f"in {install_dir / 'config'}."
     )
@@ -1242,34 +1272,58 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
         _valid_model_root,
     )
     print()
-    print(_heading("LiteLLM bind address (deployment specific)"))
+    print(_heading("Caddy bind address (deployment specific)"))
     print(
-        "Clients connect to LiteLLM at http://<bind host>:<port>/v1. "
+        "Clients connect through Caddy at the configured HTTP or HTTPS port. "
         "This address depends on YOUR network: 127.0.0.1 "
         "permits host-local clients only.\nFor access from outside this host, "
         "specify an IP address assigned to this host and ensure the host is "
         "reachable over the network. Restrict LAN access with firewall rules."
     )
-    if current["LITELLM_BIND_HOST"] == EXAMPLE_BIND_HOST:
+    if current["CADDY_BIND_HOST"] == EXAMPLE_BIND_HOST:
         print(
             _warn(
                 f"The example value {EXAMPLE_BIND_HOST} is a placeholder, not "
                 "your address. Enter this host's IP (see: ip -brief addr)."
             )
         )
-    values["LITELLM_BIND_HOST"] = _ask_value(
-        "LiteLLM bind host (127.0.0.1 or External IP of this host)",
+    values["CADDY_BIND_HOST"] = _ask_value(
+        "Caddy bind host (127.0.0.1 or External IP of this host)",
         "",
         _valid_ip_address,
         highlight="127.0.0.1 or External IP of this host",
     )
-    values["LITELLM_PORT"] = _ask_value(
-        "LiteLLM port",
-        current["LITELLM_PORT"],
-        lambda value: value.isascii()
-        and value.isdigit()
-        and 1 <= int(value) <= 65535,
+    values["CADDY_HTTP_PORT"] = _ask_value(
+        "Caddy HTTP port (used in http or both mode)",
+        current["CADDY_HTTP_PORT"],
+        _valid_ingress_port,
     )
+    values["CADDY_INGRESS_MODE"] = _ask_value(
+        "Caddy ingress mode (https, both, or http)",
+        current["CADDY_INGRESS_MODE"],
+        lambda value: value in ("https", "both", "http"),
+    )
+    if values["CADDY_INGRESS_MODE"] in ("https", "both"):
+        if ipaddress.ip_address(values["CADDY_BIND_HOST"]).is_unspecified:
+            print(_warn("HTTPS requires a specific bind IP, not a wildcard."))
+            values["CADDY_BIND_HOST"] = _ask_value(
+                "Caddy bind host (specific IP required for HTTPS)",
+                "",
+                lambda value: _valid_ip_address(value)
+                and not ipaddress.ip_address(value).is_unspecified,
+            )
+    values["CADDY_HTTPS_PORT"] = _ask_value(
+        "Caddy HTTPS port (used in https or both mode)",
+        current["CADDY_HTTPS_PORT"],
+        lambda value: _valid_ingress_port(value)
+        and (
+            values["CADDY_INGRESS_MODE"] != "both"
+            or int(value) != int(values["CADDY_HTTP_PORT"])
+        ),
+    )
+    if values["CADDY_INGRESS_MODE"] in ("http", "both"):
+        print(_warn("WARNING: HTTP sends API keys and requests without encryption."))
+    _print_ingress_urls(values)
     print(
         "Select a vLLM image compatible with your NVIDIA driver; verify its digest.\n"
         "This is the shared image used by all defined models unless explicitly "
@@ -1410,6 +1464,8 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
             print(f"Updated {path}; backup: {backup}")
     if "LOCAL_VLLM_API_KEY" in changed or updated_yaml != yaml_text:
         print("Recreate affected existing vLLM containers to apply the changes.")
+    if any(key in changed for key in ("CADDY_BIND_HOST", "CADDY_HTTP_PORT", "CADDY_HTTPS_PORT", "CADDY_INGRESS_MODE")):
+        print("Recreate Caddy to apply ingress changes: harinezumigel-llm-stack caddy --start --recreate")
     print(_heading("Review before starting:"))
     print(f"Model root: {values['MODEL_ROOT']}")
     print(f"Configuration: {yaml_path}")

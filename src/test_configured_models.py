@@ -7,13 +7,15 @@ import json
 import math
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import time
 from typing import Any, cast
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import BaseHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
+from hls_caddy import CaddyIngressConfig
 from hls_paths import validate_install_dir
 from hls_terminal import (
     print_banner,
@@ -85,7 +87,10 @@ def _running_backends() -> list[str]:
     return [name for name in result.stdout.splitlines() if name.startswith("vllm-")]
 
 
-def _request(url: str, key: str, payload: dict[str, Any] | None = None) -> Any:
+def _request(
+    url: str, key: str, payload: dict[str, Any] | None = None,
+    *, tls_context: ssl.SSLContext | None = None,
+) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(
         url,
@@ -95,17 +100,22 @@ def _request(url: str, key: str, payload: dict[str, Any] | None = None) -> Any:
             "Content-Type": "application/json",
         },
     )
-    with build_opener(ProxyHandler({})).open(request, timeout=120) as response:
+    handlers: list[BaseHandler] = [ProxyHandler({})]
+    if tls_context is not None:
+        handlers.append(HTTPSHandler(context=tls_context))
+    with build_opener(*handlers).open(request, timeout=120) as response:
         return json.load(response)
 
 
-def _wait_for_proxy(base: str, key: str, timeout: float) -> None:
+def _wait_for_proxy(
+    base: str, key: str, timeout: float, *, tls_context: ssl.SSLContext | None = None
+) -> None:
     """Wait for LiteLLM's model-list endpoint to respond after startup."""
     deadline = time.monotonic() + timeout
     last_error: OSError | ValueError | None = None
     while True:
         try:
-            _request(f"{base}/v1/models", key)
+            _request(f"{base}/v1/models", key, tls_context=tls_context)
             return
         except (OSError, ValueError) as error:
             last_error = error
@@ -134,7 +144,10 @@ def _normalize_model_selections(selections: list[str] | None) -> list[str] | Non
     return names or None
 
 
-def _test_model(base: str, key: str, model: Any, max_tokens: int) -> str:
+def _test_model(
+    base: str, key: str, model: Any, max_tokens: int,
+    *, tls_context: ssl.SSLContext | None = None,
+) -> str:
     """Call the endpoint appropriate for this model and validate its response."""
     mode = str(model.model_info.get("mode", "inference")).lower()
     if mode == "embedding":
@@ -142,6 +155,7 @@ def _test_model(base: str, key: str, model: Any, max_tokens: int) -> str:
             f"{base}/v1/embeddings",
             key,
             {"model": model.name, "input": "A short model availability check."},
+            tls_context=tls_context,
         )
         raw_embedding = response["data"][0]["embedding"]
         if not isinstance(raw_embedding, list) or not raw_embedding:
@@ -161,6 +175,7 @@ def _test_model(base: str, key: str, model: Any, max_tokens: int) -> str:
                     "An unrelated document about gardening.",
                 ],
             },
+            tls_context=tls_context,
         )
         raw_results = response["results"]
         if not isinstance(raw_results, list) or not raw_results:
@@ -182,6 +197,7 @@ def _test_model(base: str, key: str, model: Any, max_tokens: int) -> str:
             "max_tokens": min(model.max_output_tokens, max_tokens),
             "stream": False,
         },
+        tls_context=tls_context,
     )
     content = response["choices"][0]["message"].get("content")
     if not isinstance(content, str) or not content.strip():
@@ -302,14 +318,16 @@ def _main() -> int:
     key = os.environ.get("LITELLM_MASTER_KEY", "")
     if not key:
         raise RuntimeError("LITELLM_MASTER_KEY is required")
-    host = stack.config.litellm_bind_host
-    if host == "0.0.0.0":
-        host = "127.0.0.1"
-    elif host == "::":
-        host = "::1"
-    if ":" in host:
-        host = f"[{host}]"
-    base = f"http://{host}:{stack.config.litellm_port}"
+    ingress = CaddyIngressConfig.from_environment(
+        stack.config.caddy_bind_host, stack.config.caddy_http_port, os.environ
+    )
+    host = ingress.bind_host
+    if ingress.mode == "http" and host in ("0.0.0.0", "::"):
+        host = "127.0.0.1" if host == "0.0.0.0" else "::1"
+    url_host = f"[{host}]" if ":" in host else host
+    scheme = "http" if ingress.mode == "http" else "https"
+    port = ingress.http_port if scheme == "http" else ingress.https_port
+    base = f"{scheme}://{url_host}:{port}"
     failed = bool(results)
     try:
         print("\nStopping LiteLLM and all configured model backends before testing.")
@@ -321,11 +339,19 @@ def _main() -> int:
                 "--stop': " + ", ".join(running)
             )
 
-        print("\nStarting LiteLLM for API checks.")
+        print("\nStarting Caddy and LiteLLM for API checks.")
+        _run_launcher("caddy", "--start")
         _run_launcher("litellm", "--start")
+        tls_context = None
+        if scheme == "https":
+            ca = (
+                launcher.INSTALLED_BASE / "ingress" / "data" / "caddy" /
+                "pki" / "authorities" / "local" / "root.crt"
+            )
+            tls_context = ssl.create_default_context(cafile=str(ca))
         proxy_status = "FAIL"
         try:
-            _wait_for_proxy(base, key, args.startup_timeout)
+            _wait_for_proxy(base, key, args.startup_timeout, tls_context=tls_context)
             proxy_status = "PASS"
             print("PASS LiteLLM: model-list API responded.")
         finally:
@@ -345,7 +371,7 @@ def _main() -> int:
                 if args.recreate:
                     options.append("--recreate")
                 _run_launcher(model.name, *options)
-                result = _test_model(base, key, model, args.max_tokens)
+                result = _test_model(base, key, model, args.max_tokens, tls_context=tls_context)
                 status = "PASS"
                 print(f"PASS {model.name}: {result}")
             except (
@@ -371,7 +397,7 @@ def _main() -> int:
                 if _running_backends():
                     raise RuntimeError("Backend still running after stop; aborting")
     finally:
-        print("\nStopping LiteLLM and model backends.")
+        print("\nStopping Caddy, LiteLLM and model backends.")
         _run_launcher("all", "--stop")
         print("\n=== Model check summary ===")
         status_colors = {"PASS": "32", "FAIL": "31", "SKIP": "33"}
@@ -381,7 +407,7 @@ def _main() -> int:
                 status, code=status_colors[status.partition(":")[0]]
             )
             print(f"{label}: {outcome}")
-        print("LiteLLM and configured model backends were stopped.")
+        print("Caddy, LiteLLM and configured model backends were stopped.")
     return 1 if failed else 0
 
 
