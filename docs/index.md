@@ -27,6 +27,10 @@ another Linux distribution.
 Setup also installs [test_configured_models.py](#test_configured_modelspy) for
 sequential API smoke tests through LiteLLM.
 
+## Architecture overview
+See the [architecture chart](https://github.com/HarinezumIgel/harinezumigel-llm-stack/blob/main/ARCH_CHART.md)
+for the request path and the host-side orchestrator.
+
 ## Contents
 
 - [Recent changes](#recent-changes)
