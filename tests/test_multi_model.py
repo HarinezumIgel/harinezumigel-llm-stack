@@ -1551,6 +1551,47 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("--check-config", text)
         self.assertNotIn("model_info.context_length", text)
 
+    def test_status_ignores_only_unavailable_tag_discovery(self):
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        tag_notice = (
+            "Image tag check: Could not resolve tags for 'vllm/test': unavailable.\n"
+            "No newer-tag suggestions are available."
+        )
+        cases = (
+            ("tag-only", "", None, False),
+            ("partial-tags", "", None, False),
+            ("config-warning", "UNUSED_PORT=9000\n", None, True),
+            ("image-warning", "", "Image update: remote digest differs from the local image", True),
+            ("config-error", "UNUSED_PORT=invalid\n", None, True),
+        )
+        for name, env_extra, image_warning, expected in cases:
+            with self.subTest(case=name):
+                self.check_env(env_extra)
+                self.output.seek(0)
+                self.output.truncate()
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    patch.object(
+                        runtime_deps, "run_command",
+                        return_value=subprocess.CompletedProcess([], 0, "sha256:image", ""),
+                    ),
+                    patch.object(app.PreflightChecks, "check_image_update", return_value=image_warning),
+                    patch.object(
+                        app.PreflightChecks, "check_newer_image_tags",
+                        return_value=tag_notice,
+                        side_effect=[None, tag_notice, None] if name == "partial-tags" else None,
+                    ),
+                    patch.object(self.stack, "show_status") as show,
+                ):
+                    self.run_command("--status")
+                show.assert_called_once()
+                self.assertEqual(
+                    "WARNING: Configuration issues detected" in self.output.getvalue(),
+                    expected,
+                )
+
     def test_status_shows_connections_without_loading_full_models(self):
         self.check_env()
         self.data["model_list"][0]["model_info"]["mode"] = "embedding"

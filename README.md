@@ -907,6 +907,8 @@ tags were inspected for platform support. These filters do not verify model
 or NVIDIA driver compatibility.
 
 `--status` runs the configuration check and continues even if it reports issues.
+Unavailable image-tag discovery alone does not trigger its configuration-issues
+warning; use `--check-config` to see tag-discovery details.
 Readiness is inferred from startup logs, not current API health; inaccessible
 or unidentifiable logs result in `unknown`. vLLM recognizes both Uvicorn and
 Rust frontend startup-complete messages, including ANSI-colored logs.

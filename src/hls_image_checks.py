@@ -16,6 +16,7 @@ IMAGE_DOWNLOAD_LICENSE_NOTICE = (
     "Before downloading, review and accept the image publisher's license terms "
     "and any required access agreement."
 )
+IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX = "Image tag check: Could not resolve tags"
 
 
 class CommandRunner(Protocol):
@@ -684,6 +685,6 @@ class ImageTagChecker(ImageCheckHelpers):
     @staticmethod
     def _tag_discovery_notice(image: str, reason: str) -> str:
         return (
-            f"Image tag check: Could not resolve tags for {image!r}: {reason}.\n"
+            f"{IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX} for {image!r}: {reason}.\n"
             "No newer-tag suggestions are available."
         )

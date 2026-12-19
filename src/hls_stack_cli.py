@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 
 import hls_stack_support as dependencies
+from hls_image_checks import IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX
 from hls_stack_base import StackBase
 from hls_stack_support import ModelDeployment
 
@@ -582,7 +583,11 @@ class StackCLI(StackBase):
         self._startup_image_updates_checked.clear()
         if getattr(args, "status", False):
             report = self.check_config()
-            if report.errors or report.warnings:
+            if report.errors or any(
+                not item.startswith(IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX)
+                for warning in report.warnings
+                for item in warning.split("\nWARNING: ")
+            ):
                 dependencies.print(
                     dependencies.terminal_style(
                         f"WARNING: Configuration issues detected; run {dependencies.program_name()} --check-config for details.",
@@ -691,7 +696,9 @@ class StackCLI(StackBase):
                 )
             unresolved_tags = sum(
                 any(
-                    line.removeprefix("WARNING: ").startswith("Image tag check:")
+                    line.removeprefix("WARNING: ").startswith(
+                        IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX
+                    )
                     for warning_index in group.warnings
                     for line in report.warnings[warning_index].splitlines()
                 )
