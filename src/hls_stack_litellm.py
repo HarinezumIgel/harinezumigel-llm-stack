@@ -64,7 +64,8 @@ class StackLitellm(StackBase):
             fields.get("LoadState") != "loaded"
             or fields.get("Transient") != "yes"
             or fields.get("Description") != description
-            or state not in (
+            or state
+            not in (
                 "active",
                 "inactive",
                 "failed",
@@ -73,7 +74,9 @@ class StackLitellm(StackBase):
                 "reloading",
             )
         ):
-            raise RuntimeError(f"Refusing to manage unrecognized ingress service {unit}")
+            raise RuntimeError(
+                f"Refusing to manage unrecognized ingress service {unit}"
+            )
         return state
 
     def _stop_litellm_ingress(self, *, dry_run: bool) -> None:
@@ -123,11 +126,15 @@ class StackLitellm(StackBase):
         if isinstance(callbacks_value, str):
             callbacks_value = [callbacks_value]
         if not isinstance(callbacks_value, list):
-            raise RuntimeError("litellm_settings.callbacks must be a string or list of strings")
+            raise RuntimeError(
+                "litellm_settings.callbacks must be a string or list of strings"
+            )
         callbacks: list[str] = []
         for item in cast("list[object]", callbacks_value):
             if not isinstance(item, str):
-                raise RuntimeError("litellm_settings.callbacks must be a string or list of strings")
+                raise RuntimeError(
+                    "litellm_settings.callbacks must be a string or list of strings"
+                )
             callbacks.append(item)
         callback = "hls_litellm_socket.socket_handler"
         if callback not in callbacks:
@@ -166,7 +173,9 @@ class StackLitellm(StackBase):
         identity.update(text.encode("utf-8"))
         identity.update(self.config.litellm_docker_image.encode("utf-8"))
         for key in sorted(keys):
-            identity.update(key.encode("utf-8") + b"\0" + os.environ[key].encode("utf-8") + b"\0")
+            identity.update(
+                key.encode("utf-8") + b"\0" + os.environ[key].encode("utf-8") + b"\0"
+            )
         for module in ("hls_litellm_socket.py", "hls_unix_sockets.py"):
             identity.update(Path(__file__).resolve().with_name(module).read_bytes())
         return text, sorted(keys), identity.hexdigest()
@@ -175,7 +184,10 @@ class StackLitellm(StackBase):
         self, container_id: str, fingerprint: str, env_keys: list[str], image_id: str
     ) -> None:
         """Verify the immutable configuration and isolation before reuse."""
-        result = dependencies.run_command(["docker", "inspect", "-f", "{{json .}}", container_id], capture=True)
+        result = dependencies.run_command(
+            ["docker", "inspect", "-f", "{{json .}}", container_id], capture=True
+        )
+        fingerprint_differs = False
         try:
             if result.returncode:
                 raise ValueError(result.stderr.strip() or "Docker inspect failed")
@@ -184,12 +196,19 @@ class StackLitellm(StackBase):
             config = data["Config"]
             mounts = data["Mounts"]
             image_result = dependencies.run_command(
-                ["docker", "image", "inspect", "--format={{json .Config.Env}}",
-                 self.config.litellm_docker_image],
+                [
+                    "docker",
+                    "image",
+                    "inspect",
+                    "--format={{json .Config.Env}}",
+                    self.config.litellm_docker_image,
+                ],
                 capture=True,
             )
             if image_result.returncode:
-                raise ValueError(f"Cannot inspect image environment: {image_result.stderr.strip()}")
+                raise ValueError(
+                    f"Cannot inspect image environment: {image_result.stderr.strip()}"
+                )
             image_env: object = json.loads(image_result.stdout)
             if image_env is None:
                 image_env = []
@@ -204,43 +223,99 @@ class StackLitellm(StackBase):
                     raise ValueError("Duplicate image environment key")
                 expected_env[key] = value
             expected_env.update({key: os.environ[key] for key in env_keys})
-            expected_env.update({
-                "PYTHONPATH": "/plugin",
-                "HOME": "/tmp",
-                "HLS_PROXY_CONFIG": "/plugin/config.yaml",
-                "HLS_PROXY_SOCKET_ROOT": "/s",
-                "CONFIG_FILE_PATH": "/plugin/config.yaml",
-                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-            })
+            expected_env.update(
+                {
+                    "PYTHONPATH": "/plugin",
+                    "HOME": "/tmp",
+                    "HLS_PROXY_CONFIG": "/plugin/config.yaml",
+                    "HLS_PROXY_SOCKET_ROOT": "/s",
+                    "CONFIG_FILE_PATH": "/plugin/config.yaml",
+                    "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                }
+            )
             actual_env = dict(item.split("=", 1) for item in config["Env"])
             root = dependencies.INSTALLED_BASE / "sockets"
             expected = {
                 (str(root), "/s", False),
                 (str(root / "proxy"), "/s/proxy", True),
-                (str(dependencies.INSTALLED_BASE / "config" / ".litellm-runtime.yaml"), "/plugin/config.yaml", False),
-                (str(Path(__file__).resolve().with_name("hls_litellm_socket.py")), "/plugin/hls_litellm_socket.py", False),
-                (str(Path(__file__).resolve().with_name("hls_unix_sockets.py")), "/plugin/hls_unix_sockets.py", False),
+                (
+                    str(
+                        dependencies.INSTALLED_BASE / "config" / ".litellm-runtime.yaml"
+                    ),
+                    "/plugin/config.yaml",
+                    False,
+                ),
+                (
+                    str(Path(__file__).resolve().with_name("hls_litellm_socket.py")),
+                    "/plugin/hls_litellm_socket.py",
+                    False,
+                ),
+                (
+                    str(Path(__file__).resolve().with_name("hls_unix_sockets.py")),
+                    "/plugin/hls_unix_sockets.py",
+                    False,
+                ),
             }
-            actual = {(m["Source"], m["Destination"], m["RW"]) for m in mounts if m["Type"] == "bind"}
-            require_container_settings([
-                ("configuration fingerprint", config["Labels"].get(dependencies.LITELLM_CONFIG_LABEL) == fingerprint, True),
-                ("image", config["Image"], self.config.litellm_docker_image),
-                ("image ID", data["Image"], image_id),
-                ("user", config["User"], f"{os.getuid()}:{os.getgid()}"),
-                ("entrypoint", config["Entrypoint"], ["/app/.venv/bin/uvicorn"]),
-                ("command", config["Cmd"], [
-                    "litellm.proxy.proxy_server:app", "--uds", "/s/proxy/model.sock"
-                ]),
-                ("environment matches image and configuration (values redacted)",
-                 len(actual_env) == len(config["Env"]) and actual_env == expected_env, True),
-                *sandbox_settings(host, network_mode="none", tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"}),
-                ("network attachments are isolated", not (set(data["NetworkSettings"]["Networks"]) - {"none"}), True),
-                ("mount count", len(mounts), len(expected)),
-                ("bind mounts", sorted(actual), sorted(expected)),
-            ])
+            actual = {
+                (m["Source"], m["Destination"], m["RW"])
+                for m in mounts
+                if m["Type"] == "bind"
+            }
+            fingerprint_differs = (
+                config["Labels"].get(dependencies.LITELLM_CONFIG_LABEL) != fingerprint
+            )
+            require_container_settings(
+                [
+                    (
+                        "configuration fingerprint",
+                        not fingerprint_differs,
+                        True,
+                    ),
+                    ("image", config["Image"], self.config.litellm_docker_image),
+                    ("image ID", data["Image"], image_id),
+                    ("user", config["User"], f"{os.getuid()}:{os.getgid()}"),
+                    ("entrypoint", config["Entrypoint"], ["/app/.venv/bin/uvicorn"]),
+                    (
+                        "command",
+                        config["Cmd"],
+                        [
+                            "litellm.proxy.proxy_server:app",
+                            "--uds",
+                            "/s/proxy/model.sock",
+                        ],
+                    ),
+                    (
+                        "environment matches image and configuration (values redacted)",
+                        len(actual_env) == len(config["Env"])
+                        and actual_env == expected_env,
+                        True,
+                    ),
+                    *sandbox_settings(
+                        host,
+                        network_mode="none",
+                        tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
+                    ),
+                    (
+                        "network attachments are isolated",
+                        not (set(data["NetworkSettings"]["Networks"]) - {"none"}),
+                        True,
+                    ),
+                    ("mount count", len(mounts), len(expected)),
+                    ("bind mounts", sorted(actual), sorted(expected)),
+                ]
+            )
         except (ValueError, KeyError, TypeError, OSError) as exc:
+            hint = (
+                " A configured model or LiteLLM configuration value, referenced "
+                "environment value, image, or socket integration may have changed, "
+                "or the container's configuration record may be missing; "
+                "review the configuration before recreating;"
+                if fingerprint_differs
+                else ""
+            )
             raise RuntimeError(
-                f"Cannot reuse LiteLLM container: {exc}; use --start --recreate"
+                f"Cannot reuse LiteLLM container: {exc};{hint} "
+                f"use {dependencies.program_name()} litellm --start --recreate"
             ) from exc
 
     @staticmethod
@@ -248,7 +323,8 @@ class StackLitellm(StackBase):
         directory = dependencies.open_directory_no_symlinks(path.parent)
         try:
             fd = os.open(
-                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
                 dir_fd=directory,
             )
             with os.fdopen(fd, "r", encoding="utf-8") as file:
@@ -261,7 +337,7 @@ class StackLitellm(StackBase):
                 ):
                     raise RuntimeError(
                         "Proxy runtime configuration differs or has unsafe ownership or permissions; "
-                        "use --start --recreate"
+                        f"use {dependencies.program_name()} litellm --start --recreate"
                     )
         finally:
             os.close(directory)
@@ -282,7 +358,9 @@ class StackLitellm(StackBase):
         proxy = self._managed_litellm_container()
         if proxy and not recreate:
             self._validate_proxy_container(proxy[0], fingerprint, env_keys, image_id)
-            config_path = dependencies.INSTALLED_BASE / "config" / ".litellm-runtime.yaml"
+            config_path = (
+                dependencies.INSTALLED_BASE / "config" / ".litellm-runtime.yaml"
+            )
             self._validate_proxy_runtime_file(config_path, text)
         dependencies.validate_socket_root(dependencies.INSTALLED_BASE / "sockets")
         self._litellm_ingress_state()
@@ -315,12 +393,24 @@ class StackLitellm(StackBase):
     def _print_litellm_container_settings(self) -> None:
         dependencies.print("LiteLLM required container settings:")
         dependencies.print(f"  Image: {self.config.litellm_docker_image}")
-        dependencies.print(f"  User: {os.getuid()}:{os.getgid()}; network: none; IPC: private")
-        dependencies.print("  Read-only root; all capabilities dropped; no-new-privileges; PID limit: 128")
-        dependencies.print("  Not privileged; no added capabilities, published ports or devices; private PID namespace")
-        dependencies.print("  Restart policy: no; automatic removal: false; environment verified without showing secrets")
-        dependencies.print("  tmpfs: /tmp (64m, noexec, nosuid); Docker logs: json-file, 10m x 3")
-        dependencies.print("  Mounts: backend sockets read-only; proxy socket writable; config and plugins read-only")
+        dependencies.print(
+            f"  User: {os.getuid()}:{os.getgid()}; network: none; IPC: private"
+        )
+        dependencies.print(
+            "  Read-only root; all capabilities dropped; no-new-privileges; PID limit: 128"
+        )
+        dependencies.print(
+            "  Not privileged; no added capabilities, published ports or devices; private PID namespace"
+        )
+        dependencies.print(
+            "  Restart policy: no; automatic removal: false; environment verified without showing secrets"
+        )
+        dependencies.print(
+            "  tmpfs: /tmp (64m, noexec, nosuid); Docker logs: json-file, 10m x 3"
+        )
+        dependencies.print(
+            "  Mounts: backend sockets read-only; proxy socket writable; config and plugins read-only"
+        )
 
     def _create_litellm_container(
         self, text: str, env_keys: list[str], fingerprint: str, socket_path: Path
@@ -341,37 +431,72 @@ class StackLitellm(StackBase):
             temporary_path.unlink(missing_ok=True)
         root = dependencies.INSTALLED_BASE / "sockets"
         command = [
-            "docker", "run", "-d", "--pull=never", "--name", dependencies.litellm_container_name(),
-            "--label", f"{dependencies.LITELLM_CONTAINER_LABEL}={dependencies.litellm_container_identity()}",
-            "--label", f"{dependencies.LITELLM_CONFIG_LABEL}={fingerprint}",
-            "--network=none", "--ipc=private", "--user", f"{os.getuid()}:{os.getgid()}",
-            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--pids-limit", "128",
-            "--log-driver=json-file", "--log-opt=max-size=10m", "--log-opt=max-file=3",
-            "--mount", f"type=bind,src={root},dst=/s,readonly",
-            "--mount", f"type=bind,src={socket_path.parent},dst=/s/proxy",
-            "--mount", f"type=bind,src={config_path},dst=/plugin/config.yaml,readonly",
+            "docker",
+            "run",
+            "-d",
+            "--pull=never",
+            "--name",
+            dependencies.litellm_container_name(),
+            "--label",
+            f"{dependencies.LITELLM_CONTAINER_LABEL}={dependencies.litellm_container_identity()}",
+            "--label",
+            f"{dependencies.LITELLM_CONFIG_LABEL}={fingerprint}",
+            "--network=none",
+            "--ipc=private",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "--pids-limit",
+            "128",
+            "--log-driver=json-file",
+            "--log-opt=max-size=10m",
+            "--log-opt=max-file=3",
+            "--mount",
+            f"type=bind,src={root},dst=/s,readonly",
+            "--mount",
+            f"type=bind,src={socket_path.parent},dst=/s/proxy",
+            "--mount",
+            f"type=bind,src={config_path},dst=/plugin/config.yaml,readonly",
         ]
         for module in ("hls_litellm_socket.py", "hls_unix_sockets.py"):
             source = Path(__file__).resolve().with_name(module)
-            command.extend(["--mount", f"type=bind,src={source},dst=/plugin/{module},readonly"])
+            command.extend(
+                ["--mount", f"type=bind,src={source},dst=/plugin/{module},readonly"]
+            )
         for env in env_keys:
             command.extend(["--env", env])
         for env in (
-            "PYTHONPATH=/plugin", "HOME=/tmp", "HLS_PROXY_CONFIG=/plugin/config.yaml",
-            "HLS_PROXY_SOCKET_ROOT=/s", "CONFIG_FILE_PATH=/plugin/config.yaml",
+            "PYTHONPATH=/plugin",
+            "HOME=/tmp",
+            "HLS_PROXY_CONFIG=/plugin/config.yaml",
+            "HLS_PROXY_SOCKET_ROOT=/s",
+            "CONFIG_FILE_PATH=/plugin/config.yaml",
             "LITELLM_LOCAL_MODEL_COST_MAP=True",
         ):
             command.extend(["--env", env])
-        command.extend([
-            "--entrypoint", "/app/.venv/bin/uvicorn", self.config.litellm_docker_image,
-            "litellm.proxy.proxy_server:app", "--uds", "/s/proxy/model.sock",
-        ])
+        command.extend(
+            [
+                "--entrypoint",
+                "/app/.venv/bin/uvicorn",
+                self.config.litellm_docker_image,
+                "litellm.proxy.proxy_server:app",
+                "--uds",
+                "/s/proxy/model.sock",
+            ]
+        )
         return dependencies.run_command(command, capture=True)
 
     def start_litellm(
-        self, *, dry_run: bool = False, follow_log: bool = False,
-        recreate: bool = False, timeout: float = 900,
+        self,
+        *,
+        dry_run: bool = False,
+        follow_log: bool = False,
+        recreate: bool = False,
+        timeout: float = 900,
     ) -> None:
         """Start only the isolated proxy; ingress is managed separately."""
         started_container: str | None = None
@@ -381,7 +506,9 @@ class StackLitellm(StackBase):
                 recreate=recreate
             )
             socket_path = dependencies.litellm_socket_path()
-            dependencies.print(f"LiteLLM container: {dependencies.litellm_container_name()}")
+            dependencies.print(
+                f"LiteLLM container: {dependencies.litellm_container_name()}"
+            )
             dependencies.print(f"Socket: {socket_path}")
             if dry_run:
                 dependencies.print("Dry run only. LiteLLM was not started.")
@@ -389,10 +516,16 @@ class StackLitellm(StackBase):
             self._stop_litellm_ingress(dry_run=False)
             if proxy and recreate:
                 self.stop_litellm()
-                result = dependencies.run_command(["docker", "rm", proxy[0]], capture=True)
+                result = dependencies.run_command(
+                    ["docker", "rm", proxy[0]], capture=True
+                )
                 if result.returncode:
-                    raise RuntimeError(f"Cannot remove LiteLLM container: {result.stderr.strip()}")
-                dependencies.print("Recreation removed the previous LiteLLM container and its Docker logs.")
+                    raise RuntimeError(
+                        f"Cannot remove LiteLLM container: {result.stderr.strip()}"
+                    )
+                dependencies.print(
+                    "Recreation removed the previous LiteLLM container and its Docker logs."
+                )
                 proxy = None
             active_container_id = proxy[0] if proxy else None
             if proxy and proxy[1] == "running":
@@ -401,19 +534,27 @@ class StackLitellm(StackBase):
             else:
                 dependencies.prepare_model_socket(socket_path)
                 if proxy:
-                    result = dependencies.run_command(["docker", "start", proxy[0]], capture=True)
+                    result = dependencies.run_command(
+                        ["docker", "start", proxy[0]], capture=True
+                    )
                 else:
                     result = self._create_litellm_container(
                         text, env_keys, fingerprint, socket_path
                     )
                 if result.returncode:
-                    raise RuntimeError(f"Cannot start LiteLLM container: {result.stderr.strip()}")
+                    raise RuntimeError(
+                        f"Cannot start LiteLLM container: {result.stderr.strip()}"
+                    )
                 container_id = result.stdout.strip()
                 if not re.fullmatch(r"[0-9a-f]{64}", container_id):
-                    raise RuntimeError("Docker returned an invalid LiteLLM container ID")
+                    raise RuntimeError(
+                        "Docker returned an invalid LiteLLM container ID"
+                    )
                 active_container_id = container_id
                 started_container = container_id
-                self._wait_for_litellm_socket(container_id, socket_path, timeout=timeout)
+                self._wait_for_litellm_socket(
+                    container_id, socket_path, timeout=timeout
+                )
                 started_container = None
                 dependencies.print("LiteLLM started.")
             log_path = (
@@ -427,9 +568,13 @@ class StackLitellm(StackBase):
         except (RuntimeError, ValueError, OSError) as exc:
             dependencies.print(f"ERROR: Cannot start LiteLLM: {exc}")
             if started_container is not None:
-                result = dependencies.run_command(["docker", "stop", started_container], capture=True)
+                result = dependencies.run_command(
+                    ["docker", "stop", started_container], capture=True
+                )
                 if result.returncode:
-                    dependencies.print(f"ERROR: Could not stop failed LiteLLM container: {result.stderr.strip()}")
+                    dependencies.print(
+                        f"ERROR: Could not stop failed LiteLLM container: {result.stderr.strip()}"
+                    )
             sys.exit(1)
 
     def _find_litellm_pids(self) -> list[str]:
@@ -522,28 +667,47 @@ class StackLitellm(StackBase):
             dependencies.print("No running managed LiteLLM container found.")
             return
         container_id = proxy[0]
-        dependencies.print(f"\n=== Stopping LiteLLM: {dependencies.litellm_container_name()} ({container_id[:12]}) ===")
+        dependencies.print(
+            f"\n=== Stopping LiteLLM: {dependencies.litellm_container_name()} ({container_id[:12]}) ==="
+        )
         if dry_run:
             dependencies.print("Dry run only. LiteLLM was not stopped.")
             return
-        result = dependencies.run_command(["docker", "stop", container_id], capture=True)
+        result = dependencies.run_command(
+            ["docker", "stop", container_id], capture=True
+        )
         if result.returncode != 0:
             dependencies.print("ERROR: Failed to stop LiteLLM container")
             dependencies.print(result.stderr.strip())
             sys.exit(1)
+
         def remaining() -> list[str]:
             inspected = dependencies.run_command(
                 ["docker", "inspect", "-f", "{{.State.Status}}", container_id],
                 capture=True,
             )
             if inspected.returncode:
-                dependencies.print(f"ERROR: Cannot verify LiteLLM container state: {inspected.stderr.strip()}")
+                dependencies.print(
+                    f"ERROR: Cannot verify LiteLLM container state: {inspected.stderr.strip()}"
+                )
                 sys.exit(1)
             state = inspected.stdout.strip()
-            if state not in ("created", "running", "paused", "restarting", "removing", "exited", "dead"):
-                dependencies.print(f"ERROR: Unexpected LiteLLM container state: {state!r}")
+            if state not in (
+                "created",
+                "running",
+                "paused",
+                "restarting",
+                "removing",
+                "exited",
+                "dead",
+            ):
+                dependencies.print(
+                    f"ERROR: Unexpected LiteLLM container state: {state!r}"
+                )
                 sys.exit(1)
-            return [container_id] if state in ("running", "restarting", "paused") else []
+            return (
+                [container_id] if state in ("running", "restarting", "paused") else []
+            )
 
         self._wait_for_stop(
             "LiteLLM",

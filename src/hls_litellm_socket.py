@@ -49,15 +49,23 @@ class SocketCallback(CustomLogger):
         models: dict[str, tuple[str, str, str, str]] = {}
         socket_names: set[Path] = set()
         for model in data["model_list"]:
-            if not isinstance(model, dict) or not isinstance(model.get("model_name"), str):
+            if not isinstance(model, dict) or not isinstance(
+                model.get("model_name"), str
+            ):
                 raise ValueError("Every proxy model must have a model_name")
             name = model["model_name"]
             params = model.get("litellm_params")
             if not isinstance(params, dict) or not isinstance(params.get("model"), str):
                 raise ValueError(f"Model {name!r} must have a provider model")
             provider, separator, served_name = params["model"].partition("/")
-            if provider not in ("openai", "hosted_vllm") or not separator or not served_name:
-                raise ValueError(f"Model {name!r} has unsupported provider {provider!r}")
+            if (
+                provider not in ("openai", "hosted_vllm")
+                or not separator
+                or not served_name
+            ):
+                raise ValueError(
+                    f"Model {name!r} has unsupported provider {provider!r}"
+                )
             for setting in UNSUPPORTED_ROUTING:
                 if params.get(setting):
                     raise ValueError(f"Model {name!r} does not support {setting}")
@@ -76,7 +84,9 @@ class SocketCallback(CustomLogger):
                 env_name = key.removeprefix("os.environ/")
                 key = os.environ.get(env_name, "")
                 if not key:
-                    raise ValueError(f"Missing API key environment variable {env_name!r}")
+                    raise ValueError(
+                        f"Missing API key environment variable {env_name!r}"
+                    )
             socket_path = model_socket_path(socket_root, name)
             if name in models or socket_path in socket_names:
                 raise ValueError(f"Duplicate model name or socket for {name!r}")
@@ -100,10 +110,7 @@ class SocketCallback(CustomLogger):
         model = data.get("model")
         if not isinstance(model, str) or model not in self._models:
             raise ValueError("Request does not identify a configured socket model")
-        if any(
-            data.get(key)
-            for key in UNSUPPORTED_ROUTING
-        ):
+        if any(data.get(key) for key in UNSUPPORTED_ROUTING):
             raise ValueError("Request fallbacks are unsupported for socket routing")
         provider, socket_path, key, mode = self._models[model]
         data["api_base"] = "http://vllm.invalid" + ("" if mode == "rerank" else "/v1")

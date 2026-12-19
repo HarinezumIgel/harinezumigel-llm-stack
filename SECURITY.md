@@ -6,8 +6,8 @@ Only the latest release receives security fixes.
 
 ## Network Architecture & Security Isolation
 
-The deployment is migrating to per-model Unix sockets. New vLLM containers use
-Docker's `none` network, private IPC, and no published backend ports. Each
+vLLM containers use per-model Unix sockets, Docker's `none` network, private
+IPC, and no published backend ports. Each
 container receives only its own socket directory; the parent socket directory
 is private to the launcher user. This does not isolate a model from data in
 its other mounts or from processes running as that user.
@@ -25,7 +25,6 @@ all capabilities dropped and `no-new-privileges`. Its socket and Caddyfile
 mounts are read-only; its persistent CA data mount is writable and private.
 A read-only socket directory does not prevent Caddy sending requests to LiteLLM.
 These controls reduce exposure, not the consequences of a Caddy compromise.
-Existing port-based containers are not migrated automatically.
 
 On each Caddy and LiteLLM start, the launcher displays the fixed container
 security baseline. It compares reusable containers with the required image
@@ -47,45 +46,17 @@ readiness response.
 
 ### Request path
 
-```text
-  LAN client
-      |  HTTPS (default) or explicitly enabled HTTP
-      v
-  +------------------------------------------------------------+
-  | UFW (host firewall; must allow only trusted clients)       |
-  +------------------------------------------------------------+
-      |
-      v
-  +-----------------------------+   Docker, host network, no published ports
-  | Caddy                       |   CADDY_BIND_HOST, ports
-  |                             |   CADDY_HTTP_PORT / CADDY_HTTPS_PORT
-  | HTTP(S) -> Unix socket      |   HTTP only when explicitly selected
-  +-----------------------------+
-      |  Unix socket  $INSTALL_ROOT/sockets/proxy/model.sock
-      v
-  +-----------------------------+   Docker, network "none",
-  | LiteLLM container           |   no published ports
-  | hls_litellm_socket callback |   master key required
-  +-----------------------------+
-      |  one Unix socket per model  $INSTALL_ROOT/sockets/m-<hash>/model.sock
-      +-------------------+-------------------+
-      v                   v                   v
-  +-----------+       +-----------+       +-----------+  Docker, network "none",
-  | vLLM      |       | vLLM      |       | vLLM      |  private IPC, own socket
-  | model A   |       | model B   |       | model C   |  directory only
-  +-----------+       +-----------+       +-----------+
-
-  Launcher (harinezumigel-llm-stack, runs as your user): reads config/env and
-  config/config.yaml; creates the containers and sockets.
-```
+See the [architecture chart](ARCH_CHART.md) for the request path and the
+orchestrator's control plane.
 
 Only Caddy has host network access; LiteLLM and vLLM use Docker network `none`.
 
 Socket permissions are verified on every startup health check (and when waiting
 for LiteLLM): the socket directory must be owned by the launcher user with mode
-`0700`, the per-socket directory must be mode `0777` and owned by that user, and
-the socket must be a real socket (not a symlink) owned by that user. The
-launcher tightens the socket itself to `0600`. Any deviation aborts startup.
+`0700`, as must each per-socket directory. The socket must be a real socket
+(not a symlink) owned by that user. The launcher tightens the socket itself to
+`0600`. Existing user-owned per-socket directories with mode `0777` are
+tightened to `0700`; other unsafe ownership or permissions abort startup.
 
 Bind `CADDY_BIND_HOST` carefully, use a
 strong `LITELLM_MASTER_KEY`, and restrict access to trusted clients.
@@ -119,7 +90,7 @@ adequate protection for a Docker-published proxy port.
 
 * **Allow access from anywhere (Use with caution):**
 
-  If this option is choosen, protect LiteLLM by a strong `LITELLM_MASTER_KEY` or additional authentication layers:
+  If you choose this option, protect LiteLLM with a strong `LITELLM_MASTER_KEY` or additional authentication layers:
   ```bash
   sudo ufw allow 4443/tcp comment 'Allow public Caddy HTTPS access'
   ```
@@ -143,7 +114,7 @@ trust_remote_code: false
 ```
 
 Both default to `false` when omitted. The socket launcher rejects privileged
-containers and shared host IPC.
+containers and requires private IPC.
 
 - **`trust_remote_code`:** Enables vLLM's `--trust-remote-code`, allowing
   model-provided code to execute in the container. Review the checkpoint code
@@ -168,6 +139,11 @@ container-local data; mounted model files are retained. The model entry must
 have `rebuild: true` to permit `--start --recreate`.
 
 ## LiteLLM October 2026 Incident
+
+The stack now uses a different architecture: Caddy, LiteLLM, and vLLM run in
+Docker containers. LiteLLM is no longer installed natively on the host; the
+launcher runs on the host and manages the containers. See
+[Network Architecture & Security Isolation](#network-architecture--security-isolation).
 
 For detailed discussion of the LiteLLM October 2026 compromise,
 forensic indicators, audit records, and project-specific mitigations,

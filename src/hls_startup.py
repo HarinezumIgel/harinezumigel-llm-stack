@@ -161,6 +161,7 @@ def run_startup(
         show_connections()
     print("\n=== Startup summary ===")
     results_by_name = {job.name: result for job, result in zip(jobs, results)}
+    label_width = max(24, max((len(job.label) for job in jobs), default=0))
     for category, members in group_startup_jobs(jobs).items():
         print("\n" + terminal_style(category, accent=True))
         for job in members:
@@ -171,11 +172,9 @@ def run_startup(
                 endpoint = "launch checks passed" if result == "started" else ""
             else:
                 endpoint = (
-                    f"port={job.port}"
-                    if job.port is not None
-                    else "no readiness check"
+                    f"port={job.port}" if job.port is not None else "no readiness check"
                 )
-            print(f"{job.label:<24} {result:<16} {endpoint}")
+            print(f"{job.label:<{label_width}} {result:<16} {endpoint}")
     return exit_code
 
 
@@ -313,7 +312,9 @@ class StartupMonitor:
                     if status == "running":
                         probe_timeout = min(2.0, remaining)
                         if backend.socket_path is not None:
-                            ready = unix_health_ready(backend.socket_path, probe_timeout)
+                            ready = unix_health_ready(
+                                backend.socket_path, probe_timeout
+                            )
                         elif backend.health_url is not None:
                             ready = health_ready(backend.health_url, probe_timeout)
                         else:

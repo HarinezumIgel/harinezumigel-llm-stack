@@ -27,7 +27,10 @@ if TYPE_CHECKING:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from hls_terminal import RISK_WARNING, terminal_print as print, terminal_style
+from hls_backup import write_config_backup
 from hls_model_validation import required_setting_warning
+from hls_env import parse_env_assignment, read_env_file
+from hls_caddy_tls import CaddyTLS
 from hls_unix_sockets import validate_socket_root
 from hls_install_format import (
     INSTALL_FORMAT_FILE,
@@ -44,6 +47,7 @@ from hls_paths import (
 REPOSITORY = Path(__file__).resolve().parent
 RUNTIME_MODULES = (
     "hls_env.py",
+    "hls_backup.py",
     "hls_stack_base.py",
     "hls_stack_support.py",
     "hls_stack_config.py",
@@ -57,10 +61,12 @@ RUNTIME_MODULES = (
     "hls_stack_parser.py",
     "hls_install_format.py",
     "hls_caddy.py",
+    "hls_caddy_tls.py",
     "hls_container_security.py",
     "hls_litellm_socket.py",
     "hls_paths.py",
     "hls_model_validation.py",
+    "hls_image_checks.py",
     "hls_preflight.py",
     "hls_proxy_ingress.py",
     "hls_safe_logs.py",
@@ -189,6 +195,7 @@ class Installer:
         self.log = log
         self.config = install_dir / "config"
         self.backups: dict[Path, Path] = {}
+        self.caddy_ca_setting: str | None = None
 
     def ask(self, question: str) -> bool:
         return _confirm(question, self.log)
@@ -285,14 +292,19 @@ class Installer:
             raise InstallError(
                 f"Refusing unsafe configuration backup directory: {backup_dir}"
             )
+        state_dir = root / "Caddy"
+        for path in (state_dir, state_dir / "data"):
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise InstallError(f"Refusing unsafe Caddy state directory: {path}")
         print(
             _warn(
                 f"Reinstalling replaces the contents of {root} with a fresh installation.\n"
-                "Kept: logs/, install_logs/, sockets/, and existing old_configs/ backups.\n"
+                "Kept: logs/, install_logs/, sockets/, Caddy/ "
+                "(including Caddy CA private keys), and existing old_configs/ backups.\n"
                 "Before deletion, current and legacy configuration files are backed up "
                 "in old_configs/.\n"
                 "Everything else is deleted. Configuration is initialized from "
-                "the checkout examples, not restored from backups."
+                "the checkout examples, except for the retained CADDY_CA_DIR."
             )
         )
         confirmation = input(
@@ -303,10 +315,28 @@ class Installer:
         ).strip()
         if confirmation != "DELETE":
             raise InstallError("Aborted; existing installation remains unchanged.")
+        env_file = self.config / "env"
+        if env_file.is_file():
+            loaded: dict[str, str] = {}
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                assignment = parse_env_assignment(line)
+                if assignment is None:
+                    continue
+                name, value = assignment
+                if name == "CADDY_CA_DIR" and name in loaded:
+                    raise InstallError("Duplicate CADDY_CA_DIR assignments in env.")
+                variables = {**os.environ, **loaded}
+                value = re.sub(
+                    r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                    lambda match: variables.get(match.group(1) or match.group(2), ""),
+                    value,
+                )
+                loaded[name] = value
+            self.caddy_ca_setting = loaded.get("CADDY_CA_DIR")
         entries = [
             path
             for path in root.iterdir()
-            if path.name not in ("logs", "install_logs", "old_configs", "sockets")
+            if path.name not in ("logs", "install_logs", "old_configs", "sockets", "Caddy")
         ]
 
         for mount in _mounted_paths():
@@ -332,7 +362,8 @@ class Installer:
                     raise InstallError(f"Refusing to delete unsafe path: {path}")
                 shutil.rmtree(path)
         print(
-            f"Removed old installation contents; retained logs, sockets and config backups in {root}."
+            f"Removed old installation contents; retained logs, sockets, Caddy state "
+            f"and config backups in {root}."
         )
 
     def install_launcher_pyyaml(self) -> None:
@@ -384,14 +415,7 @@ class Installer:
             return self.backups[source]
         backup_dir = self.install_dir / "old_configs"
         backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            prefix=f"{source.name}_{datetime.now():%Y%m%d_%H%M%S}.",
-            suffix=".bak",
-            dir=backup_dir,
-            delete=False,
-        ) as backup:
-            backup.write(source.read_bytes())
-            path = Path(backup.name)
+        path = write_config_backup(source, source.read_bytes(), backup_dir)
         self.backups[source] = path
         return path
 
@@ -421,6 +445,10 @@ class Installer:
                     self.backup_config(destination)
                 shutil.copyfile(example, destination)
                 destination.chmod(0o600)
+                if name == "env" and self.caddy_ca_setting is not None:
+                    text = destination.read_text(encoding="utf-8")
+                    text = _update_environment(text, {"CADDY_CA_DIR": self.caddy_ca_setting})
+                    destination.write_text(text, encoding="utf-8")
                 print(f"Initialized {destination}")
             else:
                 print(f"Keeping {destination}")
@@ -445,14 +473,17 @@ class Installer:
             link = bin_dir / command
             if link.is_symlink():
                 link.unlink()
-            elif link.is_file():
-                if not self.ask(
-                    f"Delete regular file {link} and replace with a symlink?"
-                ):
-                    raise InstallError(f"Aborted; {link} remains unchanged.")
-                link.unlink()
             elif link.exists():
-                raise InstallError(f"Cannot replace non-file at {link}.")
+                target = target_dir / script
+                print(
+                    _warn(
+                        f"WARNING: {link} is not a symlink; leaving it unchanged.\n"
+                        "Move or remove it yourself, then create the launcher "
+                        f"symlink manually with: ln -s {shlex.quote(str(target))} "
+                        f"{shlex.quote(str(link))}"
+                    )
+                )
+                continue
             link.symlink_to(target_dir / script)
             print(f"Created command symlink {link} -> {target_dir / script}")
         if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
@@ -556,6 +587,14 @@ class Installer:
                     raise InstallError("EDITOR must name an executable.")
                 subprocess.run([*editor, str(path)], check=True)
 
+    def prepare_caddy_ca_directory(self) -> None:
+        env_file = self.config / "env"
+        if not env_file.is_file():
+            raise InstallError(f"Configuration is missing: {env_file}")
+        backup = _prepare_configured_caddy_ca(self.install_dir, env_file, self.ask)
+        if backup is not None:
+            self.backups.setdefault(env_file, backup)
+
     def run(self) -> None:
         _validate_install_root(self.install_dir)
         print(_heading("Checking prerequisites"))
@@ -574,7 +613,6 @@ class Installer:
         validate_installation_format(self.install_dir, allow_empty=False)
         print(_heading("Configuring deployment"))
         self.run_wizard()
-        self.report()
 
 
 @contextmanager
@@ -662,7 +700,12 @@ def _install_main() -> int:
         with install_log(REPOSITORY, install_dir) as log:
             installer = Installer(REPOSITORY, install_dir, Path.home(), log)
             installer.run()
-        installer.offer_config_views()
+            terminal_out = sys.stdout.terminal if isinstance(sys.stdout, _Tee) else sys.stdout
+            terminal_err = sys.stderr.terminal if isinstance(sys.stderr, _Tee) else sys.stderr
+            with redirect_stdout(terminal_out), redirect_stderr(terminal_err):
+                installer.offer_config_views()
+            installer.prepare_caddy_ca_directory()
+            installer.report()
     except (
         InstallError,
         InstallationPathError,
@@ -1133,11 +1176,7 @@ def _ask_secret(key: str) -> str:
 
 def _backup_and_write(path: Path, text: str, backup_dir: Path) -> Path:
     backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        prefix=f"{path.name}_", suffix=".bak", dir=backup_dir, delete=False
-    ) as backup:
-        backup.write(path.read_bytes())
-        backup_path = Path(backup.name)
+    backup_path = write_config_backup(path, path.read_bytes(), backup_dir)
     temporary: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -1151,6 +1190,71 @@ def _backup_and_write(path: Path, text: str, backup_dir: Path) -> Path:
         if temporary is not None and os.path.exists(temporary):
             os.unlink(temporary)
     return backup_path
+
+
+def _prepare_configured_caddy_ca(
+    install_dir: Path, env_path: Path, ask_sudo: Callable[[str], bool]
+) -> Path | None:
+    env_text = env_path.read_text(encoding="utf-8")
+    assignments = [
+        assignment for line in env_text.splitlines()
+        if (assignment := parse_env_assignment(line)) is not None
+        and assignment[0] == "CADDY_CA_DIR"
+    ]
+    if len(assignments) > 1:
+        raise ValueError("Duplicate CADDY_CA_DIR assignments in env; resolve them first.")
+    environment = {**os.environ, **read_env_file(str(env_path))}
+    try:
+        directory = CaddyTLS.resolve_directory(install_dir, environment)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}")
+        directory = None
+
+    def exists(path: Path) -> bool:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"Caddy CA directory must not be a symlink: {path}")
+        return True
+
+    if directory is not None and exists(directory):
+        CaddyTLS.validate_directory(directory)
+        print(f"Existing Caddy CA directory will be used: {directory}")
+        return None
+    if directory is not None:
+        print(f"Caddy CA directory does not exist: {directory}")
+
+    def valid_directory(value: str) -> bool:
+        try:
+            CaddyTLS.resolve_directory(install_dir, {**environment, "CADDY_CA_DIR": value})
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}")
+            return False
+        return True
+
+    default = str(directory) if directory is not None else environment.get("CADDY_CA_DIR", "")
+    selected = _ask_value("Caddy CA directory (certificate and private key)", default, valid_directory)
+    selected_dir = CaddyTLS.resolve_directory(install_dir, {**environment, "CADDY_CA_DIR": selected})
+    if exists(selected_dir):
+        CaddyTLS.validate_directory(selected_dir)
+        print(f"Existing Caddy CA directory will be used: {selected_dir}")
+    else:
+        CaddyTLS.prepare_directory(selected_dir, ask_sudo)
+
+    if directory == selected_dir and assignments:
+        return None
+    if assignments:
+        updated = _update_environment(env_text, {"CADDY_CA_DIR": str(selected_dir)})
+    else:
+        updated = env_text
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        updated += f"CADDY_CA_DIR={shlex.quote(str(selected_dir))}\n"
+    backup = _backup_and_write(env_path, updated, install_dir / "old_configs")
+    print(f"Updated {env_path}; backup: {backup}")
+    return backup
 
 
 def _valid_model_root(value: str) -> bool:
@@ -1236,11 +1340,13 @@ def run_setup(install_dir: Path) -> None:
         print(f"Setup log: {log_path} (configuration values are not logged)")
         try:
             _configure(install_dir, log.file)
+            _prepare_configured_caddy_ca(install_dir, env_path, _confirm)
         except (
             OSError,
             ValueError,
             UnicodeError,
             yaml.YAMLError,
+            subprocess.CalledProcessError,
             EOFError,
             KeyboardInterrupt,
         ) as exc:
@@ -1298,9 +1404,14 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
         current["CADDY_HTTP_PORT"],
         _valid_ingress_port,
     )
+    values["CADDY_HTTPS_PORT"] = _ask_value(
+        "Caddy HTTPS port (used in https or both mode)",
+        current["CADDY_HTTPS_PORT"],
+        _valid_ingress_port,
+    )
     values["CADDY_INGRESS_MODE"] = _ask_value(
         "Caddy ingress mode (https, both, or http)",
-        current["CADDY_INGRESS_MODE"],
+        "",
         lambda value: value in ("https", "both", "http"),
     )
     if values["CADDY_INGRESS_MODE"] in ("https", "both"):
@@ -1312,18 +1423,20 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
                 lambda value: _valid_ip_address(value)
                 and not ipaddress.ip_address(value).is_unspecified,
             )
-    values["CADDY_HTTPS_PORT"] = _ask_value(
-        "Caddy HTTPS port (used in https or both mode)",
-        current["CADDY_HTTPS_PORT"],
-        lambda value: _valid_ingress_port(value)
-        and (
-            values["CADDY_INGRESS_MODE"] != "both"
-            or int(value) != int(values["CADDY_HTTP_PORT"])
-        ),
-    )
+    if values["CADDY_INGRESS_MODE"] == "both" and (
+        int(values["CADDY_HTTPS_PORT"]) == int(values["CADDY_HTTP_PORT"])
+    ):
+        print(_warn("HTTP and HTTPS ports must be different when both listeners are enabled."))
+        values["CADDY_HTTPS_PORT"] = _ask_value(
+            "Caddy HTTPS port (used in https or both mode)",
+            values["CADDY_HTTPS_PORT"],
+            lambda value: _valid_ingress_port(value)
+            and int(value) != int(values["CADDY_HTTP_PORT"]),
+        )
     if values["CADDY_INGRESS_MODE"] in ("http", "both"):
         print(_warn("WARNING: HTTP sends API keys and requests without encryption."))
     _print_ingress_urls(values)
+
     print(
         "Select a vLLM image compatible with your NVIDIA driver; verify its digest.\n"
         "This is the shared image used by all defined models unless explicitly "
@@ -1539,6 +1652,7 @@ def _main() -> int:
             EOFError,
             KeyboardInterrupt,
             InstallError,
+            subprocess.CalledProcessError,
         ) as exc:
             print(f"ERROR: Setup did not complete: {exc}", file=sys.stderr)
             return 1

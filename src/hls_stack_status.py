@@ -12,7 +12,9 @@ from typing import Any, cast
 import hls_stack_support as dependencies
 from hls_caddy import CaddyIngressConfig
 from hls_stack_base import StackBase
-from hls_stack_parser import _build_argument_parser  # pyright: ignore[reportPrivateUsage]
+from hls_stack_parser import (
+    _build_argument_parser,
+)  # pyright: ignore[reportPrivateUsage]
 
 
 class StackStatus(StackBase):
@@ -42,13 +44,17 @@ class StackStatus(StackBase):
                 try:
                     item = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    dependencies.print(f"ERROR: Invalid Docker connection response: {exc}")
+                    dependencies.print(
+                        f"ERROR: Invalid Docker connection response: {exc}"
+                    )
                     sys.exit(1)
                 if not isinstance(item, dict) or not all(
                     isinstance(cast("dict[str, object]", item).get(field), str)
                     for field in ("Names", "State", "ID")
                 ):
-                    dependencies.print("ERROR: Docker connection response is missing text fields")
+                    dependencies.print(
+                        "ERROR: Docker connection response is missing text fields"
+                    )
                     sys.exit(1)
                 containers.append(cast("dict[str, Any]", item))
             proxy = self._managed_litellm_container()
@@ -75,7 +81,12 @@ class StackStatus(StackBase):
         if ":" in host:
             host = f"[{host}]"
         caddy = self._managed_caddy_container()
-        if proxy is not None and proxy[1] == "running" and caddy and caddy[1] == "running":
+        if (
+            proxy is not None
+            and proxy[1] == "running"
+            and caddy
+            and caddy[1] == "running"
+        ):
             ingress = CaddyIngressConfig.from_environment(
                 self.config.caddy_bind_host, self.config.caddy_http_port, os.environ
             )
@@ -88,7 +99,9 @@ class StackStatus(StackBase):
         else:
             published = "(not published: Caddy or LiteLLM is not running)"
         for category, members in groups.items():
-            dependencies.print("\n" + dependencies.terminal_style(category, accent=True))
+            dependencies.print(
+                "\n" + dependencies.terminal_style(category, accent=True)
+            )
             for name, label, container in members:
                 dependencies.print(label)
                 dependencies.print(f"  Model: {name}")
@@ -123,13 +136,17 @@ class StackStatus(StackBase):
                 dependencies.print(f"ERROR: Invalid Docker status response: {exc}")
                 sys.exit(1)
             if not isinstance(container, dict):
-                dependencies.print("ERROR: Docker status response is missing expected text fields")
+                dependencies.print(
+                    "ERROR: Docker status response is missing expected text fields"
+                )
                 sys.exit(1)
             container_fields = cast(dict[str, object], container)
             if not all(
                 isinstance(container_fields.get(field), str) for field in fields
             ):
-                dependencies.print("ERROR: Docker status response is missing expected text fields")
+                dependencies.print(
+                    "ERROR: Docker status response is missing expected text fields"
+                )
                 sys.exit(1)
             containers.append(cast(dict[str, str], container_fields))
 
@@ -219,7 +236,11 @@ class StackStatus(StackBase):
         if ":" in bind_host:
             bind_host = f"[{bind_host}]"
         if mode in ("http", "both"):
-            port = str(self.config.caddy_http_port) if self.config.caddy_http_port else "(not configured)"
+            port = (
+                str(self.config.caddy_http_port)
+                if self.config.caddy_http_port
+                else "(not configured)"
+            )
             dependencies.print(f"  HTTP bind: {bind_host}:{port}")
         if mode in ("https", "both"):
             port = os.environ.get("CADDY_HTTPS_PORT", "4443") or "(not configured)"
@@ -228,7 +249,9 @@ class StackStatus(StackBase):
         dependencies.print("\n=== LiteLLM Status ===\n")
         dependencies.print(f"LiteLLM: {proxy[1] if proxy else 'not created'}")
         if proxy:
-            dependencies.print(f"  Container: {dependencies.litellm_container_name()} ({proxy[0][:12]})")
+            dependencies.print(
+                f"  Container: {dependencies.litellm_container_name()} ({proxy[0][:12]})"
+            )
             dependencies.print("  Readiness: unknown")
         dependencies.print(f"  Config: {self.config.litellm_config}")
         self.show_running_model_connections(
@@ -247,7 +270,9 @@ class StackStatus(StackBase):
         dependencies.print()
         dependencies.print("Important:")
         dependencies.print("  Existing containers keep original Docker run settings.")
-        dependencies.print("  Use --recreate to rebuild the container with current settings.")
+        dependencies.print(
+            "  Use --recreate to rebuild the container with current settings."
+        )
         dependencies.print()
 
     def show_container_status(self, model_name: str) -> None:
@@ -257,7 +282,9 @@ class StackStatus(StackBase):
         if not containers:
             dependencies.print(f"\nModel: {model_name}")
             dependencies.print("Status: No container found")
-            dependencies.print(f"\nStart with: {dependencies.program_name()} {model_name} --start")
+            dependencies.print(
+                f"\nStart with: {dependencies.program_name()} {model_name} --start"
+            )
             return
 
         dependencies.print(f"\nModel: {model_name}")
@@ -343,7 +370,9 @@ class StackStatus(StackBase):
         for model in self.models.values():
             raw_info = model.model_info
             generation_config, _ = model.generation_settings()
-            backend_served = dependencies.backend_model_without_provider(model.backend_model)
+            backend_served = dependencies.backend_model_without_provider(
+                model.backend_model
+            )
 
             dependencies.print(f"{model.name}")
             if model.alias:
@@ -356,13 +385,17 @@ class StackStatus(StackBase):
             dependencies.print(f"  api_base_host:            {model.api_base_host}")
             dependencies.print(f"  api_base_port:            {model.api_base_port}")
             dependencies.print(f"  vllm_host:                {self.config.vllm_host}")
-            dependencies.print(f"  vllm_bind_host:           {self.config.vllm_bind_host}")
+            dependencies.print(
+                f"  vllm_bind_host:           {self.config.vllm_bind_host}"
+            )
             dependencies.print(f"  backend_model:            {model.backend_model}")
             dependencies.print(f"  backend_served_model:     {backend_served}")
             dependencies.print(f"  context_length:           {model.context_length}")
             dependencies.print(f"  max_input_tokens:         {model.max_input_tokens}")
             dependencies.print(f"  max_output_tokens:        {model.max_output_tokens}")
-            dependencies.print(f"  gpu_memory_utilization:   {model.gpu_memory_utilization}")
+            dependencies.print(
+                f"  gpu_memory_utilization:   {model.gpu_memory_utilization}"
+            )
             dependencies.print(
                 f"  max_num_seqs:             {model.max_num_seqs or '(vLLM default)'}"
             )
@@ -372,7 +405,9 @@ class StackStatus(StackBase):
                 model.litellm_params,
             )
             if sampling_info:
-                dependencies.print(f"  sampling_defaults:        {', '.join(sampling_info)}")
+                dependencies.print(
+                    f"  sampling_defaults:        {', '.join(sampling_info)}"
+                )
 
             for key in interesting_keys:
                 if key in raw_info:
@@ -384,7 +419,9 @@ class StackStatus(StackBase):
                 dependencies.print(f"  upstream:                 {model.upstream}")
 
             if model.backend_model and backend_served != model.name:
-                dependencies.print("  WARNING: backend served model does not match model_name")
+                dependencies.print(
+                    "  WARNING: backend served model does not match model_name"
+                )
                 dependencies.print(f"  Recommended: model: openai/{model.name}")
 
             dependencies.print()
@@ -403,8 +440,12 @@ class StackStatus(StackBase):
             col_name = max(len(n) for _, n, _ in aliases)
             for alias, model_name, description in aliases:
                 desc_display = description or "(no description)"
-                alias_display = dependencies.terminal_style(f"{alias:<{col_alias}}", accent=True)
-                dependencies.print(f"  {alias_display}  →  {model_name:<{col_name}}  {desc_display}")
+                alias_display = dependencies.terminal_style(
+                    f"{alias:<{col_alias}}", accent=True
+                )
+                dependencies.print(
+                    f"  {alias_display}  →  {model_name:<{col_name}}  {desc_display}"
+                )
             dependencies.print()
         else:
             dependencies.print("  (none configured)\n")
@@ -414,7 +455,9 @@ class StackStatus(StackBase):
         if self.model_groups:
             width = max(len(name) for name in self.model_groups)
             for name, members in self.model_groups.items():
-                name_display = dependencies.terminal_style(f"{name:<{width}}", accent=True)
+                name_display = dependencies.terminal_style(
+                    f"{name:<{width}}", accent=True
+                )
                 dependencies.print(f"  {name_display}  {', '.join(members)}")
             dependencies.print()
         else:
@@ -498,9 +541,9 @@ Examples:
 
     {prog} {"mistral_7b --clean-log":<42} # truncate log file for one model
     {prog} {"--group rag --clean-log":<42} # clean logs for selected group members
-    {prog} {"litellm --clean-log":<42} # remove LiteLLM timestamped logs
+    {prog} {"litellm --clean-log":<42} # clean LiteLLM Docker logs
     {prog} {"caddy --clean-log":<42} # clean Caddy Docker logs
-    {prog} {"all --clean-log":<42} # truncate vLLM + clean LiteLLM logs
+    {prog} {"all --clean-log":<42} # clean vLLM, Caddy and LiteLLM Docker logs
 
   Stop models:
   ------------

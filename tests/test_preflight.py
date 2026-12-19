@@ -6,6 +6,7 @@ import json
 import subprocess
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from unittest.mock import Mock, patch
 
 from test_harinezumigel_llm_stack import harinezumigel_llm_stack as app
@@ -189,10 +190,10 @@ class TestImagePreflight(unittest.TestCase):
         digest = f"sha256:{'a' * 64}"
         checks = app.PreflightChecks("nvcr.io/nvidia/vllm:26.02-py3@sha256:x", Mock())
         with (
-            patch.object(checks, "_read_registry_json", return_value=response) as read,
-            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(checks._tag_checker, "_read_registry_json", return_value=response) as read,
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "arm64")),
             patch.object(
-                checks,
+                checks._tag_checker,
                 "_registry_tag_platforms",
                 return_value=(digest, {("linux", "arm64")}),
             ) as inspect,
@@ -235,10 +236,10 @@ class TestImagePreflight(unittest.TestCase):
         digest = f"sha256:{'b' * 64}"
         checks = app.PreflightChecks("vllm/vllm-openai:qwen4", Mock())
         with (
-            patch.object(checks, "_read_registry_json", side_effect=pages) as read,
-            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(checks._tag_checker, "_read_registry_json", side_effect=pages) as read,
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "arm64")),
             patch.object(
-                checks,
+                checks._tag_checker,
                 "_registry_tag_platforms",
                 return_value=(digest, {("linux", "arm64")}),
             ),
@@ -252,6 +253,99 @@ class TestImagePreflight(unittest.TestCase):
         )
         self.assertNotIn("qwen4-x86_64-cu130", warning)
 
+    def test_ghcr_litellm_tags_are_checked_by_stable_semantic_version(self):
+        image = (
+            "ghcr.io/berriai/litellm:v1.108.28@sha256:"
+            + "a" * 64
+        )
+        checks = app.PreflightChecks(image, Mock())
+        digest = f"sha256:{'b' * 64}"
+        read_registry = Mock(
+            side_effect=[
+                {"token": "temporary-token"},
+                {
+                    "tags": [
+                        "v1.108.28",
+                        "v1.109.2",
+                        "v1.110.0",
+                        "v1.111.0-rc.1",
+                        "v2.0.0",
+                    ]
+                },
+            ]
+        )
+        with (
+            patch.object(checks._tag_checker, "_read_registry_json", read_registry),
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "amd64")),
+            patch.object(
+                checks._tag_checker,
+                "_registry_tag_platforms",
+                return_value=(digest, {("linux", "amd64")}),
+            ) as inspect,
+        ):
+            warning = checks.check_newer_image_tags(include_digests=True)
+
+        self.assertIsNotNone(warning)
+        self.assertIn("Newer semantic versions", warning)
+        self.assertIn("LATEST  v1.110.0", warning)
+        self.assertIn("v1.109.2", warning)
+        self.assertNotIn("v1.111.0-rc.1", warning)
+        self.assertNotIn("v2.0.0", warning)
+        self.assertIn(
+            "docker pull ghcr.io/berriai/litellm:v1.110.0@" + digest,
+            warning,
+        )
+        self.assertEqual(read_registry.call_count, 2)
+        self.assertEqual(
+            read_registry.call_args_list[1].kwargs["headers"]["Authorization"],
+            "Bearer temporary-token",
+        )
+        self.assertEqual(inspect.call_count, 2)
+
+    def test_caddy_semver_discovery_uses_newer_tags_in_the_same_major(self):
+        checks = app.PreflightChecks(
+            "caddy:2.11.9@sha256:" + "a" * 64, Mock()
+        )
+        baseline = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+        newer = datetime.fromisoformat("2026-02-01T00:00:00+00:00")
+        digest = f"sha256:{'b' * 64}"
+        with (
+            patch.object(
+                checks._tag_checker,
+                "_docker_hub_tags",
+                return_value=[
+                    ("2.11.9", baseline),
+                    ("2.12.0", newer),
+                    ("2.11.10", newer),
+                    ("3.0.0", newer),
+                ],
+            ) as read_tags,
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "amd64")),
+            patch.object(
+                checks._tag_checker,
+                "_registry_tag_platforms",
+                return_value=(digest, {("linux", "amd64")}),
+            ) as inspect,
+        ):
+            warning = checks.check_newer_image_tags(include_digests=True)
+
+        self.assertIsNotNone(warning)
+        self.assertIn("LATEST  2.12.0", warning)
+        self.assertIn("2.11.10", warning)
+        self.assertNotIn("3.0.0", warning)
+        read_tags.assert_called_once_with("library/caddy")
+        self.assertEqual(inspect.call_count, 2)
+
+    def test_unresolved_tag_check_is_a_moderate_notice(self):
+        checks = app.PreflightChecks("ghcr.io/berriai/litellm:v1.108.28", Mock())
+        with patch.object(checks._tag_checker, "_ghcr_tags", side_effect=ValueError("unavailable")):
+            warning = checks.check_newer_image_tags()
+        self.assertIsNotNone(warning)
+        self.assertTrue(warning.startswith("Image tag check:"))
+        self.assertIn("unavailable", warning)
+        self.assertIn("No newer-tag suggestions are available.", warning)
+        self.assertNotIn("Image update check incomplete", warning)
+
     def test_newer_tag_digest_failure_does_not_suggest_unpinned_pull(self):
         response = {
             "images": [
@@ -264,12 +358,12 @@ class TestImagePreflight(unittest.TestCase):
         )
         checks = app.PreflightChecks("nvcr.io/nvidia/vllm:26.02-py3", runner)
         with (
-            patch.object(checks, "_read_registry_json", return_value=response),
-            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(checks._tag_checker, "_read_registry_json", return_value=response),
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "arm64")),
         ):
             warning = checks.check_newer_image_tags(include_digests=True)
         self.assertIsNotNone(warning)
-        self.assertIn("Could not check newer tags", warning)
+        self.assertIn("Image tag check: Could not resolve tags", warning)
         self.assertIn("registry unavailable", warning)
         self.assertNotIn("docker pull nvcr.io/nvidia/vllm:26.03-py3", warning)
 
@@ -283,10 +377,10 @@ class TestImagePreflight(unittest.TestCase):
         runner = Mock()
         checks = app.PreflightChecks("nvcr.io/nvidia/vllm:26.02-py3", runner)
         with (
-            patch.object(checks, "_read_registry_json", return_value=response),
-            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(checks._tag_checker, "_read_registry_json", return_value=response),
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "arm64")),
             patch.object(
-                checks,
+                checks._tag_checker,
                 "_registry_tag_platforms",
                 return_value=("sha256:example", {("linux", "arm64")}),
             ),
@@ -322,10 +416,10 @@ class TestImagePreflight(unittest.TestCase):
             return digest, {("linux", arch)}
 
         with (
-            patch.object(checks, "_read_registry_json", return_value=response),
-            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(checks._tag_checker, "_read_registry_json", return_value=response),
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "arm64")),
             patch.object(
-                checks, "_registry_tag_platforms", side_effect=_platforms
+                checks._tag_checker, "_registry_tag_platforms", side_effect=_platforms
             ) as inspect,
         ):
             warning = checks.check_newer_image_tags(include_digests=True)
@@ -344,7 +438,7 @@ class TestImagePreflight(unittest.TestCase):
                 {"tag": "nightly-py3", "pushedDate": "2026-02-01T00:00:00Z"},
             ]
         }
-        with patch.object(checks, "_read_registry_json", return_value=response):
+        with patch.object(checks._tag_checker, "_read_registry_json", return_value=response):
             self.assertIsNone(checks.check_newer_image_tags(include_digests=True))
 
     def test_unknown_tag_family_produces_warning_not_suggestions(self):
@@ -356,7 +450,7 @@ class TestImagePreflight(unittest.TestCase):
             ],
             "next": None,
         }
-        with patch.object(checks, "_read_registry_json", return_value=response):
+        with patch.object(checks._tag_checker, "_read_registry_json", return_value=response):
             warning = checks.check_newer_image_tags(include_digests=True)
         self.assertIsNotNone(warning)
         self.assertIn("cannot safely determine the tag family", warning)
@@ -384,11 +478,11 @@ class TestImagePreflight(unittest.TestCase):
         )
         checks = app.PreflightChecks("vllm/vllm-openai:qwen4", runner)
         self.assertEqual(
-            checks._registry_tag_platforms("example:multi"),
+            checks._tag_checker._registry_tag_platforms("example:multi"),
             (digest, {("linux", "arm64"), ("linux", "amd64")}),
         )
         self.assertEqual(
-            checks._registry_tag_platforms("example:arm"),
+            checks._tag_checker._registry_tag_platforms("example:arm"),
             (digest, {("linux", "arm64")}),
         )
         self.assertEqual(runner.call_args.args[0][-1], f"example:arm@{digest}")
@@ -403,14 +497,14 @@ class TestImagePreflight(unittest.TestCase):
         )
         checks = app.PreflightChecks("nvcr.io/nvidia/vllm:26.02-py3", runner)
         with self.assertRaisesRegex(ValueError, "platform metadata unavailable"):
-            checks._registry_tag_platforms("nvcr.io/nvidia/vllm:26.03-py3")
+            checks._tag_checker._registry_tag_platforms("nvcr.io/nvidia/vllm:26.03-py3")
 
     def test_docker_server_architecture_is_normalized(self):
         runner = Mock(
             return_value=subprocess.CompletedProcess([], 0, "linux/aarch64\n", "")
         )
         checks = app.PreflightChecks("vllm/vllm-openai:qwen4", runner)
-        self.assertEqual(checks._docker_platform(), ("linux", "arm64"))
+        self.assertEqual(checks._tag_checker._docker_platform(), ("linux", "arm64"))
 
     def test_tag_discovery_reports_missing_metadata_and_unsupported_registry(self):
         for image, response, expected in (
@@ -428,7 +522,7 @@ class TestImagePreflight(unittest.TestCase):
         ):
             with self.subTest(image=image):
                 checks = app.PreflightChecks(image, Mock())
-                with patch.object(checks, "_read_registry_json", return_value=response):
+                with patch.object(checks._tag_checker, "_read_registry_json", return_value=response):
                     warning = checks.check_newer_image_tags()
                 self.assertIsNotNone(warning)
                 self.assertIn(expected, warning)
@@ -436,7 +530,7 @@ class TestImagePreflight(unittest.TestCase):
     def test_tag_discovery_is_silent_when_no_later_tag_exists(self):
         checks = app.PreflightChecks("nvcr.io/nvidia/vllm:26.03-py3", Mock())
         with patch.object(
-            checks,
+            checks._tag_checker,
             "_read_registry_json",
             return_value={
                 "images": [
@@ -450,7 +544,7 @@ class TestImagePreflight(unittest.TestCase):
     def test_docker_hub_rejects_external_pagination_link(self):
         checks = app.PreflightChecks("vllm/example:current", Mock())
         with patch.object(
-            checks,
+            checks._tag_checker,
             "_read_registry_json",
             return_value={"results": [], "next": "https://other.example/tags"},
         ) as read:

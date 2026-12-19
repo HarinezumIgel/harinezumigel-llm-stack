@@ -25,6 +25,7 @@ import yaml
 
 from test_harinezumigel_llm_stack import harinezumigel_llm_stack as app
 import hls_stack_support as runtime_deps
+import hls_stack_docker
 import hls_startup
 import hls_terminal
 from hls_unix_sockets import model_socket_path, prepare_model_socket, secure_model_socket
@@ -64,7 +65,7 @@ class TestModelSocketPath(unittest.TestCase):
             path = model_socket_path(Path(directory) / "sockets", "model")
             prepare_model_socket(path)
             self.assertEqual(path.parent.parent.stat().st_mode & 0o777, 0o700)
-            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o777)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
             with socket.socket(socket.AF_UNIX) as server:
                 server.bind(str(path))
                 server.listen()
@@ -101,8 +102,28 @@ class TestModelSocketPath(unittest.TestCase):
             path = model_socket_path(Path(directory) / "sockets", "model")
             prepare_model_socket(path)
             path.parent.chmod(0o755)
-            with self.assertRaisesRegex(ValueError, "mode 0777"):
+            with self.assertRaisesRegex(ValueError, "mode 0700"):
                 prepare_model_socket(path)
+
+    def test_tightens_existing_socket_directory_without_disrupting_listener(self):
+        for action in (prepare_model_socket, secure_model_socket):
+            with self.subTest(action=action.__name__), tempfile.TemporaryDirectory() as directory:
+                path = model_socket_path(Path(directory) / "sockets", "model")
+                prepare_model_socket(path)
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(str(path))
+                    server.listen()
+                    path.parent.chmod(0o777)
+                    if action is prepare_model_socket:
+                        with self.assertRaisesRegex(ValueError, "already in use"):
+                            action(path)
+                    else:
+                        self.assertTrue(action(path))
+                    self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.connect(str(path))
+                    connection, _ = server.accept()
+                    connection.close()
 
     def test_prepare_rejects_writable_or_symlinked_parent(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -225,6 +246,54 @@ class TestUnixHealthReadiness(unittest.TestCase):
         self.assertLess(
             text.index("Running connections"), text.index("=== Startup summary ===")
         )
+
+    def test_interrupted_startup_warning_and_summary_alignment(self):
+        long_label = "model-with-a-name-longer-than-24-characters"
+        jobs = [
+            hls_startup.StartupJob(
+                name=name,
+                label=label,
+                port=None,
+                backend=hls_startup.BackendHandle(name, socket_path=f"/run/{name}.sock"),
+                launch=launch,
+                reused=False,
+                secrets=(),
+                monitor=False,
+            )
+            for name, label, launch in (
+                ("long", long_label, Mock()),
+                ("short", "short", Mock(side_effect=KeyboardInterrupt)),
+                ("later", "later", Mock()),
+            )
+        ]
+        warning = "Startup interrupted; started containers are left running."
+        for no_color in (False, True):
+            output = io.StringIO()
+            env = {"TERM": "xterm"}
+            if no_color:
+                env["NO_COLOR"] = "1"
+            with (
+                self.subTest(no_color=no_color),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(output, "isatty", return_value=True),
+                redirect_stdout(output),
+            ):
+                result = hls_startup.run_startup(
+                    jobs, timeout=1, quiet=True, dry_run=False, program="hls",
+                    format_line=str, diagnose=Mock(),
+                )
+            self.assertEqual(result, 130)
+            text = output.getvalue()
+            self.assertIn(warning if no_color else f"\033[33m{warning}\033[0m", text)
+            if no_color:
+                summary = text.split("=== Startup summary ===", 1)[1]
+                rows = [line for line in summary.splitlines() if line.startswith((long_label, "short", "later"))]
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(
+                    [line.index(status) for line, status in zip(rows, ("started", "interrupted", "not loaded"))],
+                    [len(long_label) + 1] * 3,
+                )
+                self.assertEqual(len({line.index("socket=") for line in rows}), 1)
 
 
 class TestMultiModel(unittest.TestCase):
@@ -566,7 +635,12 @@ class TestMultiModel(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 app.LLMStack.start_vllm(self.stack, model, options)
-            self.assertIn("--start --recreate", output.getvalue())
+            self.assertIn(
+                f"{app.program_name()} {model.name} --start --recreate",
+                output.getvalue(),
+            )
+            if not model.allow_rebuild:
+                self.assertIn("first set rebuild: true", output.getvalue())
             start.assert_not_called()
             stop.assert_not_called()
             remove.assert_not_called()
@@ -618,11 +692,14 @@ class TestMultiModel(unittest.TestCase):
 
     def check_env(self, extra: str = "") -> Path:
         env_file = self.root / "env"
+        ca_dir = self.root / "caddy-ca"
+        ca_dir.mkdir(mode=0o700, exist_ok=True)
         env_file.write_text(
             "MODEL_ROOT=/models\nLITELLM_VENV_ACTIVATE=/venv/bin/activate\n"
             "LITELLM_BIN=/venv/bin/litellm\nCADDY_BIND_HOST=127.0.0.1\n"
             "CADDY_HTTP_PORT=4000\nCADDY_HTTPS_PORT=4443\nCADDY_INGRESS_MODE=http\n"
             f"CADDY_DOCKER_IMAGE=caddy@sha256:{'a' * 64}\n"
+            f"CADDY_CA_DIR={ca_dir}\n"
             "LITELLM_DOCKER_IMAGE=litellm/test\nVLLM_HOST=localhost\nVLLM_BIND_HOST=localhost\n"
             "VLLM_CONTAINER_PORT=8000\nVLLM_DOCKER_IMAGE=vllm/test\n"
             "VLLM_MODEL_VOLUME=/models:/models\nVLLM_CACHE_VOLUME=/cache:/cache\n"
@@ -631,6 +708,23 @@ class TestMultiModel(unittest.TestCase):
         )
         self.stack.config = replace(self.stack.config, env_file=str(env_file))
         return env_file
+
+    def test_check_config_reports_missing_caddy_ca_directory(self):
+        self.check_env()
+        (self.root / "caddy-ca").rmdir()
+        with self.assertRaises(SystemExit) as error:
+            self.run_command("--check-config")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("Caddy CA directory does not exist", self.output.getvalue())
+        self.assertIn("Configuration check failed.", self.output.getvalue())
+
+    def test_check_config_reports_insecure_caddy_ca_directory(self):
+        self.check_env()
+        (self.root / "caddy-ca").chmod(0o755)
+        with self.assertRaises(SystemExit) as error:
+            self.run_command("--check-config")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("Caddy CA directory must be user-owned and mode 0700", self.output.getvalue())
 
     def test_check_config_reports_errors_and_unassigned_ports_without_secrets(self):
         self.check_env(
@@ -663,13 +757,36 @@ class TestMultiModel(unittest.TestCase):
 
     def test_check_config_reports_unavailable_litellm_image(self):
         self.check_env("LITELLM_DOCKER_IMAGE=litellm/test\n")
-        with patch.dict(os.environ, {}, clear=True), patch.object(
-            app.PreflightChecks, "check_image_available",
-            side_effect=RuntimeError("image not found"),
-        ) as check:
+        checked: list[str] = []
+
+        def _check_image(image: str, report: Any) -> None:
+            checked.append(image)
+            if image == "litellm/test":
+                report.errors.append("image not found")
+
+        self.config_image_check.side_effect = _check_image
+        with patch.dict(os.environ, {}, clear=True):
             report = self.stack.check_config()
-        check.assert_called_once()
+        self.assertIn("litellm/test", checked)
         self.assertIn("LiteLLM image: image not found", report.errors)
+
+    def test_check_config_includes_litellm_and_caddy_image_groups(self):
+        self.check_env()
+        report = self.stack.check_config(include_image_details=True)
+        services = {
+            service
+            for group in report.image_groups
+            for service in group.services
+        }
+        self.assertEqual(services, {"LiteLLM", "Caddy"})
+        self.assertIn(
+            "litellm/test",
+            [group.image for group in report.image_groups if "LiteLLM" in group.services],
+        )
+        self.assertTrue(
+            any(group.image.startswith("caddy@sha256:") for group in report.image_groups
+                if "Caddy" in group.services)
+        )
 
     def test_check_config_accepts_resolved_environment_and_warns_without_failure(self):
         self.check_env(
@@ -736,6 +853,7 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("\033[32mConfiguration check passed.\033[0m", text)
         self.assertIn("\033[33mNewer images available.", text)
         self.assertIn("Verify model, GPU, and driver compatibility before use.", text)
+        self.assertNotIn("Tag discovery was unavailable", text)
         self.assertLess(
             text.index("Configuration check passed."),
             text.index("Newer images available."),
@@ -771,12 +889,18 @@ class TestMultiModel(unittest.TestCase):
             [
                 ["docker", "image", "inspect", "--format={{.Id}}", "vllm/test"],
                 ["docker", "image", "inspect", "--format={{.Id}}", "vllm/qwen4"],
+                ["docker", "image", "inspect", "--format={{json .RepoDigests}}", "litellm/test"],
+                ["docker", "image", "inspect", "--format={{.Id}}", "caddy@sha256:" + "a" * 64],
             ],
         )
         text = self.output.getvalue()
         self.assertEqual(text.count("\033[1;31mERROR: Docker image"), 2)
         self.assertIn("docker pull vllm/test", text)
         self.assertIn("docker pull vllm/qwen4", text)
+        self.assertIn("LiteLLM", text)
+        self.assertIn("Caddy", text)
+        self.assertIn("Caddy image:", text)
+        self.assertIn("docker pull caddy@sha256:", text)
         self.assertIn("Configured for model(s):\033[0m model_a", text)
         self.assertIn("Configured for model(s):\033[0m model_b", text)
 
@@ -794,7 +918,9 @@ class TestMultiModel(unittest.TestCase):
                     [], 1, "", "Error: No such image: vllm/test"
                 ),
             ),
-            patch.object(app.PreflightChecks, "check_image_update") as image_update,
+            patch.object(
+                app.PreflightChecks, "check_image_update", return_value=None
+            ) as image_update,
             patch.object(
                 app.PreflightChecks,
                 "check_newer_image_tags",
@@ -809,8 +935,11 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("Affected models:", self.output.getvalue())
         self.assertIn("Configuration check failed.", self.output.getvalue())
         self.assertNotIn("No newer matching tags found", self.output.getvalue())
-        image_update.assert_not_called()
-        newer_tags.assert_called_once_with(include_digests=True)
+        image_update.assert_called_once()
+        self.assertEqual(newer_tags.call_count, 3)
+        self.assertTrue(
+            all(call.kwargs == {"include_digests": True} for call in newer_tags.call_args_list)
+        )
 
     def test_check_config_reports_unknown_tag_family_instead_of_no_updates(self):
         self.check_env()
@@ -828,16 +957,61 @@ class TestMultiModel(unittest.TestCase):
                 app.PreflightChecks,
                 "check_newer_image_tags",
                 return_value=(
-                    "Image update: Could not check newer tags: "
+                    "Image tag check: Could not resolve tags: "
                     "cannot safely determine the tag family"
                 ),
             ),
         ):
             self.run_command("--check-config")
         text = self.output.getvalue()
-        self.assertIn("cannot safely determine the tag family", text)
+        self.assertIn("cannot safely determine the tag family", " ".join(text.split()))
         self.assertNotIn("No newer matching tags found", text)
-        self.assertIn("Image update check incomplete", text)
+        self.assertIn(
+            "Tag discovery was unavailable for all configured images; "
+            "no newer-tag suggestions are shown for those images.",
+            text,
+        )
+
+    def test_check_config_reports_partial_tag_discovery_with_image_updates(self):
+        self.check_env()
+        self.config_image_check.side_effect = partial(
+            app.LLMStack._check_config_image, self.stack
+        )
+        image_id = f"sha256:{'a' * 64}"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                runtime_deps, "run_command",
+                return_value=subprocess.CompletedProcess([], 0, image_id, ""),
+            ),
+            patch.object(
+                app.PreflightChecks,
+                "check_image_update",
+                side_effect=[
+                    "Image update: remote digest differs from the local image",
+                    "Image update: Could not check the local digest",
+                    None,
+                ],
+            ),
+            patch.object(
+                app.PreflightChecks,
+                "check_newer_image_tags",
+                side_effect=[
+                    None,
+                    "Image tag check: Could not resolve tags for LiteLLM.",
+                    None,
+                ],
+            ),
+        ):
+            self.run_command("--check-config")
+        text = self.output.getvalue()
+        self.assertIn("Newer images available.", text)
+        self.assertIn(
+            "Tag discovery was unavailable for some configured images; "
+            "no newer-tag suggestions are shown for those images.",
+            text,
+        )
+        self.assertNotIn("Tag discovery was unavailable for all", text)
 
     def test_check_config_lists_present_image_ids_and_models_even_with_errors(self):
         self.check_env()
@@ -869,7 +1043,7 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("No newer matching tags found for 'vllm/test'.", text)
         self.assertIn("No newer matching tags found for 'vllm/missing'.", text)
         self.assertIn("Docker image 'vllm/missing' is not available locally", text)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
 
     def test_check_config_groups_tag_results_with_their_models(self):
         self.check_env()
@@ -892,18 +1066,22 @@ class TestMultiModel(unittest.TestCase):
                     None,
                     "Image update: Newer tags for 'vllm/new':\n"
                     "  LATEST  new-tag  docker pull vllm/new:new-tag",
+                    None,
+                    None,
                 ],
             ),
         ):
             self.run_command("--check-config")
         text = self.output.getvalue()
-        first, second = text.split("\n__________________\n")
+        first, second, litellm, caddy = text.split("\n__________________\n")
         self.assertIn("Models: model_a", first)
         self.assertIn("No newer matching tags found for 'vllm/test'.", first)
         self.assertNotIn("Newer tags for", first)
         self.assertIn("Models: model_b", second)
         self.assertIn("Newer tags for 'vllm/new'", second)
         self.assertNotIn("No newer matching tags found", second)
+        self.assertIn("Services: LiteLLM", litellm)
+        self.assertIn("Services: Caddy", caddy)
         self.assertEqual(text.count("WARNING: Image update:"), 1)
 
     def test_check_config_aligns_image_models_in_rows_of_three(self):
@@ -944,6 +1122,63 @@ class TestMultiModel(unittest.TestCase):
         )
         self.assertIn("Models: only\nImage:  vllm/other", text)
 
+    def test_check_config_wraps_image_diagnostics_without_breaking_references(self):
+        image = "ghcr.io/berriai/litellm:v1.108.28@sha256:" + "a" * 64
+        note = (
+            f"No newer matching tags found for {image!r} "
+            "(filters applied: stable semantic versions newer than the current tag, "
+            "same major version, published after the current tag)."
+        )
+        warning = (
+            f"Image tag check: Could not resolve tags for {image!r}: "
+            "the registry returned too many tags to check safely.\n"
+            "No newer-tag suggestions are available.\n"
+            "  LATEST  tag  docker pull " + image
+        )
+        report = app.ConfigCheck(
+            errors=[],
+            warnings=[warning],
+            model_names=[],
+            image_groups=[
+                app.ConfigImageGroup(
+                    image=image,
+                    image_id=None,
+                    models=[],
+                    services=["LiteLLM"],
+                    errors=range(0),
+                    warnings=range(1),
+                    note=note,
+                )
+            ],
+        )
+        with patch.object(self.stack, "check_config", return_value=report):
+            self.run_command("--check-config")
+        section = self.output.getvalue().split("Configured Docker images:\n\n", 1)[1]
+        section = section.split("\n\nConfiguration check", 1)[0]
+        self.assertIn(f"Image:  {image}", section)
+        self.assertEqual(section.count(image), 4)
+        self.assertIn(f"  LATEST  tag  docker pull {image}", section)
+        for line in section.splitlines():
+            if len(line) > 80:
+                self.assertIn(image, line)
+        self.assertIn(
+            " ".join(note.split()),
+            " ".join(section.split()),
+        )
+        self.assertIn(
+            " ".join(warning.split()),
+            " ".join(section.split()),
+        )
+        self.output.seek(0)
+        self.output.truncate()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(self.output, "isatty", return_value=True),
+            patch.object(self.stack, "check_config", return_value=report),
+        ):
+            self.run_command("--check-config")
+        self.assertEqual(self.output.getvalue().count(image), 4)
+
     def test_check_config_checks_available_shared_image_once_and_skips_invalid_override(
         self,
     ):
@@ -965,8 +1200,12 @@ class TestMultiModel(unittest.TestCase):
             ),
         ):
             report = self.stack.check_config()
-        run.assert_called_once_with(
-            ["docker", "image", "inspect", "vllm/test"], capture=True
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["docker", "image", "inspect", "vllm/test"],
+                ["docker", "image", "inspect", "caddy@sha256:" + "a" * 64],
+            ],
         )
         self.assertTrue(any("docker_image" in error for error in report.errors))
         self.assertFalse(any("Docker image" in error for error in report.errors))
@@ -1002,7 +1241,7 @@ class TestMultiModel(unittest.TestCase):
             ) as update_check,
         ):
             report = self.stack.check_config()
-        update_check.assert_called_once()
+        self.assertEqual(update_check.call_count, 3)
         warning = next(
             warning
             for warning in report.warnings
@@ -1040,13 +1279,13 @@ class TestMultiModel(unittest.TestCase):
             ) as update_check,
         ):
             report = self.stack.check_config()
-        self.assertEqual(update_check.call_count, 2)
+        self.assertEqual(update_check.call_count, 4)
         self.assertFalse(report.errors)
         warnings = [w for w in report.warnings if w.startswith("Image update:")]
-        self.assertEqual(len(warnings), 2)
+        self.assertEqual(len(warnings), 4)
         self.assertIn("    a-long-custom-model  first", warnings[0])
         self.assertIn("    model_b              (none)", warnings[1])
-        for warning in warnings:
+        for warning in warnings[:2]:
             self.assertIn("    Model                Alias", warning)
 
     def test_check_config_does_not_inspect_images_when_yaml_is_invalid(self):
@@ -1079,16 +1318,24 @@ class TestMultiModel(unittest.TestCase):
         ):
             report = self.stack.check_config()
             self.assertFalse(report.errors)
-            run.assert_called_once_with(
-                ["docker", "image", "inspect", "vllm/qwen4"], capture=True
+            self.assertEqual(
+                [call.args[0] for call in run.call_args_list],
+                [
+                    ["docker", "image", "inspect", "vllm/qwen4"],
+                    ["docker", "image", "inspect", "caddy@sha256:" + "a" * 64],
+                ],
             )
             run.reset_mock()
             self.data["model_list"][0]["model_info"].pop("docker_image")
             self.write_config()
             report = self.stack.check_config(image_models={"second"})
             self.assertFalse(report.errors)
-            run.assert_called_once_with(
-                ["docker", "image", "inspect", "vllm/qwen4"], capture=True
+            self.assertEqual(
+                [call.args[0] for call in run.call_args_list],
+                [
+                    ["docker", "image", "inspect", "vllm/qwen4"],
+                    ["docker", "image", "inspect", "caddy@sha256:" + "a" * 64],
+                ],
             )
 
     def test_check_config_reports_image_inspection_error(self):
@@ -1221,7 +1468,7 @@ class TestMultiModel(unittest.TestCase):
                 "model_b": ("second", "inference"),
             },
         )
-        self.assertIn("\033[1;31mWARNING: Configuration issues", self.output.getvalue())
+        self.assertIn("\033[33mWARNING: Configuration issues", self.output.getvalue())
 
     def test_check_config_detects_reasoning_configuration_errors(self):
         self.check_env()
@@ -1264,9 +1511,17 @@ class TestMultiModel(unittest.TestCase):
 
     def test_check_config_accepts_rust_socket_frontend(self):
         project = Path(__file__).resolve().parent.parent
+        self.check_env()
+        env_file = self.root / "example-env"
+        env_file.write_text(
+            (project / "config" / "env.example").read_text().replace(
+                "CADDY_CA_DIR=${HOME}/.local/share/hls-caddy-ca${INSTALL_ROOT}",
+                f"CADDY_CA_DIR={self.root / 'caddy-ca'}",
+            )
+        )
         self.stack.config = replace(
             self.stack.config,
-            env_file=str(project / "config" / "env.example"),
+            env_file=str(env_file),
             litellm_config=str(project / "config" / "config.yaml.example"),
         )
         with patch.dict(os.environ, {}, clear=True):
@@ -1274,7 +1529,7 @@ class TestMultiModel(unittest.TestCase):
         self.assertEqual(report.errors, [])
         self.assertEqual(report.warnings, [])
 
-    def test_status_warns_in_red_and_continues_with_invalid_model(self):
+    def test_status_warns_in_yellow_and_continues_with_invalid_model(self):
         self.check_env()
         self.data["model_list"][0]["model_info"].pop("context_length")
         self.write_config()
@@ -1292,7 +1547,7 @@ class TestMultiModel(unittest.TestCase):
             },
         )
         text = self.output.getvalue()
-        self.assertIn("\033[1;31mWARNING: Configuration issues detected", text)
+        self.assertIn("\033[33mWARNING: Configuration issues detected", text)
         self.assertIn("--check-config", text)
         self.assertNotIn("model_info.context_length", text)
 
@@ -2058,6 +2313,25 @@ class TestMultiModel(unittest.TestCase):
                     ["model_a", "model_b"],
                 )
 
+    def test_all_log_cleanup_identifies_proxy_containers(self):
+        caddy_id, litellm_id = "a" * 64, "b" * 64
+        with (
+            patch.object(self.stack, "_vllm_log_containers", return_value=["vllm-test"]),
+            patch.object(self.stack, "_managed_caddy_container", return_value=(caddy_id, "running")),
+            patch.object(self.stack, "_managed_litellm_container", return_value=(litellm_id, "running")),
+            patch.object(self.stack, "_docker_container_log_path",
+                         side_effect=lambda name: f"/var/lib/docker/{name}-json.log"),
+            patch.object(self.stack, "_is_safe_docker_log_path", return_value=True),
+            patch.object(self.stack, "_sudo_prefix", return_value=["sudo", "-A"]),
+            patch.object(runtime_deps, "run_command",
+                         return_value=subprocess.CompletedProcess([], 0, "preview", "")),
+        ):
+            self.run_command("all", "--clean-log", "--dry-run")
+        text = self.output.getvalue()
+        self.assertIn("=== Cleaning Docker logs ===\nvllm-test", text)
+        self.assertIn(f"=== Cleaning Caddy Docker logs ===\n{caddy_id}", text)
+        self.assertIn(f"=== Cleaning LiteLLM Docker logs ===\n{litellm_id}", text)
+
     def test_single_model_default_waits_for_socket_without_starting_services(self):
         self.run_command("first", "--start")
         self.monitor.assert_called_once()
@@ -2627,11 +2901,10 @@ class TestMultiModel(unittest.TestCase):
                 else:
                     text = output.getvalue()
                     self.assertIn(f"still disabled in it: {inactive}.", text)
-                    self.assertIn(
-                        "Recreating it with the current configuration will enable "
-                        "them and introduce the risks described above.",
-                        text,
-                    )
+                    if "privileged" in inactive:
+                        self.assertIn("Privileged mode is prohibited by socket isolation", text)
+                    if "trust_remote_code" in inactive:
+                        self.assertIn("Recreating with trust_remote_code enabled introduces", text)
                     self.assertLess(
                         text.index("*** Assess the risks ***"),
                         text.index("NOTE: Existing container"),
@@ -2817,7 +3090,7 @@ class TestMultiModel(unittest.TestCase):
                 self.assertEqual(error.exception.code, 1)
                 self.assertRegex(
                     output.getvalue(),
-                    rf"trust_remote_code\s+{configured if configured is not None else False}\s+{actual}",
+                    rf"trust_remote_code\s+{configured if configured is not None else 'not configured'}\s+{actual}",
                 )
                 self.assertIn("ERROR: Cannot reuse container", output.getvalue())
                 if actual and not configured:
@@ -2846,6 +3119,596 @@ class TestMultiModel(unittest.TestCase):
                 )
                 start.assert_not_called()
                 stop.assert_not_called()
+
+    def _model_docker_inspection(self, model: runtime_deps.ModelDeployment) -> dict[str, Any]:
+        command = app.LLMStack._build_vllm_command(
+            self.stack, model, self.root / model.model_info["model_dir"], None,
+            self.stack._resolve_runtime_settings(model),
+        )
+        labels = [
+            command[index + 1]
+            for index, value in enumerate(command[:-1])
+            if value == "--label"
+        ]
+        label_name = "org.harinezumigel.llm-stack.vllm-runtime-settings"
+        self.assertTrue(any(label.startswith(label_name + "=") for label in labels))
+        image_index = command.index("--entrypoint") + 2
+        environment = [
+            command[index + 1]
+            for index, value in enumerate(command[:image_index - 1])
+            if value == "-e"
+        ]
+        ipc = next(item.split("=", 1)[1] for item in command if item.startswith("--ipc="))
+        return {
+            "HostConfig": {"Privileged": False, "IpcMode": ipc},
+            "Config": {
+                "Image": command[image_index],
+                "Env": environment,
+                "Cmd": command[image_index + 1:],
+                "Labels": dict(label.split("=", 1) for label in labels),
+            },
+        }
+
+    def _runtime_labels(self, model: runtime_deps.ModelDeployment) -> dict[str, str]:
+        return {
+            hls_stack_docker.VLLM_RUNTIME_SETTINGS_LABEL:
+                hls_stack_docker.model_runtime_settings_label(model, self.stack.config)
+        }
+
+    def test_vllm_settings_changes_and_recreation(self):
+        original = self.stack.models["model_a"]
+        cases = {
+            "model_dir": ("model_a", "model_b"),
+            "context_length": (1024, 2048),
+            "gpu_memory_utilization": (0.3, 0.6),
+            "max_num_seqs": (1, 2),
+            "dtype": ("auto", "float16"),
+            "docker_image": ("vllm/first", "vllm/second"),
+            "ipc": ("private", "none"),
+            "engine_ready_timeout_s": (100, 200),
+            "use_rust_frontend": (False, True),
+            "tensor_parallel_size": (1, 2),
+            "max_model_len": (1024, 2048),
+            "max_num_batched_tokens": (1024, 2048),
+            "attention_backend": ("flashinfer", "xformers"),
+            "attention_config": ({"option": 1}, {"option": 2}),
+            "compilation_config": ({"option": 1}, {"option": 2}),
+            "structured_outputs_config": ({"option": 1}, {"option": 2}),
+            "generation_config": ("vllm", "auto"),
+            "override_generation_config": ({"temperature": 0.2}, {"temperature": 0.3}),
+            "quantization": ("awq", "gptq"),
+            "load_format": ("auto", "safetensors"),
+            "kv_cache_dtype": ("auto", "fp8"),
+            "tool_call_parser": ("first", "second"),
+            "reasoning_parser": ("first", "second"),
+            "reasoning_config": ({"reasoning_start_str": "a"}, {"reasoning_start_str": "b"}),
+            "speculative_config": ({"method": "ngram", "num_speculative_tokens": 2},
+                                   {"method": "ngram", "num_speculative_tokens": 3}),
+            "disable_flashinfer_autotune": (False, True),
+            "enforce_eager": (False, True),
+            "trust_remote_code": (False, True),
+            "enable_prefix_caching": (False, True),
+            "enable_auto_tool_choice": (False, True),
+            "enable_chunked_prefill": (False, True),
+        }
+        required = {"model_dir", "context_length", "gpu_memory_utilization"}
+        self.assertEqual(
+            set(cases), (hls_stack_docker.MODEL_RUNTIME_FIELDS - {"privileged"}) | {"docker_image"}
+        )
+
+        def model_with(key: str, value: Any) -> runtime_deps.ModelDeployment:
+            info = dict(original.model_info)
+            if value is None:
+                info.pop(key, None)
+            else:
+                info[key] = value
+            return replace(
+                original, model_info=info,
+                context_length=info["context_length"],
+                gpu_memory_utilization=info["gpu_memory_utilization"],
+                max_num_seqs=info.get("max_num_seqs"),
+                dtype=info.get("dtype", "auto"),
+            )
+
+        def compare(model: runtime_deps.ModelDeployment, data: dict[str, Any]) -> str:
+            with (
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                ),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+            return output.getvalue()
+
+        for key, (first, second) in cases.items():
+            transitions = [(first, second)]
+            if key not in required:
+                transitions.extend([(None, first), (first, None)])
+            for old, new in transitions:
+                with self.subTest(key=key, old=old, new=new):
+                    old_model = model_with(key, old)
+                    new_model = model_with(key, new)
+                    old_data = self._model_docker_inspection(old_model)
+                    new_data = self._model_docker_inspection(new_model)
+                    with self.assertRaisesRegex(RuntimeError, key):
+                        compare(new_model, old_data)
+                    self.assertIn("No differences detected", compare(new_model, new_data))
+
+            with self.subTest(key=key, altered_docker_config=True):
+                old_model = model_with(key, first)
+                old_data = self._model_docker_inspection(old_model)
+                altered = self._model_docker_inspection(model_with(key, second))
+                altered["Config"]["Labels"] = old_data["Config"]["Labels"]
+                with self.assertRaisesRegex(RuntimeError, key):
+                    compare(old_model, altered)
+
+    def test_reuse_rejects_runtime_changes(self):
+        original = self.stack.models["model_a"]
+        cases = (
+            ("gpu_memory_utilization", 0.3, 0.6, "0.6", "0.3"),
+            ("privileged", None, False, "False", "not configured"),
+            ("privileged", None, True, "True", "not configured"),
+            ("privileged", False, None, "not configured", "False"),
+            ("privileged", False, True, "True", "False"),
+            ("trust_remote_code", False, True, "True", "False"),
+            ("dtype", None, "auto", "auto", "not configured"),
+            ("quantization", None, "awq", "awq", "not configured"),
+            ("quantization", "awq", None, "not configured", "awq"),
+        )
+        for key, old, new, expected_config, expected_container in cases:
+            for state in ("exited", "running"):
+                with self.subTest(key=key, old=old, new=new, state=state):
+                    old_info = dict(original.model_info)
+                    if old is None:
+                        old_info.pop(key, None)
+                    else:
+                        old_info[key] = old
+                    old_model = replace(original, model_info=old_info)
+                    data = self._model_docker_inspection(old_model)
+                    new_info = dict(old_info)
+                    if new is None:
+                        new_info.pop(key, None)
+                    else:
+                        new_info[key] = new
+                    model = replace(
+                        original,
+                        model_info=new_info,
+                        gpu_memory_utilization=(
+                            new if key == "gpu_memory_utilization"
+                            else original.gpu_memory_utilization
+                        ),
+                    )
+                    options = app.StartOptions(
+                        port=None, runtime=self.stack._resolve_runtime_settings(model),
+                        dry_run=True, reuse_existing=True, recreate=False,
+                    )
+                    output = io.StringIO()
+                    with (
+                        patch.object(self.stack, "_docker_container_state", return_value=state),
+                        patch.object(
+                            self.stack, "_compare_reused_model_settings",
+                            side_effect=partial(app.LLMStack._compare_reused_model_settings, self.stack),
+                        ),
+                        patch.object(
+                            self.stack, "_build_vllm_command",
+                            side_effect=partial(app.LLMStack._build_vllm_command, self.stack),
+                        ),
+                        patch.object(
+                            runtime_deps, "run_command",
+                            return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                        ),
+                        patch.object(self.stack, "_docker_start_container") as start,
+                        patch.object(self.stack, "_docker_stop_container") as stop,
+                        redirect_stdout(output),
+                        self.assertRaises(SystemExit),
+                    ):
+                        app.LLMStack.start_vllm(self.stack, model, options)
+                    self.assertRegex(
+                        output.getvalue(),
+                        rf"{key}\s+{expected_config}\s+{expected_container}",
+                    )
+                    self.assertIn("--start --recreate", output.getvalue())
+                    if key == "privileged" and old is None:
+                        self.assertIn("not configured (Docker: False)", output.getvalue())
+                    start.assert_not_called()
+                    stop.assert_not_called()
+
+    def test_recreated_runtime_configuration_can_be_reused(self):
+        original = self.stack.models["model_a"]
+        model = replace(
+            original,
+            model_info={**original.model_info, "gpu_memory_utilization": 0.6, "privileged": False},
+            gpu_memory_utilization=0.6,
+        )
+        data = self._model_docker_inspection(model)
+        self.assertNotIn("sk-test-secret", json.dumps(data["Config"]["Labels"]))
+        model.model_info["description"] = "Changed descriptive metadata"
+        options = app.StartOptions(
+            port=None, runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True, reuse_existing=True, recreate=False,
+        )
+        for state in ("exited", "running"):
+            with (
+                self.subTest(state=state),
+                patch.object(self.stack, "_docker_container_state", return_value=state),
+                patch.object(
+                    self.stack, "_compare_reused_model_settings",
+                    side_effect=partial(app.LLMStack._compare_reused_model_settings, self.stack),
+                ),
+                patch.object(
+                    self.stack, "_build_vllm_command",
+                    side_effect=partial(app.LLMStack._build_vllm_command, self.stack),
+                ),
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                ),
+                patch.object(self.stack, "_docker_start_container") as start,
+                patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                app.LLMStack.start_vllm(self.stack, model, options)
+            self.assertIn("No differences detected", output.getvalue())
+            self.assertEqual(start.call_count, state == "exited")
+
+    def test_reuse_blocks_missing_or_invalid_runtime_record(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=None, runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=True, reuse_existing=True, recreate=False,
+        )
+        for label in (None, "not-json", "{}"):
+            data = self._model_docker_inspection(model)
+            label_name = "org.harinezumigel.llm-stack.vllm-runtime-settings"
+            if label is None:
+                del data["Config"]["Labels"][label_name]
+            else:
+                data["Config"]["Labels"][label_name] = label
+            with (
+                self.subTest(label=label),
+                patch.object(self.stack, "_docker_container_state", return_value="exited"),
+                patch.object(
+                    self.stack, "_compare_reused_model_settings",
+                    side_effect=partial(app.LLMStack._compare_reused_model_settings, self.stack),
+                ),
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                ),
+                patch.object(self.stack, "_docker_start_container") as start,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit),
+            ):
+                app.LLMStack.start_vllm(self.stack, model, options)
+            self.assertIn("runtime settings record (missing or invalid)", output.getvalue())
+            self.assertIn("--start --recreate", output.getvalue())
+            start.assert_not_called()
+
+    def test_all_example_models_match_their_recreated_runtime_configuration(self):
+        self.config_path.write_text(
+            (Path(__file__).resolve().parent.parent / "config/config.yaml.example").read_text()
+        )
+        self.stack.load_models()
+        for model in self.stack.models.values():
+            with self.subTest(model=model.name):
+                data = self._model_docker_inspection(model)
+                with (
+                    patch.object(
+                        runtime_deps, "run_command",
+                        return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                    ),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+                self.assertIn("No differences detected", output.getvalue())
+
+    def test_recreated_optional_runtime_settings_do_not_loop(self):
+        original = self.stack.models["model_a"]
+        cases: tuple[tuple[str, Any], ...] = (
+            ("ipc", "none"),
+            ("engine_ready_timeout_s", 300),
+            ("use_rust_frontend", True),
+            ("enable_chunked_prefill", False),
+            ("enable_prefix_caching", True),
+            ("enforce_eager", True),
+            ("trust_remote_code", True),
+            ("max_model_len", "auto"),
+            ("attention_config", {}),
+            ("attention_config", "{}"),
+            ("compilation_config", "{}"),
+            ("structured_outputs_config", "{}"),
+            ("speculative_config", "{}"),
+            ("reasoning_config", "{}"),
+            ("reasoning_config", '{"reasoning_parser":"qwen4"}'),
+            ("override_generation_config", {}),
+        )
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                model = replace(original, model_info={**original.model_info, key: value})
+                data = self._model_docker_inspection(model)
+                with (
+                    patch.object(
+                        runtime_deps, "run_command",
+                        return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                    ),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+                self.assertIn("No differences detected", output.getvalue())
+
+    def test_privileged_configuration_cannot_recreate_container(self):
+        original = self.stack.models["model_a"]
+        model = replace(original, model_info={**original.model_info, "privileged": True})
+        options = app.StartOptions(
+            port=None, runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=False, reuse_existing=True, recreate=True,
+        )
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(
+                self.stack, "_build_vllm_command",
+                side_effect=partial(app.LLMStack._build_vllm_command, self.stack),
+            ),
+            patch.object(self.stack, "_docker_remove_container") as remove,
+            patch.object(self.stack, "_docker_start_container") as start,
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(SystemExit),
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.assertIn("privileged containers cannot use socket isolation", output.getvalue())
+        remove.assert_not_called()
+        start.assert_not_called()
+
+    def test_batch_checks_all_reused_models_before_starting_any(self):
+        old_model = self.stack.models["model_a"]
+        data = self._model_docker_inspection(old_model)
+        changed = replace(
+            old_model,
+            model_info={**old_model.model_info, "gpu_memory_utilization": 0.6},
+            gpu_memory_utilization=0.6,
+        )
+        args = self.args("first", "second", "--start", "--dry-run")
+        with (
+            patch.object(self.stack, "_docker_container_state", return_value="exited"),
+            patch.object(
+                self.stack, "_compare_reused_model_settings",
+                side_effect=partial(app.LLMStack._compare_reused_model_settings, self.stack),
+            ),
+            patch.object(
+                runtime_deps, "run_command",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaisesRegex(RuntimeError, "gpu_memory_utilization"),
+        ):
+            self.stack._batch_start_plan(args, [changed, self.stack.models["model_b"]])
+        self.assertIn("--start --recreate", output.getvalue())
+        self.start.assert_not_called()
+
+    def test_security_differences_are_red_and_listed_with_other_changes(self):
+        original = self.stack.models["model_a"]
+        old = replace(
+            original, model_info={**original.model_info, "privileged": False, "trust_remote_code": False}
+        )
+        data = self._model_docker_inspection(old)
+        changed = replace(
+            original,
+            model_info={
+                **old.model_info, "privileged": True, "trust_remote_code": True,
+                "gpu_memory_utilization": 0.6,
+            },
+            gpu_memory_utilization=0.6,
+        )
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
+            patch.object(output, "isatty", return_value=True),
+            patch.object(
+                runtime_deps, "run_command",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+            ),
+            redirect_stdout(output),
+            self.assertRaises(RuntimeError),
+        ):
+            app.LLMStack._compare_reused_model_settings(self.stack, changed, "example")
+        text = output.getvalue()
+        self.assertIn("\033[31m  privileged", text)
+        self.assertIn("\033[31m  trust_remote_code", text)
+        self.assertRegex(text, r"gpu_memory_utilization\s+0\.6\s+0\.3")
+        self.assertIn("Review the configuration", text)
+        self.assertIn("disable it before recreating", text)
+        self.assertIn("--start --recreate", text)
+        self.assertNotIn("sk-test-secret", text)
+
+    def test_reuse_rejects_unconfigured_container_runtime_flags(self):
+        model = self.stack.models["model_a"]
+        for flag, value, setting in (
+            ("--trust-remote-code", None, "trust_remote_code"),
+            ("--quantization", "awq", "quantization"),
+        ):
+            data = self._model_docker_inspection(model)
+            data["Config"]["Cmd"].append(flag)
+            if value is not None:
+                data["Config"]["Cmd"].append(value)
+            with (
+                self.subTest(flag=flag),
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                ),
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaisesRegex(RuntimeError, setting),
+            ):
+                app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+            self.assertRegex(output.getvalue(), rf"{setting}\s+not configured\s+")
+
+    def test_reuse_rejects_changed_container_model_path_or_served_name(self):
+        model = self.stack.models["model_a"]
+        for flag, replacement, setting in (
+            ("--model", "/unexpected/model_a", "model_dir"),
+            ("--served-model-name", "different-name", "served_model_name"),
+        ):
+            data = self._model_docker_inspection(model)
+            command = data["Config"]["Cmd"]
+            command[command.index(flag) + 1] = replacement
+            with (
+                self.subTest(flag=flag),
+                patch.object(
+                    runtime_deps, "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                ),
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaisesRegex(RuntimeError, setting),
+            ):
+                app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+            self.assertIn(replacement, output.getvalue())
+
+    def test_structured_runtime_differences_show_values_and_hide_keys(self):
+        original = self.stack.models["model_a"]
+        old = replace(
+            original,
+            model_info={
+                **original.model_info,
+                "override_generation_config": {
+                    "temperature": 0.2,
+                    "top_p": 0.7,
+                    "nested": {"api_key": "old-private-key"},
+                    "note": "sk-test-secret",
+                },
+            },
+        )
+        data = self._model_docker_inspection(old)
+        changed = replace(
+            original,
+            model_info={
+                **original.model_info,
+                "override_generation_config": {
+                    "temperature": 0.8,
+                    "top_p": 0.9,
+                    "nested": {"api_key": "new-private-key"},
+                    "note": "sk-test-secret",
+                },
+            },
+        )
+        with (
+            patch.object(
+                runtime_deps, "run_command",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaisesRegex(RuntimeError, "override_generation_config"),
+        ):
+            app.LLMStack._compare_reused_model_settings(self.stack, changed, "example")
+        text = output.getvalue()
+        self.assertIn('"temperature":0.8', text)
+        self.assertIn('"temperature":0.2', text)
+        self.assertIn('"top_p":0.9', text)
+        self.assertIn('"top_p":0.7', text)
+        self.assertNotIn("old-private-key", text)
+        self.assertNotIn("new-private-key", text)
+        self.assertNotIn("sk-test-secret", text)
+        self.assertIn("<not displayed>", text)
+
+    def test_backend_api_key_difference_is_listed_without_key_values(self):
+        original = self.stack.models["model_a"]
+        old = replace(original, api_key="old-private-key")
+        changed = replace(original, api_key="new-private-key")
+        data = self._model_docker_inspection(old)
+        with (
+            patch.object(
+                runtime_deps, "run_command",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaisesRegex(RuntimeError, "backend_api_key"),
+        ):
+            app.LLMStack._compare_reused_model_settings(self.stack, changed, "example")
+        text = output.getvalue()
+        self.assertRegex(text, r"backend_api_key\s+<not displayed>\s+<not displayed>")
+        self.assertNotIn("old-private-key", text)
+        self.assertNotIn("new-private-key", text)
+
+    def test_nested_api_key_difference_is_listed_without_key_values(self):
+        original = self.stack.models["model_a"]
+        old = replace(
+            original,
+            model_info={
+                **original.model_info,
+                "override_generation_config": {
+                    "nested": {"api_key": "old-private-key"},
+                    "plugins": [{"service_api_key": "old-service-key"}],
+                },
+            },
+        )
+        changed = replace(
+            original,
+            model_info={
+                **original.model_info,
+                "override_generation_config": {
+                    "nested": {"api_key": "new-private-key"},
+                    "plugins": [{"service_api_key": "new-service-key"}],
+                },
+            },
+        )
+        data = self._model_docker_inspection(old)
+        with (
+            patch.object(
+                runtime_deps, "run_command",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaisesRegex(RuntimeError, "override_generation_config"),
+        ):
+            app.LLMStack._compare_reused_model_settings(self.stack, changed, "example")
+        text = output.getvalue()
+        self.assertRegex(
+            text,
+            r"override_generation_config\.nested\.api_key\s+<not displayed>\s+<not displayed>",
+        )
+        self.assertRegex(
+            text,
+            r"override_generation_config\.plugins\[0\]\.service_api_key\s+"
+            r"<not displayed>\s+<not displayed>",
+        )
+        self.assertNotIn("old-private-key", text)
+        self.assertNotIn("new-private-key", text)
+        self.assertNotIn("old-service-key", text)
+        self.assertNotIn("new-service-key", text)
+
+    def test_added_and_removed_structured_settings_show_inspected_values(self):
+        original = self.stack.models["model_a"]
+        base_info = dict(original.model_info)
+        base_info.pop("override_generation_config", None)
+        plain = replace(original, model_info=base_info)
+        structured = replace(
+            original,
+            model_info={
+                **base_info,
+                "override_generation_config": {
+                    "temperature": 0.3,
+                    "provider": {"api_key": "private-key"},
+                },
+            },
+        )
+        for old, changed in ((plain, structured), (structured, plain)):
+            with self.subTest(added=changed is structured):
+                data = self._model_docker_inspection(old)
+                self.assertNotIn("private-key", json.dumps(data["Config"]["Labels"]))
+                with (
+                    patch.object(
+                        runtime_deps, "run_command",
+                        return_value=subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+                    ),
+                    redirect_stdout(io.StringIO()) as output,
+                    self.assertRaisesRegex(RuntimeError, "override_generation_config"),
+                ):
+                    app.LLMStack._compare_reused_model_settings(self.stack, changed, "example")
+                text = output.getvalue()
+                self.assertIn('"temperature":0.3', text)
+                self.assertIn('"api_key":"<not displayed>"', text)
+                self.assertIn("not configured", text)
+                self.assertNotIn("private-key", text)
 
     def test_privileged_mismatch_blocks_reuse(self):
         model = self.stack.models["model_a"]
@@ -2929,7 +3792,7 @@ class TestMultiModel(unittest.TestCase):
                 patch.object(runtime_deps, "run_command", return_value=result),
                 redirect_stdout(io.StringIO()),
                 self.assertRaisesRegex(
-                    RuntimeError, "critical.*privileged|Reuse is blocked"
+                    RuntimeError, "privileged|Reuse is blocked"
                 ),
             ):
                 app.LLMStack._compare_reused_model_settings(
@@ -3075,10 +3938,7 @@ class TestMultiModel(unittest.TestCase):
             reuse_existing=True,
             recreate=False,
         )
-        docker_data: dict[str, Any] = {
-            "HostConfig": {"Privileged": False},
-            "Config": {"Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server", "--trust-remote-code"]},
-        }
+        docker_data = self._model_docker_inspection(model)
         with (
             patch.object(self.stack, "_docker_container_state", return_value="exited"),
             patch.object(
@@ -3186,6 +4046,7 @@ class TestMultiModel(unittest.TestCase):
 
     def test_reused_model_settings_compare_docker_configuration(self):
         model = self.stack.models["model_a"]
+        model.api_key = "private-api-key"
         model.model_info = {
             "privileged": False,
             "trust_remote_code": False,
@@ -3202,6 +4063,8 @@ class TestMultiModel(unittest.TestCase):
         docker_data: dict[str, Any] = {
             "HostConfig": {"Privileged": False, "IpcMode": "host"},
             "Config": {
+                "Image": self.stack.config.vllm_docker_image,
+                "Labels": self._runtime_labels(model),
                 "Env": ["VLLM_ENGINE_READY_TIMEOUT_S=300"],
                 "Cmd": [
                     "python3",
@@ -3220,6 +4083,12 @@ class TestMultiModel(unittest.TestCase):
                     '{"mode": 1}',
                     "--api-key",
                     "private-api-key",
+                    "--dtype",
+                    "auto",
+                    "--generation-config",
+                    "vllm",
+                    "--served-model-name",
+                    model.name,
                 ],
             },
         }
@@ -3271,8 +4140,9 @@ class TestMultiModel(unittest.TestCase):
                     self.assertRegex(text, r"max_num_seqs\s+2\s+3")
                     self.assertNotIn("No differences detected", text)
                     self.assertIn(
-                        "harinezumigel-llm-stack model_a --start --recreate", text
+                        "model_a --start --recreate", text
                     )
+                    self.assertEqual("\033[31m  privileged" in text, not no_color)
                     self.assertNotIn("First set rebuild: true", text)
                 else:
                     message = (
@@ -3298,10 +4168,15 @@ class TestMultiModel(unittest.TestCase):
             "attention_config": {"secret": "private-config"},
         }
         docker_data: dict[str, Any] = {
-            "HostConfig": {},
+            "HostConfig": {"Privileged": False},
             "Config": {
+                "Image": self.stack.config.vllm_docker_image,
+                "Labels": self._runtime_labels(model),
                 "Cmd": [
                     "python3", "-m", "vllm.entrypoints.openai.api_server",
+                    "--api-key", model.api_key,
+                    "--dtype", "auto", "--generation-config", "vllm",
+                    "--served-model-name", model.name,
                     "--speculative-config",
                     '{"method":"ngram","num_speculative_tokens":3}',
                     "--attention-config",
@@ -3317,6 +4192,7 @@ class TestMultiModel(unittest.TestCase):
                 ),
             ),
             redirect_stdout(output),
+            self.assertRaisesRegex(RuntimeError, "load_format"),
         ):
             app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
         text = output.getvalue()
@@ -3326,7 +4202,11 @@ class TestMultiModel(unittest.TestCase):
             r'speculative_config\s+{"method":"ngram","num_speculative_tokens":5}'
             r'\s+{"method":"ngram","num_speculative_tokens":3}',
         )
-        self.assertRegex(text, r"attention_config\s+<not displayed>\s+<not displayed>")
+        self.assertRegex(
+            text,
+            r'attention_config\s+{"secret":"<not displayed>"}\s+'
+            r'{"secret":"<not displayed>"}',
+        )
         self.assertNotIn("private-config", text)
         self.assertNotIn("private-container", text)
         self.assertIn("First set rebuild: true at the model entry level", text)
@@ -3336,8 +4216,17 @@ class TestMultiModel(unittest.TestCase):
         model = self.stack.models["model_a"]
         model.model_info = {"load_format": "instanttensor", "alias": "first"}
         docker_data: dict[str, Any] = {
-            "HostConfig": {},
-            "Config": {"Cmd": ["python3", "-m", "vllm.entrypoints.openai.api_server", "--load-format"]},
+            "HostConfig": {"Privileged": False},
+            "Config": {
+                "Image": self.stack.config.vllm_docker_image,
+                "Labels": self._runtime_labels(model),
+                "Cmd": [
+                    "python3", "-m", "vllm.entrypoints.openai.api_server",
+                    "--api-key", model.api_key, "--dtype", "auto",
+                    "--generation-config", "vllm",
+                    "--served-model-name", model.name, "--load-format",
+                ],
+            },
         }
         output = io.StringIO()
         with (
@@ -3347,6 +4236,7 @@ class TestMultiModel(unittest.TestCase):
                 ),
             ),
             redirect_stdout(output),
+            self.assertRaisesRegex(RuntimeError, "load_format"),
         ):
             app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
         self.assertIn(
@@ -3361,13 +4251,22 @@ class TestMultiModel(unittest.TestCase):
         model.model_info = {
             "reasoning_config": {"reasoning_parser": "qwen4", "private": "secret-value"}
         }
-        command = [
+        command: list[str] = [
             "python3", "-m", "vllm.entrypoints.openai.api_server", "--reasoning-config", '{"private":"secret-value"}',
-            "--reasoning-parser", "qwen4",
+            "--reasoning-parser", "qwen4", "--api-key", model.api_key,
+            "--dtype", "auto", "--generation-config", "vllm",
+            "--served-model-name", model.name,
         ]
         for parser in ("qwen4", "other"):
-            command[-1] = parser
-            data = {"HostConfig": {}, "Config": {"Cmd": command}}
+            command[command.index("--reasoning-parser") + 1] = parser
+            data: dict[str, Any] = {
+                "HostConfig": {"Privileged": False},
+                "Config": {
+                    "Cmd": command,
+                    "Image": self.stack.config.vllm_docker_image,
+                    "Labels": self._runtime_labels(model),
+                },
+            }
             output = io.StringIO()
             with (
                 self.subTest(parser=parser),
@@ -3377,7 +4276,11 @@ class TestMultiModel(unittest.TestCase):
                 ),
                 redirect_stdout(output),
             ):
-                app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+                if parser == "other":
+                    with self.assertRaisesRegex(RuntimeError, "reasoning_config"):
+                        app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
+                else:
+                    app.LLMStack._compare_reused_model_settings(self.stack, model, "example")
             text = output.getvalue()
             self.assertEqual("No differences detected" in text, parser == "qwen4")
             self.assertEqual("reasoning_config" in text, parser == "other")
@@ -3392,11 +4295,12 @@ class TestMultiModel(unittest.TestCase):
                 ),
             ),
             redirect_stdout(output),
+            self.assertRaisesRegex(RuntimeError, "Cannot compare model settings.*inspection failed") as error,
         ):
             app.LLMStack._compare_reused_model_settings(
                 self.stack, self.stack.models["model_a"], "example"
             )
-        self.assertIn("WARNING: Cannot compare model settings", output.getvalue())
+        self.assertIn("--start --recreate", str(error.exception))
         self.assertNotIn("model_dir", output.getvalue())
         self.assertNotIn("No differences detected", output.getvalue())
 
@@ -3475,7 +4379,7 @@ class TestMultiModel(unittest.TestCase):
             patch.object(
                 self.stack.preflight_checks,
                 "check_image_update",
-                return_value="Image update: registry digest differs",
+                return_value="Image update: registry digest differs from the local image",
             ) as update_check,
             patch.object(self.stack.preflight_checks, "check_nvidia_driver"),
             redirect_stdout(self.output),
@@ -3491,7 +4395,9 @@ class TestMultiModel(unittest.TestCase):
                 app.LLMStack.start_vllm(self.stack, model, options)
         update_check.assert_called_once_with()
         app.PreflightChecks.check_newer_image_tags.assert_called_once_with()
-        self.assertEqual(self.output.getvalue().count("WARNING: Image update:"), 1)
+        self.assertEqual(
+            self.output.getvalue().count("update: Newer images are available"), 1
+        )
 
     def test_start_image_update_warning_is_brief_with_or_without_recreate(self):
         model = self.stack.models["model_a"]

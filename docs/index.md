@@ -21,6 +21,9 @@ title: Home
 Manage [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
 The [LiteLLM](https://github.com/BerriAI/litellm) proxy and a [Caddy](https://caddyserver.com/) ingress also run in containers.
 Select models or groups, check configuration, monitor startup, and inspect logs.
+Other Linux distributions should also work, but require testing and compatible
+Caddy, LiteLLM, and vLLM images. Please let me know if you manage to run it on
+another Linux distribution.
 Setup also installs [test_configured_models.py](#test_configured_modelspy) for
 sequential API smoke tests through LiteLLM.
 
@@ -44,36 +47,21 @@ sequential API smoke tests through LiteLLM.
 
 ## Recent changes
 
-- **Qwen4:** the example uses an FP8 checkpoint, a pinned per-model image, and
-  the Rust frontend. Its CLI alias is `coder`. The supplied checkpoint requires
-  a reviewed
-  `trust_remote_code: true` opt-in; full-context memory fit is unverified.
-- **Installation:** run `python3 setup.py` and choose `INSTALL_ROOT` at the
-  prompt. Setup installs and configures in one step. It links the command
-  to the installed launcher and provides a separate `test_configured_models`
-  command. Reinstalls require
-  `DELETE` and preserve logs, sockets, and configuration backups. Version-1
-  and TCP/native installations are rejected without migration.
-- **Configuration discovery:** the installed launcher loads its own `config/env`
-  without a shell export and rejects an `INSTALL_ROOT` that does not match its
-  resolved installation directory.
-- **Configuration checks:** `--check-config` validates settings and reports
-  local image availability and registry updates without starting services.
-  Missing images include `docker pull` guidance preceded by a license-acceptance
-  reminder; no-newer-tag messages explain the applied filters.
-- **Container reuse:** startup compares configured settings with stored Docker
-  settings. Reuse is blocked when a required setting or a configured security
-  setting (`privileged`, `trust_remote_code`) differs or cannot be verified.
-  Risk warnings distinguish configured from retained settings and explain
-  whether recreation would enable or disable them.
-- **Startup status:** `--status` recognizes Uvicorn and Rust frontend completion
-  messages, including colored logs. This reports startup completion, not API health.
-- **Preflight and cleanup:** image updates are reported without pulling.
-  Docker log cleanup, including dry-run, requires sudo and rejects symlink paths.
-- **Added new config fields:** see [README.md: configuration field descriptions](https://github.com/Harinezumigel/harinezumigel-llm-stack/blob/main/README.md#additional-configuration-keys).
-- **`test_configured_models.py`:** `test_configured_models --recreate --preview`
-  shows the plan without confirmation or service changes; actual tests stop
-  configured services.
+- **Architecture:** clients connect to containerized Caddy over HTTPS by default
+  (HTTP is optional). Caddy connects to containerized LiteLLM over a Unix socket;
+  LiteLLM connects to network-isolated vLLM containers over per-model sockets.
+- **Persistent Caddy CA:** setup prepares a configurable private CA directory.
+  The launcher preserves and verifies the CA across recreation and reinstalls,
+  restores a missing working pair, and prints the certificate fingerprint.
+- **Configuration checks:** `--check-config` validates settings and checks vLLM,
+  LiteLLM, and Caddy images and available updates without starting services or
+  downloading assets.
+- **Installation:** `python3 setup.py` installs and configures the stack.
+  Reinstallation requires `DELETE`, backs up configuration, and retains logs,
+  sockets, and Caddy's CA data.
+- **Other updates:** Qwen4 FP8 and Rust frontend support, safer container reuse,
+  model-test previews, image-update guidance, log cleanup, and configuration
+  and error-reporting improvements.
 
 See the [changelog](https://github.com/HarinezumIgel/harinezumigel-llm-stack/blob/main/CHANGELOG.md)
 and [full operating guide](https://github.com/HarinezumIgel/harinezumigel-llm-stack#readme).
@@ -109,9 +97,9 @@ enabling the required `trust_remote_code` setting.
 ## Screenshots
 
 ### Starting the RAG group
-![RAG group startup and memory check](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/pics/start_group.png)
+![RAG group startup and memory check](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/pics/Start_Group.png)
 
-### Status of running models
+### Status of running models and Caddy / Litellm
 ![Model status](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/pics/Status.png)
 
 ### Stopping the RAG group
@@ -119,6 +107,10 @@ enabling the required `trust_remote_code` setting.
 
 ### Checking configuration
 ![Configuration check](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/pics/Config_Check.png)
+
+### View logfile of running models and Caddy / Litellm
+![Configuration check](https://raw.githubusercontent.com/HarinezumIgel/harinezumigel-llm-stack/main/assets/pics/LiteLLM_Log.png)
+
 
 ## Use case: experiment with RAG encoders and rerankers
 
@@ -143,14 +135,8 @@ harinezumigel-llm-stack --group rag --stop &&
 
 ## How the components fit together
 
-```text
-Client
-  -> UFW (host firewall; must allow only trusted clients)
-    -> Caddy container (host network; HTTPS by default, HTTP optional)
-      -> LiteLLM container (network none, Unix socket)
-        -> vLLM containers (network none, per-model Unix sockets)
-          -> NVIDIA GPU and model files mounted from /opt/models
-```
+See the [architecture chart](https://github.com/HarinezumIgel/harinezumigel-llm-stack/blob/main/ARCH_CHART.md)
+for the request path and the host-side orchestrator.
 
 The CLI manages Caddy, LiteLLM, and vLLM containers and their Unix sockets. The client
 coordinates any guard/inference/judge pipeline. See the
@@ -206,7 +192,8 @@ python3 ./setup.py --configure-only \
 Substitute your chosen root if different. Suggestions come
 from the installed configuration. Reinstalling instead requires typing
 `DELETE`: setup backs up configuration, retains `logs/`, `install_logs/`, and
-`old_configs/` and `sockets/`, and replaces everything else. Stop running
+`old_configs/`, `sockets/`, and `Caddy/` (including Caddy's CA private keys),
+and preserves the `CADDY_CA_DIR` setting. Stop running
 services first. Updated examples initialize the new configuration; backups are
 not automatically restored.
 
@@ -241,7 +228,7 @@ for types, defaults, and supported startup requirements.
 | Area | Keys / accepted values |
 |---|---|
 | Required `model_info` | Positive `context_length`, `max_input_tokens`, `max_output_tokens`; `gpu_memory_utilization` greater than 0 and at most 1; `model_dir` for startup |
-| Images and containers | `docker_image`, `privileged`, `ipc`, `use_rust_frontend`, `tensor_parallel_size`, `engine_ready_timeout_s`, `disable_flashinfer_autotune` |
+| Images and containers | `docker_image`, `ipc`, `use_rust_frontend`, `tensor_parallel_size`, `engine_ready_timeout_s`, `disable_flashinfer_autotune`; `privileged` is rejected by the launcher |
 | Loading and capacity | `dtype`, `quantization`, `load_format`, `kv_cache_dtype`, `max_num_seqs`, `max_num_batched_tokens`; `max_model_len` accepts a positive integer or `auto` |
 | Execution and generation | `enforce_eager`, `trust_remote_code`, `enable_prefix_caching`, `enable_chunked_prefill`, `generation_config`, `override_generation_config` |
 | Attention and decoding | `attention_backend`, `attention_config`, `compilation_config`, `structured_outputs_config`, `speculative_config` |

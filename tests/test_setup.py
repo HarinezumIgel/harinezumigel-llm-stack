@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 from unittest.mock import call, patch
@@ -54,6 +55,10 @@ class TestSetup(unittest.TestCase):
             (PROJECT / "config" / "config.yaml.example").read_text(encoding="utf-8"),
             encoding="utf-8",
         )
+        self.real_prepare_ca = setup.CaddyTLS.prepare_directory
+        prepare_ca = patch("setup.CaddyTLS.prepare_directory")
+        self.prepare_ca = prepare_ca.start()
+        self.addCleanup(prepare_ca.stop)
 
     def run_wizard(
         self,
@@ -61,6 +66,7 @@ class TestSetup(unittest.TestCase):
         secrets: list[str] | None = None,
         image_presence: Callable[[str], tuple[bool | None, str | None]] | None = None,
         ingress_answers: list[str] | None = None,
+        ca_answers: list[str] | None = None,
     ) -> str:
         output = io.StringIO()
         if image_presence is None:
@@ -71,10 +77,15 @@ class TestSetup(unittest.TestCase):
             image_presence = _missing_image
         remaining = iter(answers)
         ingress = iter(ingress_answers or [])
+        ca_choices = iter(ca_answers or [])
 
         def _answer(prompt: str) -> str:
-            if "Caddy ingress mode" in prompt or "Caddy HTTPS port" in prompt:
+            if "Caddy ingress mode" in prompt:
+                return next(ingress, "https")
+            if "Caddy HTTPS port" in prompt:
                 return next(ingress, "")
+            if "Caddy CA directory" in prompt:
+                return next(ca_choices, "")
             answer = next(remaining)
             if "Caddy bind host" in prompt and not answer:
                 return "127.0.0.1"
@@ -114,7 +125,9 @@ class TestSetup(unittest.TestCase):
 
         def answer(prompt: str) -> str:
             prompts.append(prompt)
-            return "127.0.0.1" if "Caddy bind host" in prompt else ""
+            if "Caddy bind host" in prompt:
+                return "127.0.0.1"
+            return "https" if "Caddy ingress mode" in prompt else ""
 
         with (
             patch("builtins.input", side_effect=answer),
@@ -357,7 +370,7 @@ class TestSetup(unittest.TestCase):
                     environment["NO_COLOR"] = "1"
                 with (
                     patch(
-                        "builtins.input", side_effect=["", "127.0.0.1"] + [""] * 10
+                        "builtins.input", side_effect=["", "127.0.0.1", "", "", "https"] + [""] * 10
                     ) as prompt,
                     patch("setup._docker_image_presence", return_value=(False, None)),
                     patch.object(output, "isatty", return_value=True),
@@ -384,7 +397,7 @@ class TestSetup(unittest.TestCase):
         with (
             patch(
                 "builtins.input",
-                side_effect=["", "", "localhost", "300.1.1.1", "192.0.2.5"] + [""] * 10,
+                side_effect=["", "", "localhost", "300.1.1.1", "192.0.2.5", "", "", "https"] + [""] * 10,
             ) as prompt,
             patch("setup._docker_image_presence", return_value=(False, None)),
             redirect_stdout(output),
@@ -411,7 +424,7 @@ class TestSetup(unittest.TestCase):
         with (
             patch(
                 "builtins.input",
-                side_effect=["", "", "2001:db8::1"] + [""] * 10,
+                side_effect=["", "", "2001:db8::1", "", "", "https"] + [""] * 10,
             ),
             patch("setup._docker_image_presence", return_value=(False, None)),
             redirect_stdout(output),
@@ -432,7 +445,7 @@ class TestSetup(unittest.TestCase):
                 self.env.write_text(original_env)
                 output = self.run_wizard(
                     ["", host, "8080"] + [""] * 12,
-                    ingress_answers=[mode, "8443"],
+                    ingress_answers=["8443", mode],
                 )
                 values = setup._read_environment(self.env.read_text())
                 self.assertEqual(values["CADDY_INGRESS_MODE"], mode)
@@ -450,10 +463,149 @@ class TestSetup(unittest.TestCase):
                 self.assertEqual("HTTP sends API keys and requests without encryption" in output, http_enabled)
                 self.assertIn("Recreate Caddy to apply ingress changes", output)
 
+    def test_setup_asks_for_both_ports_before_required_mode(self) -> None:
+        prompts: list[str] = []
+        modes = iter(("", "http"))
+
+        def answer(prompt: str) -> str:
+            prompts.append(prompt)
+            if "Caddy bind host" in prompt:
+                return "127.0.0.1"
+            if "Caddy ingress mode" in prompt:
+                return next(modes)
+            return ""
+
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=answer),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        caddy_prompts = [prompt for prompt in prompts if "Caddy " in prompt]
+        self.assertIn("Caddy HTTP port", caddy_prompts[1])
+        self.assertIn("Caddy HTTPS port", caddy_prompts[2])
+        self.assertEqual(
+            caddy_prompts[3:5],
+            ["Caddy ingress mode (https, both, or http): "] * 2,
+        )
+        self.assertIn("Invalid value;", output.getvalue())
+        self.assertEqual(setup._read_environment(self.env.read_text())["CADDY_INGRESS_MODE"], "http")
+
+    def test_setup_shows_ca_directory_default_for_each_mode(self) -> None:
+        original_env = self.env.read_text()
+        environment = {**os.environ, **setup.read_env_file(str(self.env))}
+        default = setup.CaddyTLS.resolve_directory(self.root, environment)
+        for mode in ("http", "https", "both"):
+            with self.subTest(mode=mode):
+                self.env.write_text(original_env)
+                prompts: list[str] = []
+
+                def answer(prompt: str) -> str:
+                    prompts.append(prompt)
+                    if "Caddy bind host" in prompt:
+                        return "127.0.0.1"
+                    if "Caddy ingress mode" in prompt:
+                        return mode
+                    return ""
+
+                with (
+                    patch("builtins.input", side_effect=answer),
+                    patch("setup._docker_image_presence", return_value=(False, None)),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    setup.run_setup(self.root)
+                self.assertIn(
+                    f"Caddy CA directory (certificate and private key) [{default}]: ",
+                    prompts,
+                )
+                self.assertIn(
+                    "CADDY_CA_DIR=${HOME}/.local/share/hls-caddy-ca${INSTALL_ROOT}",
+                    self.env.read_text(),
+                )
+                self.assertEqual(self.prepare_ca.call_args.args[0], default)
+
+    def test_setup_uses_existing_ca_directory_without_prompt_or_changes(self) -> None:
+        ca_dir = self.root.parent / "existing-ca"
+        ca_dir.mkdir(mode=0o700)
+        certificate = ca_dir / "root.crt"
+        key = ca_dir / "root.key"
+        certificate.write_text("existing certificate")
+        key.write_text("existing key")
+        certificate.chmod(0o600)
+        key.chmod(0o600)
+        self.env.write_text(setup._update_environment(
+            self.env.read_text(), {"CADDY_CA_DIR": str(ca_dir)}
+        ))
+        prompts: list[str] = []
+
+        def answer(prompt: str) -> str:
+            prompts.append(prompt)
+            if "Caddy bind host" in prompt:
+                return "127.0.0.1"
+            if "Caddy ingress mode" in prompt:
+                return "https"
+            return ""
+
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=answer),
+            patch("setup._docker_image_presence", return_value=(False, None)),
+            redirect_stdout(output),
+        ):
+            setup.run_setup(self.root)
+        self.assertIn(f"Existing Caddy CA directory will be used: {ca_dir}", output.getvalue())
+        self.assertFalse(any("Caddy CA directory" in prompt for prompt in prompts))
+        self.prepare_ca.assert_not_called()
+        self.assertEqual(certificate.read_text(), "existing certificate")
+        self.assertEqual(key.read_text(), "existing key")
+        self.assertEqual(setup.read_env_file(str(self.env))["CADDY_CA_DIR"], str(ca_dir))
+
+    def test_setup_validates_saves_and_creates_selected_ca_directory(self) -> None:
+        ca_dir = self.root.parent / "custom caddy ca"
+        default_dir = self.root.parent / "default-ca"
+        self.env.write_text(setup._update_environment(
+            self.env.read_text(), {"CADDY_CA_DIR": str(default_dir)}
+        ))
+        loop = self.root.parent / "symlink-loop"
+        loop.symlink_to(loop)
+        with patch("setup.CaddyTLS.prepare_directory", wraps=self.real_prepare_ca):
+            output = self.run_wizard(
+                [""] * 12,
+                ca_answers=["/", "..", "relative", str(self.root / "private-ca"), str(loop), str(ca_dir)],
+            )
+        self.assertEqual(output.count("Invalid value;"), 5)
+        self.assertEqual(setup.read_env_file(str(self.env))["CADDY_CA_DIR"], str(ca_dir))
+        self.assertEqual(ca_dir.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(default_dir.exists())
+
+    def test_setup_accepts_another_existing_ca_directory_without_creating(self) -> None:
+        missing = self.root.parent / "missing-ca"
+        existing = self.root.parent / "existing-ca"
+        existing.mkdir(mode=0o700)
+        self.env.write_text(setup._update_environment(
+            self.env.read_text(), {"CADDY_CA_DIR": str(missing)}
+        ))
+        output = self.run_wizard([""] * 12, ca_answers=[str(existing)])
+        self.assertIn(f"Existing Caddy CA directory will be used: {existing}", output)
+        self.assertEqual(setup.read_env_file(str(self.env))["CADDY_CA_DIR"], str(existing))
+        self.assertFalse(missing.exists())
+        self.prepare_ca.assert_not_called()
+
+    def test_setup_adds_missing_ca_directory_setting(self) -> None:
+        self.env.write_text("\n".join(
+            line for line in self.env.read_text().splitlines()
+            if not line.startswith("CADDY_CA_DIR=")
+        ) + "\n")
+        ca_dir = self.root.parent / "custom-ca"
+        self.run_wizard([""] * 12, ca_answers=[str(ca_dir)])
+        self.assertEqual(setup.read_env_file(str(self.env))["CADDY_CA_DIR"], str(ca_dir))
+        self.assertEqual(self.prepare_ca.call_args.args[0], ca_dir)
+
     def test_setup_reprompts_for_invalid_ingress_and_conflicting_ports(self) -> None:
         output = self.run_wizard(
             ["", "192.0.2.5", "80", "8080"] + [""] * 12,
-            ingress_answers=["invalid", "both", "8080", "99999", "8443"],
+            ingress_answers=["8080", "invalid", "both", "8080", "99999", "8443"],
         )
         self.assertEqual(output.count("Invalid value;"), 4)
         values = setup._read_environment(self.env.read_text())
@@ -461,14 +613,14 @@ class TestSetup(unittest.TestCase):
         self.assertEqual(values["CADDY_HTTP_PORT"], "8080")
         self.assertEqual(values["CADDY_HTTPS_PORT"], "8443")
 
-    def test_setup_retains_existing_ingress_choices_by_default(self) -> None:
+    def test_setup_retains_existing_ports_with_explicit_ingress_choice(self) -> None:
         self.env.write_text(setup._update_environment(self.env.read_text(), {
             "CADDY_BIND_HOST": "127.0.0.1",
             "CADDY_INGRESS_MODE": "both",
             "CADDY_HTTP_PORT": "8080",
             "CADDY_HTTPS_PORT": "8443",
         }))
-        output = self.run_wizard([""] * 12)
+        output = self.run_wizard([""] * 12, ingress_answers=["", "both"])
         values = setup._read_environment(self.env.read_text())
         self.assertEqual(values["CADDY_INGRESS_MODE"], "both")
         self.assertEqual(values["CADDY_HTTP_PORT"], "8080")
@@ -478,7 +630,7 @@ class TestSetup(unittest.TestCase):
 
     def test_setup_requires_specific_host_for_https(self) -> None:
         output = io.StringIO()
-        answers = iter(["", "0.0.0.0", "", "both", "0.0.0.0", "192.0.2.5", ""] + [""] * 12)
+        answers = iter(["", "0.0.0.0", "", "", "both", "0.0.0.0", "192.0.2.5"] + [""] * 12)
         with (
             patch("builtins.input", side_effect=lambda _prompt: next(answers)),
             patch("setup._docker_image_presence", return_value=(False, None)),
@@ -598,7 +750,7 @@ class TestSetup(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
             patch.object(output, "isatty", return_value=True),
-            patch("builtins.input", side_effect=["", "127.0.0.1"] + [""] * 10),
+            patch("builtins.input", side_effect=["", "127.0.0.1", "", "", "https"] + [""] * 10),
             patch("setup._docker_image_presence", return_value=(False, None)),
             redirect_stdout(output),
         ):
@@ -668,7 +820,7 @@ class TestSetup(unittest.TestCase):
             "trust_remote_code: false", "trust_remote_code: true"
         )
         self.yaml.write_text(original, encoding="utf-8")
-        self.run_wizard([""] * 14)
+        self.run_wizard([""] * 14, ingress_answers=["", "both"])
         self.assertEqual(self.env.read_text(encoding="utf-8"), text)
         self.assertEqual(self.yaml.read_text(encoding="utf-8"), original)
         self.assertFalse((self.root / "old_configs").exists())
@@ -723,7 +875,7 @@ class TestSetup(unittest.TestCase):
     def test_setup_uses_colors_only_on_supported_terminals(self) -> None:
         output = io.StringIO()
         with (
-            patch("builtins.input", side_effect=["", "127.0.0.1"] + [""] * 10),
+            patch("builtins.input", side_effect=["", "127.0.0.1", "", "", "https"] + [""] * 10),
             patch.object(output, "isatty", return_value=True),
             patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
             redirect_stdout(output),
@@ -857,6 +1009,103 @@ class TestInstaller(unittest.TestCase):
         self.home = self.root / "home"
         self.log = io.StringIO()
         self.installer = setup.Installer(PROJECT, self.install, self.home, self.log)
+
+    def test_installer_creates_configured_caddy_ca_directory_and_parents(self) -> None:
+        self.installer.config.mkdir()
+        for mode in ("http", "https", "both"):
+            with self.subTest(mode=mode):
+                ca_dir = self.root / mode / "caddy-ca"
+                (self.installer.config / "env").write_text(
+                    f"CADDY_INGRESS_MODE={mode}\n"
+                    f"CA_PARENT={ca_dir.parent}\nCADDY_CA_DIR=${{CA_PARENT}}/caddy-ca\n"
+                )
+                with patch("builtins.input", return_value=""):
+                    self.installer.prepare_caddy_ca_directory()
+                self.assertEqual(ca_dir.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(ca_dir.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(ca_dir.stat().st_uid, os.getuid())
+                self.installer.prepare_caddy_ca_directory()
+
+    def test_installer_requests_sudo_when_directory_creation_is_denied(self) -> None:
+        self.installer.config.mkdir()
+        ca_dir = self.root / "private-ca"
+        (self.installer.config / "env").write_text(f"CADDY_CA_DIR={ca_dir}\n")
+
+        def run_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[0] != "sudo":
+                return subprocess.CompletedProcess(command, 77, "", "Permission denied")
+            self.assertEqual(command[:4], ["sudo", "-A", "/usr/bin/python3", "-I"])
+            ca_dir.mkdir(mode=0o700)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (
+            patch("hls_caddy_tls.subprocess.run", side_effect=run_command) as run,
+            patch.object(self.installer, "ask", return_value=True),
+            patch("builtins.input", return_value=""),
+        ):
+            self.installer.prepare_caddy_ca_directory()
+        self.assertEqual(run.call_count, 2)
+
+    def test_installer_creates_example_default_for_custom_install_root(self) -> None:
+        self.home.mkdir(mode=0o700)
+        self.installer.config.mkdir()
+        env = setup._update_environment(
+            (PROJECT / "config" / "env.example").read_text(),
+            {"INSTALL_ROOT": str(self.install)},
+        )
+        (self.installer.config / "env").write_text(env)
+        with patch.dict(os.environ, {"HOME": str(self.home)}), patch("builtins.input", return_value=""):
+            self.installer.prepare_caddy_ca_directory()
+        ca_dir = self.home / ".local/share/hls-caddy-ca" / self.install.relative_to("/")
+        self.assertEqual(ca_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_installer_rechecks_path_after_configuration_edit(self) -> None:
+        self.installer.config.mkdir()
+        missing = self.root / "edited-missing-ca"
+        selected = self.root / "chosen-ca"
+        env = self.installer.config / "env"
+        env.write_text(f"CADDY_CA_DIR={missing}\n")
+        with patch("builtins.input", return_value=str(selected)) as prompt:
+            self.installer.prepare_caddy_ca_directory()
+        self.assertIn(str(missing), prompt.call_args.args[0])
+        self.assertFalse(missing.exists())
+        self.assertEqual(selected.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(setup.read_env_file(str(env))["CADDY_CA_DIR"], str(selected))
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+            self.installer.prepare_caddy_ca_directory()
+
+    def test_installer_does_not_create_directory_without_a_choice(self) -> None:
+        self.installer.config.mkdir()
+        missing = self.root / "missing-ca"
+        env = self.installer.config / "env"
+        original = f"CADDY_CA_DIR={missing}\n"
+        env.write_text(original)
+        with patch("builtins.input", side_effect=EOFError), self.assertRaises(EOFError):
+            self.installer.prepare_caddy_ca_directory()
+        self.assertFalse(missing.exists())
+        self.assertEqual(env.read_text(), original)
+
+    def test_installer_refuses_unsafe_existing_caddy_ca_directory(self) -> None:
+        self.installer.config.mkdir()
+        ca_dir = self.root / "private-ca"
+        ca_dir.mkdir(mode=0o755)
+        ca_dir.chmod(0o755)
+        (self.installer.config / "env").write_text(f"CADDY_CA_DIR={ca_dir}\n")
+        with self.assertRaisesRegex(ValueError, "mode 0700"):
+            self.installer.prepare_caddy_ca_directory()
+        self.assertEqual(ca_dir.stat().st_mode & 0o777, 0o755)
+
+    def test_installer_refuses_symlinked_caddy_ca_directory(self) -> None:
+        self.installer.config.mkdir()
+        target = self.root / "target"
+        target.mkdir(mode=0o700)
+        link = self.root / "private-ca"
+        link.symlink_to(target, target_is_directory=True)
+        (self.installer.config / "env").write_text(f"CADDY_CA_DIR={link}\n")
+        with self.assertRaises(ValueError):
+            self.installer.prepare_caddy_ca_directory()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
 
     def test_socket_notice_includes_full_config_check_command(self) -> None:
         output = io.StringIO()
@@ -1517,6 +1766,43 @@ class TestInstaller(unittest.TestCase):
                 client.connect(str(socket_path))
             self.assertTrue(socket_path.exists())
 
+    def test_reinstall_preserves_caddy_ca_and_private_key(self) -> None:
+        ca_dir = self.install / "Caddy/data/caddy/pki/authorities/local"
+        ca_dir.mkdir(parents=True)
+        certificate = ca_dir / "root.crt"
+        private_key = ca_dir / "root.key"
+        certificate.write_text("existing certificate")
+        private_key.write_text("existing private key")
+        private_key.chmod(0o600)
+        with patch("builtins.input", return_value="DELETE"):
+            self.installer.create_install_dir()
+        self.assertEqual(certificate.read_text(), "existing certificate")
+        self.assertEqual(private_key.read_text(), "existing private key")
+        self.assertEqual(private_key.stat().st_mode & 0o777, 0o600)
+
+    def test_reinstall_preserves_custom_caddy_ca_directory_setting(self) -> None:
+        self.installer.config.mkdir()
+        env = self.installer.config / "env"
+        env.write_text("CA_PARENT=/home/user\nCADDY_CA_DIR=${CA_PARENT}/private-ca\n")
+        with patch("builtins.input", return_value="DELETE"):
+            self.installer.create_install_dir()
+            self.installer.configure_files()
+        self.assertIn("CADDY_CA_DIR=/home/user/private-ca\n", env.read_text())
+
+    def test_reinstall_refuses_symlinked_caddy_data(self) -> None:
+        caddy = self.install / "Caddy"
+        caddy.mkdir()
+        outside = self.root / "outside-caddy"
+        outside.mkdir()
+        (caddy / "data").symlink_to(outside, target_is_directory=True)
+        with (
+            patch("builtins.input") as confirmation,
+            self.assertRaisesRegex(setup.InstallError, "unsafe Caddy state directory"),
+        ):
+            self.installer.create_install_dir()
+        confirmation.assert_not_called()
+        self.assertTrue((caddy / "data").is_symlink())
+
     def test_clean_install_refuses_mounts_and_symlinked_installation(self) -> None:
         config = self.install / "config"
         config.mkdir()
@@ -1561,7 +1847,7 @@ class TestInstaller(unittest.TestCase):
         confirmation.assert_called_once()
         ask.assert_not_called()
         self.assertIn(
-            "Kept: logs/, install_logs/, sockets/, and existing old_configs/",
+            "Kept: logs/, install_logs/, sockets/, Caddy/",
             output.getvalue(),
         )
         self.assertEqual(len(self.installer.backups), len(sources))
@@ -1632,6 +1918,32 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(backups[0].read_bytes(), b"")
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
 
+    def test_backup_names_include_date_and_do_not_overwrite_collisions(self) -> None:
+        config = self.install / "config"
+        config.mkdir()
+        env = config / "env"
+        env.write_text("first")
+        legacy = self.install / "env"
+        legacy.write_text("second")
+        backup_dir = self.install / "old_configs"
+        backup_dir.mkdir(mode=0o700)
+        existing = backup_dir / "env_2026-12-18_10-00-00.bak"
+        existing.write_text("existing")
+        with patch("hls_backup.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 18, 10, 0, 0)
+            first = self.installer.backup_config(env)
+            second = self.installer.backup_config(legacy)
+            third = setup._backup_and_write(env, "third", backup_dir)
+            fix_settings._write_config_updates([(env, b"third", b"fourth")])
+        self.assertEqual(existing.read_text(), "existing")
+        self.assertEqual(first.name, "env_2026-12-18_10-00-00_2.bak")
+        self.assertEqual(second.name, "env_2026-12-18_10-00-00_3.bak")
+        self.assertEqual(third.name, "env_2026-12-18_10-00-00_4.bak")
+        fourth = backup_dir / "env_2026-12-18_10-00-00_5.bak"
+        self.assertEqual([p.read_text() for p in (first, second, third, fourth)],
+                         ["first", "second", "first", "third"])
+        self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in (first, second, third, fourth)))
+
     def test_existing_configs_are_only_replaced_after_confirmation(self) -> None:
         config = self.install / "config"
         config.mkdir()
@@ -1671,20 +1983,18 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(len(set(self.installer.backups.values())), 4)
         self.assertEqual((self.install / "old_configs").stat().st_mode & 0o777, 0o700)
 
-    def test_launcher_refuses_to_delete_regular_file_without_confirmation(self) -> None:
+    def test_launcher_leaves_regular_file_untouched_and_warns(self) -> None:
         link = self.home / ".local/bin/harinezumigel-llm-stack"
         link.parent.mkdir(parents=True)
         link.write_text("unrelated file")
-        with patch.object(self.installer, "ask", return_value=False):
-            with self.assertRaisesRegex(setup.InstallError, "remains unchanged"):
-                self.installer.install_launcher()
-        self.assertEqual(link.read_text(), "unrelated file")
-        with patch.object(self.installer, "ask", return_value=True):
+        output = io.StringIO()
+        with patch.object(self.installer, "ask") as ask, redirect_stdout(output):
             self.installer.install_launcher()
-        self.assertTrue(link.is_symlink())
-        self.assertEqual(
-            link.resolve(), self.install / "src/harinezumigel-llm-stack.py"
-        )
+        ask.assert_not_called()
+        self.assertEqual(link.read_text(), "unrelated file")
+        self.assertFalse(link.is_symlink())
+        self.assertIn("is not a symlink; leaving it unchanged", output.getvalue())
+        self.assertIn("create the launcher symlink manually", output.getvalue())
         self.installer.install_launcher()
         self.assertFalse((self.install / "src/setup.py").exists())
         for module in setup.RUNTIME_MODULES:
@@ -1735,9 +2045,11 @@ class TestInstaller(unittest.TestCase):
         link.mkdir(parents=True)
         marker = link / "keep"
         marker.touch()
-        with self.assertRaisesRegex(setup.InstallError, "non-file"):
+        output = io.StringIO()
+        with redirect_stdout(output):
             self.installer.install_launcher()
         self.assertTrue(marker.exists())
+        self.assertIn("is not a symlink; leaving it unchanged", output.getvalue())
 
     def test_installer_links_both_commands_and_retargets_test_script(self) -> None:
         bin_dir = self.home / ".local/bin"
@@ -1765,20 +2077,31 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("--recreate", result.stdout)
         self.assertIn("* test_configured_models ", result.stdout)
 
-    def test_test_script_link_preserves_regular_file_until_confirmed(self) -> None:
+    def test_test_script_link_preserves_regular_file_and_warns(self) -> None:
         link = self.home / ".local/bin/test_configured_models"
         link.parent.mkdir(parents=True)
         link.write_text("keep this file")
-        with patch.object(self.installer, "ask", return_value=False):
-            with self.assertRaisesRegex(setup.InstallError, "remains unchanged"):
-                self.installer.install_launcher()
-        self.assertEqual(link.read_text(), "keep this file")
-        with patch.object(self.installer, "ask", return_value=True):
+        output = io.StringIO()
+        with patch.object(self.installer, "ask") as ask, redirect_stdout(output):
             self.installer.install_launcher()
-        self.assertTrue(link.is_symlink())
-        self.assertEqual(link.resolve(), self.install / "src/test_configured_models.py")
+        ask.assert_not_called()
+        self.assertEqual(link.read_text(), "keep this file")
+        self.assertFalse(link.is_symlink())
+        self.assertIn("is not a symlink; leaving it unchanged", output.getvalue())
+        self.assertIn("create the launcher symlink manually", output.getvalue())
 
     def _local_helper_fixture(self) -> tuple[Path, Path, str, str]:
+        keys = patch.dict(
+            fix_settings.KEY_OVERRIDES,
+            {"LITELLM_MASTER_KEY": "test-proxy-override", "LOCAL_VLLM_API_KEY": "test-backend-override"},
+        )
+        keys.start()
+        self.addCleanup(keys.stop)
+        self.home.mkdir(mode=0o700, exist_ok=True)
+        self.home.chmod(0o700)
+        home = patch.dict(os.environ, {"HOME": str(self.home)})
+        home.start()
+        self.addCleanup(home.stop)
         self.installer.write_install_format()
         config = self.install / "config"
         config.mkdir()
@@ -1811,7 +2134,7 @@ class TestInstaller(unittest.TestCase):
         venv.mkdir()
         marker = venv / "keep"
         marker.write_text("existing environment")
-        ca = self.install / "ingress" / "data" / "root.crt"
+        ca = self.install / "Caddy" / "data" / "root.crt"
         ca.parent.mkdir(parents=True)
         ca.write_text("keep certificate")
         output = io.StringIO()
@@ -1822,12 +2145,15 @@ class TestInstaller(unittest.TestCase):
         self.assertIn(original_models, [p.read_text() for p in backups])
         self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in backups))
         values = fix_settings._environment_values(env.read_text())
-        self.assertEqual(values["LITELLM_MASTER_KEY"], "private-proxy-key")
-        self.assertEqual(values["LOCAL_VLLM_API_KEY"], "private-backend-key")
+        self.assertEqual(values["LITELLM_MASTER_KEY"], "test-proxy-override")
+        self.assertEqual(values["LOCAL_VLLM_API_KEY"], "test-backend-override")
         self.assertEqual(values["CADDY_BIND_HOST"], "192.0.2.10")
         self.assertEqual(values["CADDY_HTTP_PORT"], "4001")
         self.assertEqual(values["CADDY_HTTPS_PORT"], "4443")
-        self.assertEqual(values["CADDY_INGRESS_MODE"], "https")
+        self.assertEqual(values["CADDY_INGRESS_MODE"], "both")
+        self.assertEqual(values["CADDY_CA_DIR"], "${HOME}/.local/share/hls-caddy-ca${INSTALL_ROOT}")
+        ca_dir = self.home / ".local/share/hls-caddy-ca" / self.install.relative_to("/")
+        self.assertEqual(ca_dir.stat().st_mode & 0o777, 0o700)
         self.assertNotIn("LITELLM_BIND_HOST", values)
         self.assertNotIn("LITELLM_PORT", values)
         expected = yaml.safe_load(original_models)
@@ -1840,6 +2166,12 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(yaml.safe_load(model_config.read_text()), expected)
         self.assertNotIn("private-proxy-key", output.getvalue())
         self.assertNotIn("private-backend-key", output.getvalue())
+        self.assertNotIn("test-proxy-override", output.getvalue())
+        self.assertNotIn("test-backend-override", output.getvalue())
+        self.assertIn("LITELLM_MASTER_KEY changed; recreate LiteLLM", output.getvalue())
+        self.assertTrue(output.getvalue().rstrip().endswith(
+            "LOCAL_VLLM_API_KEY changed; recreate LiteLLM and affected vLLM model containers (--start --recreate)."
+        ))
         self.assertIn("checkpoint-provided code", output.getvalue())
         self.assertIn("Updated explicit service groups", output.getvalue())
         self.assertIn("host firewall", output.getvalue())
@@ -1859,6 +2191,97 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(marker.read_text(), "existing environment")
         self.assertEqual(ca.read_text(), "keep certificate")
         self.assertEqual(fix_settings._updated_environment(env.read_text(), self.install), env.read_text())
+
+    def test_local_helper_adds_missing_keys_and_preserves_export(self) -> None:
+        _, _, original_env, _ = self._local_helper_fixture()
+        text = original_env.replace(
+            "LITELLM_MASTER_KEY=private-proxy-key",
+            "export LITELLM_MASTER_KEY=private-proxy-key",
+        )
+        text = "\n".join(
+            line for line in text.splitlines()
+            if not line.startswith("LOCAL_VLLM_API_KEY=")
+        ) + "\n"
+        updated = fix_settings._updated_environment(text, self.install)
+        self.assertIn("export LITELLM_MASTER_KEY=test-proxy-override\n", updated)
+        self.assertEqual(
+            fix_settings._environment_values(updated)["LOCAL_VLLM_API_KEY"],
+            "test-backend-override",
+        )
+
+    def test_local_helper_warns_when_using_key_placeholders(self) -> None:
+        env, _, _, _ = self._local_helper_fixture()
+        output = io.StringIO()
+        with (
+            patch.dict(fix_settings.KEY_OVERRIDES, {
+                "LITELLM_MASTER_KEY": "sk-mykey",
+                "LOCAL_VLLM_API_KEY": "sk-mykey",
+            }),
+            patch.object(fix_settings, "_install_root", return_value=self.install),
+            redirect_stdout(output),
+        ):
+            fix_settings.main()
+        values = fix_settings._environment_values(env.read_text())
+        self.assertEqual(values["LITELLM_MASTER_KEY"], "sk-mykey")
+        self.assertEqual(values["LOCAL_VLLM_API_KEY"], "sk-mykey")
+        self.assertIn("public placeholder", output.getvalue())
+
+    def test_local_helper_warns_only_for_changed_keys(self) -> None:
+        env, _, original_env, _ = self._local_helper_fixture()
+        for master, backend, expected in (
+            ("private-proxy-key", "private-backend-key", (False, False)),
+            ("new-proxy-key", "private-backend-key", (True, False)),
+            ("private-proxy-key", "new-backend-key", (False, True)),
+        ):
+            with self.subTest(expected=expected):
+                env.write_text(original_env)
+                output = io.StringIO()
+                with (
+                    patch.dict(fix_settings.KEY_OVERRIDES, {
+                        "LITELLM_MASTER_KEY": master,
+                        "LOCAL_VLLM_API_KEY": backend,
+                    }),
+                    patch.object(fix_settings, "_install_root", return_value=self.install),
+                    redirect_stdout(output),
+                ):
+                    fix_settings.main()
+                self.assertEqual("LITELLM_MASTER_KEY changed" in output.getvalue(), expected[0])
+                self.assertEqual("LOCAL_VLLM_API_KEY changed" in output.getvalue(), expected[1])
+
+    def test_local_helper_warns_about_changed_keys_when_copy_fails(self) -> None:
+        self._local_helper_fixture()
+        output = io.StringIO()
+        with (
+            patch.object(fix_settings, "_install_root", return_value=self.install),
+            patch.object(fix_settings, "copy_deployment", side_effect=[None, OSError("copy failed")]),
+            redirect_stdout(output),
+            self.assertRaisesRegex(OSError, "copy failed"),
+        ):
+            fix_settings.main()
+        self.assertIn("LOCAL_VLLM_API_KEY changed; recreate LiteLLM and affected vLLM model containers", output.getvalue())
+
+    def test_local_helper_prepares_existing_ca_directory_for_every_listener_mode(self) -> None:
+        env, _, original_env, _ = self._local_helper_fixture()
+        for mode in ("http", "https", "both"):
+            with self.subTest(mode=mode):
+                ca_dir = self.root / f"ca-{mode}"
+                env.write_text(original_env + f"CADDY_INGRESS_MODE={mode}\nCADDY_CA_DIR={ca_dir}\n")
+                with patch.object(fix_settings, "_install_root", return_value=self.install), redirect_stdout(io.StringIO()):
+                    fix_settings.main()
+                self.assertEqual(ca_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_local_helper_keeps_existing_default_ca_directory(self) -> None:
+        env, _, _, _ = self._local_helper_fixture()
+        old_ca = setup.CaddyTLS.resolve_directory(self.install, {"CADDY_CA_DIR": ""})
+        old_ca.mkdir(mode=0o700)
+        for name in ("root.crt", "root.key"):
+            (old_ca / name).write_text(name)
+            (old_ca / name).chmod(0o600)
+        with patch.object(fix_settings, "_install_root", return_value=self.install), redirect_stdout(io.StringIO()):
+            fix_settings.main()
+        self.assertEqual(fix_settings._environment_values(env.read_text())["CADDY_CA_DIR"], "")
+        self.assertEqual((old_ca / "root.crt").read_text(), "root.crt")
+        self.assertEqual((old_ca / "root.key").read_text(), "root.key")
 
     def test_local_helper_rejects_ambiguous_or_unsafe_ingress_before_writes(self) -> None:
         env, model_config, original_env, original_models = self._local_helper_fixture()
@@ -1903,7 +2326,7 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("HTTP ingress transmits API credentials without encryption", output.getvalue())
         self.assertIn("LiteLLM UI is exposed", output.getvalue())
         self.assertIn("checkpoint-provided code", output.getvalue())
-        self.assertIn("authorities/local/root.crt", output.getvalue())
+        self.assertIn("/root.crt", output.getvalue())
         self.assertIn("accessible by other users", output.getvalue())
         self.assertNotIn("private-proxy-key", output.getvalue())
         self.assertNotIn("private-backend-key", output.getvalue())
@@ -1965,7 +2388,7 @@ class TestInstaller(unittest.TestCase):
         env, model_config, original_env, original_models = self._local_helper_fixture()
         with (
             patch.object(fix_settings, "_install_root", return_value=self.install),
-            patch("fix_settings.tempfile.NamedTemporaryFile", side_effect=OSError("backup failed")),
+            patch("fix_settings.write_config_backup", side_effect=OSError("backup failed")),
             self.assertRaisesRegex(OSError, "backup failed"),
         ):
             fix_settings.main()

@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12/19/2026 Version 2.0.0/190]
+
+### Added
+- Add containerized Caddy ingress with HTTPS by default, optional HTTP, a
+  configurable bind address, and a blocked-by-default LiteLLM admin UI.
+- Persist Caddy's internal CA outside the installation, verify and restore it
+  across container recreation, and display the public certificate fingerprint.
+  HTTPS clients must trust the public root certificate.
+- Support independent Caddy and LiteLLM targets and include either service in
+  model groups for lifecycle, status, and log operations.
+- Check Caddy and LiteLLM images alongside model images during configuration
+  checks, without automatically downloading images or model files.
+- Add an architecture chart and document the request path, client certificate
+  trust, firewall considerations, and container security settings.
+
+### Changed
+- Run LiteLLM in a container behind Caddy. Caddy uses host networking and
+  connects to LiteLLM over a Unix socket; LiteLLM and vLLM use Docker network
+  `none` and communicate over per-model Unix sockets instead of published ports.
+- Validate socket ownership and permissions and compare Caddy and LiteLLM
+  container configuration before reuse. Reuse errors now include
+  component-specific recreation commands.
+- Block vLLM container reuse when runtime settings differ or cannot be verified;
+  report added, removed, and changed settings and highlight security differences.
+  Display structured values while identifying API-key changes without exposing
+  credentials.
+  Existing containers without the runtime-settings record require recreation.
+- Split launcher functionality into focused runtime modules and share
+  container security checks.
+- Preserve sockets, Caddy state, and the configured CA directory on
+  reinstallation, alongside logs and configuration backups. Other configuration
+  is initialized from the checkout examples.
+- Update model testing to exercise the containerized proxy and selected
+  backends; add a preview mode and explicit recreation option.
+- Clean LiteLLM's Docker log only; legacy native `litellm_*.log` files are no
+  longer removed by the launcher.
+
+### Compatibility
+- Version-1, unmarked, and TCP/native installations are not automatically
+  migrated. Review the installation instructions and back up configuration
+  before reinstalling.
+
 ## [12/11/2026 Versin 165]
 
 ### Added

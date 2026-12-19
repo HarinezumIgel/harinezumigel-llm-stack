@@ -147,5 +147,3 @@ def parse_args() -> argparse.Namespace:
         args.follow = True
 
     return args
-
-

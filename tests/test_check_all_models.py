@@ -59,6 +59,7 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                     "LITELLM_MASTER_KEY": "proxy-key",
                     "CADDY_INGRESS_MODE": mode,
                     "CADDY_HTTPS_PORT": "4443",
+                    "CADDY_CA_DIR": "/test-caddy-ca",
                 }),
                 patch.object(check, "_load_launcher", return_value=self.launcher),
                 patch.object(check, "_missing_files", return_value=None),
@@ -80,7 +81,7 @@ class TestConfiguredModelRegeneration(unittest.TestCase):
                     trust.assert_not_called()
                 else:
                     trust.assert_called_once_with(
-                        cafile="/test-install/ingress/data/caddy/pki/authorities/local/root.crt"
+                        cafile="/test-caddy-ca/root.crt"
                     )
 
     def test_preview_does_not_prompt_or_change_services(self) -> None:

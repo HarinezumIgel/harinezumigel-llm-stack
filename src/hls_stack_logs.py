@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import os
-import stat
 import sys
 from pathlib import Path
 
@@ -25,6 +24,7 @@ class StackLogs(StackBase):
         since: str | None = None,
         redact_values: tuple[str, ...] = (),
         pretty_debug: bool = False,
+        source: str | None = None,
     ) -> None:
         """Show Docker logs for one container."""
         state = self._docker_container_state(container_name)
@@ -53,7 +53,9 @@ class StackLogs(StackBase):
                 )
                 started_at = result.stdout.strip()
                 if result.returncode != 0 or not started_at:
-                    dependencies.print(f"ERROR: Cannot determine latest start for {container_name}")
+                    dependencies.print(
+                        f"ERROR: Cannot determine latest start for {container_name}"
+                    )
                     dependencies.print(result.stderr.strip())
                     sys.exit(1)
                 command.extend(["--since", started_at])
@@ -61,26 +63,37 @@ class StackLogs(StackBase):
 
         command.append(container_name)
 
-        returncode = dependencies._stream_formatted_logs(  # pyright: ignore[reportPrivateUsage]
-            command, pretty_debug=pretty_debug, redact_values=redact_values
+        returncode = (
+            dependencies._stream_formatted_logs(  # pyright: ignore[reportPrivateUsage]
+                command,
+                pretty_debug=pretty_debug,
+                redact_values=redact_values,
+                source=source,
+            )
         )
 
         if returncode != 0:
-            dependencies.print(f"ERROR: Failed to read logs for container: {container_name}")
+            dependencies.print(
+                f"ERROR: Failed to read logs for container: {container_name}"
+            )
             sys.exit(returncode)
 
     def _litellm_logs_dir(self, *, create: bool = True) -> Path:
         """Use only the logs directory under the existing LiteLLM deployment."""
         logs_dir = dependencies.INSTALLED_BASE / "logs"
         if logs_dir.is_symlink():
-            dependencies.print(f"ERROR: LiteLLM logs directory must not be a symlink: {logs_dir}")
+            dependencies.print(
+                f"ERROR: LiteLLM logs directory must not be a symlink: {logs_dir}"
+            )
             sys.exit(1)
 
         if create:
             try:
                 logs_dir.mkdir(exist_ok=True)
             except OSError as exc:
-                dependencies.print(f"ERROR: Failed to create LiteLLM log directory: {logs_dir}")
+                dependencies.print(
+                    f"ERROR: Failed to create LiteLLM log directory: {logs_dir}"
+                )
                 dependencies.print(str(exc))
                 sys.exit(1)
 
@@ -124,8 +137,10 @@ class StackLogs(StackBase):
             command.append("-f")
 
         command.append(str(log_path))
-        return dependencies._stream_formatted_logs(  # pyright: ignore[reportPrivateUsage]
-            command, pretty_debug=pretty_debug
+        return (
+            dependencies._stream_formatted_logs(  # pyright: ignore[reportPrivateUsage]
+                command, pretty_debug=pretty_debug
+            )
         )
 
     def show_litellm_logs(
@@ -147,6 +162,7 @@ class StackLogs(StackBase):
             follow=follow,
             show_log_path=show_log_path,
             pretty_debug=self.litellm_debug or self.litellm_detailed_debug,
+            source="LiteLLM",
             redact_values=tuple(
                 value
                 for value in (
@@ -169,75 +185,14 @@ class StackLogs(StackBase):
         dependencies.print(f"  log_path: {path or '(not available)'}\n")
 
     def clean_litellm_logs(self, *, dry_run: bool = False) -> None:
-        """Clean the managed container log and legacy LiteLLM log files."""
+        """Clean the managed LiteLLM container log."""
         proxy = self._managed_litellm_container()
-        if proxy is not None:
-            self._clean_docker_logs([proxy[0]], dry_run=dry_run, require_path=True)
-        logs_dir = self._litellm_logs_dir(create=False)
-
-        dependencies.print()
-        dependencies.print("=== Cleaning LiteLLM logs ===")
-        dependencies.print("litellm")
-        dependencies.print(f"  Logs dir: {logs_dir}")
-
-        try:
-            directory = dependencies.open_directory_no_symlinks(logs_dir)
-        except FileNotFoundError:
-            dependencies.print("  Status:   Skipped - logs directory does not exist")
-            dependencies.print()
+        if proxy is None:
+            dependencies.print("No managed LiteLLM container found.")
             return
-        except (OSError, ValueError) as exc:
-            dependencies.print(f"  Status:   ✗ Refused unsafe logs directory: {exc}")
-            dependencies.print()
-            sys.exit(1)
-
-        removed = 0
-        failures: list[str] = []
-        try:
-            names = sorted(
-                name
-                for name in os.listdir(directory)
-                if name.startswith("litellm_") and name.endswith(".log")
-            )
-            safe_names: list[str] = []
-            for name in names:
-                try:
-                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                    if stat.S_ISLNK(info.st_mode):
-                        dependencies.print(
-                            f"  Status:   ✗ Symbolic link rejected: {logs_dir / name}"
-                        )
-                        sys.exit(1)
-                    elif stat.S_ISREG(info.st_mode):
-                        safe_names.append(name)
-                except OSError as exc:
-                    dependencies.print(f"  Status:   ✗ Failed to inspect {logs_dir / name}: {exc}")
-                    sys.exit(1)
-            if dry_run:
-                dependencies.print(f"  Action:   Would remove {len(safe_names)} file(s) (dry run)")
-            else:
-                for name in safe_names:
-                    try:
-                        # unlinkat removes the entry itself, never a symlink target.
-                        os.unlink(name, dir_fd=directory)
-                        removed += 1
-                    except OSError as exc:
-                        failures.append(f"{logs_dir / name}: {exc}")
-        finally:
-            os.close(directory)
-
-        if failures:
-            action = "Would remove" if dry_run else "Removed"
-            dependencies.print(f"  Status:   ✗ {action} {removed}, failed {len(failures)}")
-            for failure in failures:
-                dependencies.print(f"            {failure}")
-        elif not dry_run:
-            if removed:
-                dependencies.print(f"  Status:   ✓ Removed {removed} file(s)")
-            else:
-                dependencies.print("  Status:   ✓ Cleaned")
-
-        dependencies.print()
+        self._clean_docker_logs(
+            [proxy[0]], dry_run=dry_run, require_path=True, service="LiteLLM"
+        )
 
     def show_all_log_paths(self) -> None:
         """Show log paths for all vLLM containers and LiteLLM."""
@@ -246,7 +201,7 @@ class StackLogs(StackBase):
         self.show_litellm_log_path()
 
     def clean_all_logs(self, *, dry_run: bool = False) -> None:
-        """Clean/truncate all vLLM logs and remove LiteLLM managed logs."""
+        """Clean Docker logs for all managed containers."""
         self.clean_vllm_logs("all", dry_run=dry_run)
         self.clean_caddy_logs(dry_run=dry_run)
         self.clean_litellm_logs(dry_run=dry_run)
@@ -344,11 +299,18 @@ class StackLogs(StackBase):
         return None
 
     def _clean_docker_logs(
-        self, containers: list[str], *, dry_run: bool, require_path: bool = False
+        self,
+        containers: list[str],
+        *,
+        dry_run: bool,
+        require_path: bool = False,
+        service: str | None = None,
     ) -> None:
         """Safely truncate Docker logs for previously verified containers."""
         dependencies.print()
-        dependencies.print("=== Cleaning Docker logs ===")
+        dependencies.print(
+            f"=== Cleaning {service + ' ' if service else ''}Docker logs ==="
+        )
 
         for container in containers:
             log_path = self._docker_container_log_path(container)
@@ -363,8 +325,12 @@ class StackLogs(StackBase):
             dependencies.print(f"  Log path: {log_path}")
 
             if not self._is_safe_docker_log_path(log_path):
-                dependencies.print(f"  Status:   ✗ Skipped — unexpected log path: {log_path}")
-                dependencies.print(f"            Allowed root: {dependencies.DOCKER_LOG_ROOT}")
+                dependencies.print(
+                    f"  Status:   ✗ Skipped — unexpected log path: {log_path}"
+                )
+                dependencies.print(
+                    f"            Allowed root: {dependencies.DOCKER_LOG_ROOT}"
+                )
                 sys.exit(1)
             sudo = self._sudo_prefix()
             if sudo is None:
@@ -390,7 +356,9 @@ class StackLogs(StackBase):
                 detail = (
                     result.stderr.strip() or f"helper exited with {result.returncode}"
                 )
-                dependencies.print(f"  Status:   ✗ Failed to clean Docker log - {detail}")
+                dependencies.print(
+                    f"  Status:   ✗ Failed to clean Docker log - {detail}"
+                )
                 sys.exit(1)
             elif status == "preview" and dry_run:
                 dependencies.print("  Action:   Would truncate (dry run)")
@@ -412,7 +380,9 @@ class StackLogs(StackBase):
                         )
                     )
             else:
-                dependencies.print(f"  Status:   ✗ Unexpected cleanup helper response: {status!r}")
+                dependencies.print(
+                    f"  Status:   ✗ Unexpected cleanup helper response: {status!r}"
+                )
                 sys.exit(1)
 
             dependencies.print()

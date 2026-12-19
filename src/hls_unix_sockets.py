@@ -59,15 +59,30 @@ def _open_trusted_directory(path: Path) -> int:
             os.close(directory)
 
 
+def _validate_socket_directory(fd: int, component: str, *, tighten: bool) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid():
+        raise ValueError(
+            f"Socket directory must be owned by this user and mode 0700: {component}"
+        )
+    if tighten and stat.S_IMODE(info.st_mode) == 0o777:
+        os.fchmod(fd, 0o700)
+        info = os.fstat(fd)
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError(
+            f"Socket directory must be owned by this user and mode 0700: {component}"
+        )
+
+
 def _prepare_socket_directory(socket_path: Path) -> int:
     root = socket_path.parent.parent
     parent = _open_trusted_directory(root.parent)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        for component, mode in ((root.name, 0o700), (socket_path.parent.name, 0o777)):
+        for component, tighten in ((root.name, False), (socket_path.parent.name, True)):
             created = False
             try:
-                os.mkdir(component, mode, dir_fd=parent)
+                os.mkdir(component, 0o700, dir_fd=parent)
                 created = True
             except FileExistsError:
                 pass
@@ -75,12 +90,8 @@ def _prepare_socket_directory(socket_path: Path) -> int:
             os.close(parent)
             parent = child
             if created:
-                os.fchmod(parent, mode)
-            info = os.fstat(parent)
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
-                raise ValueError(
-                    f"Socket directory must be owned by this user and mode {mode:04o}: {component}"
-                )
+                os.fchmod(parent, 0o700)
+            _validate_socket_directory(parent, component, tighten=tighten)
         result = parent
         parent = -1
         return result
@@ -126,22 +137,19 @@ def secure_model_socket(socket_path: Path) -> bool:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     directory = _open_trusted_directory(root.parent)
     try:
-        for component, mode in ((root.name, 0o700), (socket_path.parent.name, 0o777)):
+        for component, tighten in ((root.name, False), (socket_path.parent.name, True)):
             child = os.open(component, flags, dir_fd=directory)
             os.close(directory)
             directory = child
-            info = os.fstat(directory)
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
-                raise ValueError(
-                    f"Socket directory must be owned by this user and mode {mode:04o}: "
-                    f"{component}"
-                )
+            _validate_socket_directory(directory, component, tighten=tighten)
         try:
             info = os.stat(socket_path.name, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
             return False
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
-            raise ValueError(f"Socket must be a socket owned by this user: {socket_path}")
+            raise ValueError(
+                f"Socket must be a socket owned by this user: {socket_path}"
+            )
         if stat.S_IMODE(info.st_mode) != 0o600:
             # The private parent chain keeps this by-name change from being redirected.
             os.chmod(socket_path.name, 0o600, dir_fd=directory)

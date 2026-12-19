@@ -15,6 +15,7 @@ import yaml
 
 import hls_stack_support as dependencies
 from hls_caddy import CaddyIngressConfig, validate_caddy_image
+from hls_caddy_tls import CaddyTLS
 from hls_env import AppConfigData
 from hls_stack_base import StackBase
 from hls_stack_support import ConfigCheck
@@ -143,12 +144,20 @@ class StackConfiguration(StackBase):
         if environment.get("CADDY_BIND_HOST") and environment.get("CADDY_HTTP_PORT"):
             try:
                 CaddyIngressConfig.from_environment(
-                    environment["CADDY_BIND_HOST"], int(environment["CADDY_HTTP_PORT"]),
+                    environment["CADDY_BIND_HOST"],
+                    int(environment["CADDY_HTTP_PORT"]),
                     environment,
                 )
                 validate_caddy_image(environment.get("CADDY_DOCKER_IMAGE", ""))
             except ValueError as exc:
                 report.errors.append(f"Caddy configuration: {exc}")
+
+        try:
+            CaddyTLS.validate_directory(
+                CaddyTLS.resolve_directory(dependencies.INSTALLED_BASE, environment)
+            )
+        except (OSError, ValueError) as exc:
+            report.errors.append(f"Caddy configuration: {exc}")
 
         try:
             with Path(self.config.litellm_config).open("r", encoding="utf-8") as file:
@@ -228,7 +237,9 @@ class StackConfiguration(StackBase):
                 report.errors.append(f"model_list entry {index} requires a model_name.")
                 continue
             if name.lower() == "caddy":
-                report.errors.append("Model name 'caddy' is reserved for the ingress service.")
+                report.errors.append(
+                    "Model name 'caddy' is reserved for the ingress service."
+                )
             if isinstance(raw_info, dict):
                 image_info = cast(dict[str, Any], raw_info)
                 image_alias = image_info.get("alias")
@@ -256,7 +267,9 @@ class StackConfiguration(StackBase):
                 report.errors.append(f"Model '{name}': model_info must be a mapping.")
             else:
                 info = cast(dict[str, Any], raw_info)
-                report.errors.extend(dependencies.model_info_errors(name, info, require_fields=True))
+                report.errors.extend(
+                    dependencies.model_info_errors(name, info, require_fields=True)
+                )
                 try:
                     dependencies.validate_socket_isolation(name, info)
                 except ValueError as exc:
@@ -276,7 +289,9 @@ class StackConfiguration(StackBase):
                     )
                 ]
                 if all(
-                    dependencies._is_positive_integer(count)  # pyright: ignore[reportPrivateUsage]
+                    dependencies._is_positive_integer(
+                        count
+                    )  # pyright: ignore[reportPrivateUsage]
                     for count in counts
                 ):
                     lengths = cast(list[int], counts)
@@ -297,7 +312,9 @@ class StackConfiguration(StackBase):
                 report.model_display[name] = (label, mode)
             if isinstance(alias, str) and alias.strip():
                 if alias.lower() == "caddy":
-                    report.errors.append(f"Model '{name}': alias 'caddy' is reserved for the ingress service.")
+                    report.errors.append(
+                        f"Model '{name}': alias 'caddy' is reserved for the ingress service."
+                    )
                 if alias in seen_aliases:
                     report.errors.append(f"Duplicate alias '{alias}'.")
                 seen_aliases.add(alias)
@@ -324,7 +341,9 @@ class StackConfiguration(StackBase):
                         f"Model '{name}': generation defaults duplicate litellm_params: {', '.join(sorted(duplicate))}."
                     )
             reasoning = info.get("reasoning_config")
-            if isinstance(reasoning, str) and dependencies._is_json_object(  # pyright: ignore[reportPrivateUsage]
+            if isinstance(
+                reasoning, str
+            ) and dependencies._is_json_object(  # pyright: ignore[reportPrivateUsage]
                 reasoning
             ):
                 reasoning = json.loads(reasoning)
@@ -382,11 +401,7 @@ class StackConfiguration(StackBase):
         )
         model_width = max(model_width, len("Model"))
         proxy_image = environment.get("LITELLM_DOCKER_IMAGE", "")
-        if proxy_image:
-            try:
-                dependencies.PreflightChecks(proxy_image, dependencies.run_command).check_image_available()
-            except RuntimeError as exc:
-                report.errors.append(f"LiteLLM image: {exc}")
+        checked_images: dict[str, dependencies.ConfigImageGroup] = {}
         for image, names in images.items():
             previous_errors = len(report.errors)
             previous_warnings = len(report.warnings)
@@ -414,17 +429,62 @@ class StackConfiguration(StackBase):
                                 f"    {name:<{model_width}}  {alias}"
                             )
                 report.warnings[-1] += "\n" + "\n".join(affected_models)
+            group = dependencies.ConfigImageGroup(
+                image=image,
+                image_id=(
+                    report.image_ids.get(image)
+                    if report.image_ids is not None
+                    else None
+                ),
+                models=[name for name, _ in names],
+                errors=range(previous_errors, len(report.errors)),
+                warnings=range(previous_warnings, len(report.warnings)),
+                note=(
+                    report.image_notes.get(image)
+                    if report.image_notes is not None
+                    else None
+                ),
+            )
+            checked_images[image] = group
             if report.image_ids is not None and report.image_notes is not None:
-                report.image_groups.append(
-                    dependencies.ConfigImageGroup(
-                        image=image,
-                        image_id=report.image_ids.get(image),
-                        models=[name for name, _ in names],
-                        errors=range(previous_errors, len(report.errors)),
-                        warnings=range(previous_warnings, len(report.warnings)),
-                        note=report.image_notes.get(image),
-                    )
-                )
+                report.image_groups.append(group)
+
+        for service, image in (
+            ("LiteLLM", proxy_image),
+            ("Caddy", environment.get("CADDY_DOCKER_IMAGE", "")),
+        ):
+            if not image:
+                continue
+            existing_group = checked_images.get(image)
+            if existing_group is not None:
+                if service not in existing_group.services:
+                    existing_group.services.append(service)
+                continue
+            previous_errors = len(report.errors)
+            previous_warnings = len(report.warnings)
+            self._check_config_image(image, report)
+            for index in range(previous_errors, len(report.errors)):
+                report.errors[index] = f"{service} image: {report.errors[index]}"
+            group = dependencies.ConfigImageGroup(
+                image=image,
+                image_id=(
+                    report.image_ids.get(image)
+                    if report.image_ids is not None
+                    else None
+                ),
+                models=[],
+                errors=range(previous_errors, len(report.errors)),
+                warnings=range(previous_warnings, len(report.warnings)),
+                note=(
+                    report.image_notes.get(image)
+                    if report.image_notes is not None
+                    else None
+                ),
+                services=[service],
+            )
+            checked_images[image] = group
+            if report.image_ids is not None and report.image_notes is not None:
+                report.image_groups.append(group)
 
         try:
             dependencies.load_groups(
@@ -491,15 +551,21 @@ class StackConfiguration(StackBase):
         keep_alive = dependencies.as_float(raw_keep_alive, None)
 
         if raw_keep_alive is not None and keep_alive is None:
-            dependencies.print("ERROR: litellm_settings.keep_alive must be numeric (seconds)")
+            dependencies.print(
+                "ERROR: litellm_settings.keep_alive must be numeric (seconds)"
+            )
             sys.exit(1)
 
         if keep_alive is not None and keep_alive <= 0:
-            dependencies.print("ERROR: litellm_settings.keep_alive must be greater than 0")
+            dependencies.print(
+                "ERROR: litellm_settings.keep_alive must be greater than 0"
+            )
             sys.exit(1)
 
         self.litellm_keep_alive = keep_alive
-        self.litellm_detailed_debug = dependencies.as_bool(settings.get("detailed_debug"), False)
+        self.litellm_detailed_debug = dependencies.as_bool(
+            settings.get("detailed_debug"), False
+        )
         self.litellm_debug = dependencies.as_bool(
             settings.get("debug"),
             dependencies.as_bool(settings.get("set_verbose"), False),
@@ -527,7 +593,9 @@ class StackConfiguration(StackBase):
             return
 
         settings = cast(dict[str, Any], raw_settings)
-        self.litellm_detailed_debug = dependencies.as_bool(settings.get("detailed_debug"), False)
+        self.litellm_detailed_debug = dependencies.as_bool(
+            settings.get("detailed_debug"), False
+        )
         self.litellm_debug = dependencies.as_bool(
             settings.get("debug"),
             dependencies.as_bool(settings.get("set_verbose"), False),
@@ -546,7 +614,9 @@ class StackConfiguration(StackBase):
         config_path = Path(self.config.litellm_config)
 
         if not config_path.exists():
-            dependencies.print(f"ERROR: LiteLLM config not found: {self.config.litellm_config}")
+            dependencies.print(
+                f"ERROR: LiteLLM config not found: {self.config.litellm_config}"
+            )
             sys.exit(1)
 
         with config_path.open("r", encoding="utf-8") as fh:
@@ -565,10 +635,14 @@ class StackConfiguration(StackBase):
                 continue
 
             if not isinstance(raw_model_info, dict):
-                dependencies.print(f"ERROR: Model '{model_name}': model_info must be a mapping.")
+                dependencies.print(
+                    f"ERROR: Model '{model_name}': model_info must be a mapping."
+                )
                 sys.exit(1)
             model_info = cast(dict[str, Any], raw_model_info)
-            dependencies.validate_model_info(model_name, model_info, require_fields=True)
+            dependencies.validate_model_info(
+                model_name, model_info, require_fields=True
+            )
 
             api_base = dependencies.resolve_env_value(params.get("api_base", ""))
             api_key = dependencies.resolve_env_value(params.get("api_key", ""))
@@ -626,7 +700,9 @@ class StackConfiguration(StackBase):
             if model_name.lower() == "caddy" or (
                 deployment.alias and deployment.alias.lower() == "caddy"
             ):
-                dependencies.print("ERROR: 'caddy' is reserved for the ingress service.")
+                dependencies.print(
+                    "ERROR: 'caddy' is reserved for the ingress service."
+                )
                 sys.exit(1)
             if deployment.alias:
                 if deployment.alias in seen_aliases:
@@ -658,7 +734,9 @@ class StackConfiguration(StackBase):
             if model_name == user_input:
                 return model_name
             if model.alias and model.alias == user_input:
-                dependencies.print(f"Resolved alias '{user_input}' to model '{model_name}'")
+                dependencies.print(
+                    f"Resolved alias '{user_input}' to model '{model_name}'"
+                )
                 return model_name
 
         return None

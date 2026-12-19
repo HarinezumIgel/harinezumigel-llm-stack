@@ -39,7 +39,9 @@ def validate_installation_format(root: Path, *, allow_empty: bool) -> None:
             r"[A-Za-z0-9_]+_API_BASE)[ \t]*=",
             text,
         ):
-            raise ValueError("Native LiteLLM or TCP backend configuration is unsupported.")
+            raise ValueError(
+                "Native LiteLLM or TCP backend configuration is unsupported."
+            )
 
     config = root / "config" / "config.yaml"
     if config.is_file():

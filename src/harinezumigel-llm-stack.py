@@ -127,6 +127,7 @@ import yaml
 # Resolve the source directory so renamed/symlinked commands find sibling modules.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hls_env import AppConfigData, load_env_file, parse_env_assignment
+from hls_caddy_tls import CaddyTLS
 from hls_startup import (
     BackendHandle,
     StartupError,
@@ -137,7 +138,11 @@ from hls_startup import (
     run_startup,
 )
 from hls_selection import load_groups, select_models
-from hls_unix_sockets import model_socket_path, prepare_model_socket, validate_socket_root
+from hls_unix_sockets import (
+    model_socket_path,
+    prepare_model_socket,
+    validate_socket_root,
+)
 from hls_preflight import PreflightChecks
 from hls_safe_logs import DOCKER_LOG_ROOT, open_directory_no_symlinks
 from hls_paths import InstallationPathError, validate_install_dir
@@ -157,7 +162,6 @@ from hls_terminal import (
 )
 
 from hls_version import __version__
-
 
 try:
     INSTALLED_BASE = Path(__file__).resolve().parent.parent
@@ -343,7 +347,6 @@ from hls_stack_parser import (
     program_name,
 )
 
-
 # Compatibility facade: tests and callers reach these names through the launcher module.
 __all__ = [
     "ANSI_STYLE_PATTERN",
@@ -441,8 +444,14 @@ __all__ = [
 
 
 class LLMStack(
-    StackConfiguration, StackDocker, StackStatus, StackLogs,
-    StackVllm, StackLitellm, StackCaddy, StackCLI
+    StackConfiguration,
+    StackDocker,
+    StackStatus,
+    StackLogs,
+    StackVllm,
+    StackLitellm,
+    StackCaddy,
+    StackCLI,
 ):
     """Unified manager for the LiteLLM proxy and vLLM Docker backends."""
 
@@ -450,7 +459,16 @@ class LLMStack(
 def main() -> None:
     """Program entry point."""
     print_banner(f"{program_name()} {__version__}")
-    LLMStack(APP).run(parse_args())
+    args = parse_args()
+    if not args.help and not args.check_config:
+        try:
+            CaddyTLS.validate_directory(
+                CaddyTLS.resolve_directory(INSTALLED_BASE, os.environ)
+            )
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: Cannot use Caddy CA directory: {exc}")
+            sys.exit(1)
+    LLMStack(APP).run(args)
 
 
 if __name__ == "__main__":

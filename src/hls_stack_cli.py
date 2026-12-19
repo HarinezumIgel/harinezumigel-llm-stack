@@ -8,6 +8,7 @@ import datetime
 import os
 import shlex
 import sys
+import textwrap
 import time
 from dataclasses import replace
 from functools import partial
@@ -16,6 +17,22 @@ from pathlib import Path
 import hls_stack_support as dependencies
 from hls_stack_base import StackBase
 from hls_stack_support import ModelDeployment
+
+
+def _wrap_image_diagnostic(message: str) -> str:
+    return "\n".join(
+        (
+            line
+            if line.startswith((" ", "\t")) or "docker pull " in line
+            else textwrap.fill(
+                line,
+                width=80,
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+        )
+        for line in message.split("\n")
+    )
 
 
 class StackCLI(StackBase):
@@ -46,7 +63,9 @@ class StackCLI(StackBase):
             sys.exit(1)
 
         if max_input_tokens + max_output_tokens > context_length:
-            dependencies.print("ERROR: max_input_tokens + max_output_tokens exceeds context_length")
+            dependencies.print(
+                "ERROR: max_input_tokens + max_output_tokens exceeds context_length"
+            )
             dependencies.print(f"  max_input_tokens:  {max_input_tokens}")
             dependencies.print(f"  max_output_tokens: {max_output_tokens}")
             dependencies.print(f"  context_length:    {context_length}")
@@ -92,7 +111,9 @@ class StackCLI(StackBase):
             elif args.show_log_path:
                 self.show_caddy_log_path()
             else:
-                self.show_caddy_logs(tail=args.tail, follow=args.follow, show_log_path=False)
+                self.show_caddy_logs(
+                    tail=args.tail, follow=args.follow, show_log_path=False
+                )
             return True
 
         if target in dependencies.LITELLM_TARGETS:
@@ -139,7 +160,9 @@ class StackCLI(StackBase):
             dependencies.print(f"  {dependencies.program_name()} {target} --start")
             dependencies.print()
             dependencies.print("Or start and show logs:")
-            dependencies.print(f"  {dependencies.program_name()} {target} --start --show-log")
+            dependencies.print(
+                f"  {dependencies.program_name()} {target} --start --show-log"
+            )
             sys.exit(1)
 
         self.show_vllm_logs(
@@ -170,7 +193,9 @@ class StackCLI(StackBase):
             dependencies.print("\n=== LiteLLM Status ===\n")
             dependencies.print(f"LiteLLM: {proxy[1] if proxy else 'not created'}")
             if proxy:
-                dependencies.print(f"  Container: {dependencies.litellm_container_name()} ({proxy[0][:12]})")
+                dependencies.print(
+                    f"  Container: {dependencies.litellm_container_name()} ({proxy[0][:12]})"
+                )
             return True
 
         resolved = self._resolve_model_name(args.model)
@@ -240,11 +265,17 @@ class StackCLI(StackBase):
         self,
         args: argparse.Namespace,
         selected: list[ModelDeployment],
-    ) -> list[tuple[ModelDeployment, dependencies.StartOptions, dependencies.BackendHandle]]:
+    ) -> list[
+        tuple[ModelDeployment, dependencies.StartOptions, dependencies.BackendHandle]
+    ]:
         """Validate every model before starting or recreating any containers."""
         if not selected:
             return []
-        plan: list[tuple[ModelDeployment, dependencies.StartOptions, dependencies.BackendHandle]] = []
+        plan: list[
+            tuple[
+                ModelDeployment, dependencies.StartOptions, dependencies.BackendHandle
+            ]
+        ] = []
         models_to_start: list[ModelDeployment] = []
         recreating_running_model = False
         sockets: set[Path] = set()
@@ -260,18 +291,19 @@ class StackCLI(StackBase):
                     f"--recreate requires top-level rebuild: true for {model.name}"
                 )
             model_dir = self._find_model_dir(model, dry_run=args.dry_run)
+            container = dependencies.vllm_container_name(model.name)
+            state = self._docker_container_state(container)
+            if state is not None and not args.recreate:
+                self._compare_reused_model_settings(model, container)
+                self._validate_socket_container(model, container)
             self._build_vllm_command(
                 model,
                 model_dir,
                 port,
                 runtime,
             )
-            container = dependencies.vllm_container_name(model.name)
-            state = self._docker_container_state(container)
             if state != "running" or args.recreate:
                 self._model_preflight_checks(model).check_image_available()
-            if state is not None and not args.recreate:
-                self._validate_socket_container(model, container)
             if (
                 state is not None
                 and state != "running"
@@ -300,9 +332,13 @@ class StackCLI(StackBase):
                 )
             )
         total = sum(model.gpu_memory_utilization for model in selected)
-        dependencies.print(f"Selected GPU memory fractions: {total:.2f} (not a guarantee of fit).")
+        dependencies.print(
+            f"Selected GPU memory fractions: {total:.2f} (not a guarantee of fit)."
+        )
         if total > 1:
-            dependencies.print("WARNING: Combined configured GPU memory fractions exceed 1.0.")
+            dependencies.print(
+                "WARNING: Combined configured GPU memory fractions exceed 1.0."
+            )
         if (
             len(models_to_start) > 1
             and not recreating_running_model
@@ -320,7 +356,9 @@ class StackCLI(StackBase):
         try:
             selected = self._select_models(args)
             selected_models = [
-                self.models[name] for name in selected if name not in ("litellm", "caddy")
+                self.models[name]
+                for name in selected
+                if name not in ("litellm", "caddy")
             ]
             if args.recreate and not args.start:
                 raise ValueError(
@@ -361,10 +399,14 @@ class StackCLI(StackBase):
                 )
             if args.start:
                 for model in selected_models:
-                    errors = dependencies.required_setting_errors(model.name, model.model_info)
+                    errors = dependencies.required_setting_errors(
+                        model.name, model.model_info
+                    )
                     if errors:
                         for selected_model in selected_models:
-                            container = dependencies.vllm_container_name(selected_model.name)
+                            container = dependencies.vllm_container_name(
+                                selected_model.name
+                            )
                             self._warn_model_security_settings(
                                 selected_model, container, reuse=False
                             )
@@ -426,12 +468,20 @@ class StackCLI(StackBase):
             if target == "caddy":
                 jobs.append(
                     dependencies.StartupJob(
-                        name="caddy", label="Caddy", port=None, backend=None,
+                        name="caddy",
+                        label="Caddy",
+                        port=None,
+                        backend=None,
                         launch=partial(
-                            self.start_caddy, dry_run=args.dry_run,
-                            recreate=args.recreate, timeout=args.startup_timeout,
+                            self.start_caddy,
+                            dry_run=args.dry_run,
+                            recreate=args.recreate,
+                            timeout=args.startup_timeout,
                         ),
-                        reused=False, secrets=(), monitor=False, mode="proxy",
+                        reused=False,
+                        secrets=(),
+                        monitor=False,
+                        mode="proxy",
                         readiness_in_launch=True,
                     )
                 )
@@ -495,10 +545,14 @@ class StackCLI(StackBase):
             else:
                 dependencies.print("\nTo keep following this model's logs, run:")
             for category, members in dependencies.group_startup_jobs(jobs).items():
-                dependencies.print("\n" + dependencies.terminal_style(category, accent=True))
+                dependencies.print(
+                    "\n" + dependencies.terminal_style(category, accent=True)
+                )
                 for job in members:
                     label = job.name if job.name in ("litellm", "caddy") else job.label
-                    dependencies.print(f"  {dependencies.program_name()} {shlex.quote(label)} --stream-log")
+                    dependencies.print(
+                        f"  {dependencies.program_name()} {shlex.quote(label)} --stream-log"
+                    )
 
     def _show_startup_failure_logs(self, job: dependencies.StartupJob) -> None:
         """Show diagnostics only if Docker created a container for this launch."""
@@ -532,7 +586,7 @@ class StackCLI(StackBase):
                 dependencies.print(
                     dependencies.terminal_style(
                         f"WARNING: Configuration issues detected; run {dependencies.program_name()} --check-config for details.",
-                        code="1;31",
+                        code="33",
                     )
                 )
             self.show_status(report.model_names, model_display=report.model_display)
@@ -547,34 +601,48 @@ class StackCLI(StackBase):
                 for index, group in enumerate(report.image_groups):
                     if index:
                         dependencies.print("\n__________________\n")
-                    widths = [
-                        max((len(name) for name in group.models[column::3]), default=0)
-                        for column in range(2)
-                    ]
-                    for offset in range(0, len(group.models), 3):
-                        row = group.models[offset : offset + 3]
-                        cells = [
-                            (
-                                f"{name},".ljust(widths[column] + 1)
-                                if column < len(row) - 1
-                                else name
+                    if group.models:
+                        widths = [
+                            max(
+                                (len(name) for name in group.models[column::3]),
+                                default=0,
                             )
-                            for column, name in enumerate(row)
+                            for column in range(2)
                         ]
-                        suffix = "," if offset + 3 < len(group.models) else ""
-                        prefix = "Models: " if offset == 0 else "        "
-                        dependencies.print(f"{prefix}{' '.join(cells)}{suffix}")
+                        for offset in range(0, len(group.models), 3):
+                            row = group.models[offset : offset + 3]
+                            cells = [
+                                (
+                                    f"{name},".ljust(widths[column] + 1)
+                                    if column < len(row) - 1
+                                    else name
+                                )
+                                for column, name in enumerate(row)
+                            ]
+                            suffix = "," if offset + 3 < len(group.models) else ""
+                            prefix = "Models: " if offset == 0 else "        "
+                            dependencies.print(f"{prefix}{' '.join(cells)}{suffix}")
+                    if group.services:
+                        dependencies.print(f"Services: {', '.join(group.services)}")
                     dependencies.print(f"Image:  {group.image}")
                     if group.image_id is not None:
                         dependencies.print(f"ID:     {group.image_id}")
                     for error_index in group.errors:
-                        dependencies.print(f"ERROR: {report.errors[error_index]}")
+                        dependencies.print(
+                            _wrap_image_diagnostic(
+                                f"ERROR: {report.errors[error_index]}"
+                            )
+                        )
                         image_error_indexes.add(error_index)
                     for warning_index in group.warnings:
-                        dependencies.print(f"WARNING: {report.warnings[warning_index]}")
+                        dependencies.print(
+                            _wrap_image_diagnostic(
+                                f"WARNING: {report.warnings[warning_index]}"
+                            )
+                        )
                         image_warning_indexes.add(warning_index)
                     if group.note:
-                        dependencies.print(group.note)
+                        dependencies.print(_wrap_image_diagnostic(group.note))
                 dependencies.print()
             for index, error in enumerate(report.errors):
                 if index not in image_error_indexes:
@@ -583,9 +651,15 @@ class StackCLI(StackBase):
                 if index not in image_warning_indexes:
                     dependencies.print(f"WARNING: {warning}")
             if report.errors:
-                dependencies.print(dependencies.terminal_style("Configuration check failed.", code="1;31"))
+                dependencies.print(
+                    dependencies.terminal_style(
+                        "Configuration check failed.", code="1;31"
+                    )
+                )
                 sys.exit(1)
-            dependencies.print(dependencies.terminal_style("Configuration check passed.", code="32"))
+            dependencies.print(
+                dependencies.terminal_style("Configuration check passed.", code="32")
+            )
             if any(
                 not warning.startswith("Image update:") for warning in report.warnings
             ):
@@ -615,6 +689,27 @@ class StackCLI(StackBase):
                         code="33",
                     )
                 )
+            unresolved_tags = sum(
+                any(
+                    line.removeprefix("WARNING: ").startswith("Image tag check:")
+                    for warning_index in group.warnings
+                    for line in report.warnings[warning_index].splitlines()
+                )
+                for group in report.image_groups
+            )
+            if unresolved_tags:
+                scope = (
+                    "all configured images"
+                    if unresolved_tags == len(report.image_groups)
+                    else "some configured images"
+                )
+                dependencies.print(
+                    dependencies.terminal_style(
+                        f"Tag discovery was unavailable for {scope}; "
+                        "no newer-tag suggestions are shown for those images.",
+                        code="33",
+                    )
+                )
             return
 
         if (
@@ -637,12 +732,16 @@ class StackCLI(StackBase):
                 sys.exit(1)
             if args.start:
                 self.start_caddy(
-                    dry_run=args.dry_run, follow_log=args.show_log,
-                    recreate=args.recreate, timeout=args.startup_timeout,
+                    dry_run=args.dry_run,
+                    follow_log=args.show_log,
+                    recreate=args.recreate,
+                    timeout=args.startup_timeout,
                 )
             elif args.stop:
                 if args.show_log or args.follow:
-                    dependencies.print("ERROR: Log following is not allowed with --stop")
+                    dependencies.print(
+                        "ERROR: Log following is not allowed with --stop"
+                    )
                     sys.exit(1)
                 self.stop_caddy(dry_run=args.dry_run)
             elif args.ps:
@@ -652,7 +751,9 @@ class StackCLI(StackBase):
             elif args.show_log_path:
                 self.show_caddy_log_path()
             elif args.show_log:
-                self.show_caddy_logs(tail=args.tail, follow=args.follow, show_log_path=False)
+                self.show_caddy_logs(
+                    tail=args.tail, follow=args.follow, show_log_path=False
+                )
             else:
                 dependencies.print("ERROR: Specify an action for caddy")
                 sys.exit(1)
@@ -668,7 +769,8 @@ class StackCLI(StackBase):
                 # Load models to display their sampling parameters
                 self.load_models()
                 self.start_litellm(
-                    dry_run=args.dry_run, follow_log=args.show_log,
+                    dry_run=args.dry_run,
+                    follow_log=args.show_log,
                     recreate=args.recreate,
                 )
                 return
@@ -724,7 +826,9 @@ class StackCLI(StackBase):
             sys.exit(1)
 
         if args.recreate and (not args.start or not args.model):
-            dependencies.print("ERROR: --recreate requires --start and a model or alias")
+            dependencies.print(
+                "ERROR: --recreate requires --start and a model or alias"
+            )
             sys.exit(1)
 
         if args.recreate and args.stop:

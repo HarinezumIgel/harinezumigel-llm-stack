@@ -281,7 +281,9 @@ def validate_socket_isolation(model_name: str, info: dict[str, Any]) -> None:
             f"Model '{model_name}': privileged containers cannot use socket isolation"
         )
     if docker_ipc_arg(info.get("ipc")) not in (None, "--ipc=private", "--ipc=none"):
-        raise ValueError(f"Model '{model_name}': shared IPC cannot use socket isolation")
+        raise ValueError(
+            f"Model '{model_name}': shared IPC cannot use socket isolation"
+        )
 
 
 def format_sampling_parameters(
@@ -446,6 +448,7 @@ def _stream_formatted_logs(  # pyright: ignore[reportUnusedFunction]
     *,
     pretty_debug: bool = False,
     redact_values: tuple[str, ...] = (),
+    source: str | None = None,
 ) -> int:
     """Run *command* and stream its merged stdout/stderr with log formatting."""
     with subprocess.Popen(
@@ -459,10 +462,11 @@ def _stream_formatted_logs(  # pyright: ignore[reportUnusedFunction]
             for secret in redact_values:
                 if secret:
                     raw = raw.replace(secret, "***REDACTED***")
-            builtins.print(
-                _format_log_line(raw.rstrip("\n"), pretty_debug=pretty_debug),
-                flush=True,
-            )
+            formatted = _format_log_line(raw.rstrip("\n"), pretty_debug=pretty_debug)
+            if source is not None:
+                prefix = f"[{source}] "
+                formatted = prefix + formatted.replace("\n", "\n" + prefix)
+            builtins.print(formatted, flush=True)
         proc.wait()
     return proc.returncode
 
@@ -539,8 +543,6 @@ def critical_model_settings(model_info: dict[str, Any]) -> set[str]:
 
 
 @dataclass
-
-
 class ModelDeployment:  # pylint: disable=too-many-instance-attributes
     """A model deployment loaded from LiteLLM config.yaml.
 
@@ -628,8 +630,6 @@ class ModelDeployment:  # pylint: disable=too-many-instance-attributes
 
 
 @dataclass(frozen=True)
-
-
 class StartOptions:
     """Options for starting or recreating a vLLM backend."""
 
@@ -642,8 +642,6 @@ class StartOptions:
 
 
 @dataclass
-
-
 class ConfigImageGroup:
     """Image diagnostics and associated models for check-config output."""
 
@@ -653,11 +651,10 @@ class ConfigImageGroup:
     errors: range
     warnings: range
     note: str | None
+    services: list[str] = field(default_factory=list)
 
 
 @dataclass
-
-
 class ConfigCheck:
     """Read-only configuration diagnostics and names available for status."""
 
@@ -667,7 +664,9 @@ class ConfigCheck:
     image_ids: dict[str, str] | None = None
     image_notes: dict[str, str] | None = None
     image_groups: list[ConfigImageGroup] = field(default_factory=list[ConfigImageGroup])
-    model_display: dict[str, tuple[str, str]] = field(default_factory=dict[str, tuple[str, str]])
+    model_display: dict[str, tuple[str, str]] = field(
+        default_factory=dict[str, tuple[str, str]]
+    )
 
 
 def program_name() -> str:

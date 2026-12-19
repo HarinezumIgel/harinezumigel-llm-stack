@@ -33,6 +33,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 SCRIPT_DIR = PROJECT_DIR / "src"
 sys.path.insert(0, str(SCRIPT_DIR))
 import hls_safe_logs
+from hls_image_checks import ImageTagChecker
 import hls_stack_support
 import hls_stack_litellm
 
@@ -200,6 +201,23 @@ class TestInstalledStartup(unittest.TestCase):
                 result = self._run_startup()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("ERROR: INSTALL_ROOT must be set", result.stdout)
+
+    def test_missing_caddy_ca_directory_stops_launch_and_is_reported_by_check(self) -> None:
+        ca_dir = self.root.parent / "missing-ca"
+        with self.env_file.open("a") as env:
+            env.write(f"\nCADDY_CA_DIR={ca_dir}\n")
+        environment = {**os.environ, "PYTHONPATH": str(SCRIPT_DIR), "NO_COLOR": "1"}
+        for flag in ("--list", "--check-config"):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [sys.executable, str(self.command), flag],
+                    env=environment, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Caddy CA directory does not exist", result.stdout)
+                self.assertFalse(ca_dir.exists())
+                if flag == "--check-config":
+                    self.assertIn("Configuration check failed.", result.stdout)
 
 
 class TestEnvironmentLoading(unittest.TestCase):
@@ -607,6 +625,20 @@ class TestFormatLogLine(unittest.TestCase):
         result = _format_log_line(plain_text, pretty_debug=True)
         self.assertEqual(result, plain_text)
 
+    def test_stream_labels_each_formatted_line_and_redacts_secrets(self):
+        record = json.dumps({"message": "secret", "stacktrace": "first\nsecond secret"})
+        command = [sys.executable, "-c", f"print({record!r})"]
+        for pretty in (False, True):
+            with self.subTest(pretty=pretty), redirect_stdout(io.StringIO()) as output:
+                status = hls_stack_support._stream_formatted_logs(
+                    command, pretty_debug=pretty, redact_values=("secret",), source="LiteLLM"
+                )
+            self.assertEqual(status, 0)
+            lines = output.getvalue().splitlines()
+            self.assertTrue(all(line.startswith("[LiteLLM] ") for line in lines))
+            self.assertIn("[LiteLLM] first\n[LiteLLM] second ***REDACTED***", output.getvalue())
+            self.assertNotIn("secret", output.getvalue())
+
 
 class TestAppConfig(unittest.TestCase):
     """Test AppConfig dataclass."""
@@ -818,16 +850,16 @@ class TestLLMStackInit(unittest.TestCase):
                             "embedding",
                             "rerank",
                         )
-                        or model.name == "qwen4-35b-a3b-fp8"
+                        or model.name in (
+                            "qwen3-coder-30b-a3b-instruct",
+                            "qwen4-35b-a3b-fp8",
+                        )
                     ):
                         self.assertNotIn("speculative_config", model.model_info)
                         self.assertNotIn("--speculative-config", command)
                         continue
                     speculative = model.model_info["speculative_config"]
-                    if model.name not in (
-                        "qwen3.8-27B",
-                        "qwen3-coder-30b-a3b-instruct",
-                    ):
+                    if model.name != "qwen3.8-27B":
                         self.assertEqual(speculative, expected_ngram)
                     self.assertEqual(command.count("--speculative-config"), 1)
                     self.assertEqual(
@@ -1051,32 +1083,27 @@ class TestLLMStackInit(unittest.TestCase):
                     self.assertEqual(
                         command[command.index("--max-model-len") + 1], "253952"
                     )
-                    self.assertEqual(
-                        json.loads(command[command.index("--speculative-config") + 1]),
-                        model.model_info["speculative_config"],
-                    )
+                    if name == "qwen3.8-27B":
+                        self.assertEqual(
+                            json.loads(command[command.index("--speculative-config") + 1]),
+                            model.model_info["speculative_config"],
+                        )
+                    else:
+                        self.assertNotIn("speculative_config", model.model_info)
+                        self.assertNotIn("--speculative-config", command)
             self.assertEqual(
                 stack.models["qwen3.8-27B"].model_info["speculative_config"],
                 {"method": "mtp", "num_speculative_tokens": 3},
             )
-            self.assertNotIn(
-                "attention_backend", stack.models["qwen3.8-27B"].model_info
-            )
-            self.assertEqual(
-                stack.models["qwen3-coder-30b-a3b-instruct"].model_info[
-                    "speculative_config"
-                ],
-                {
-                    "method": "dflash",
-                    "model": "z-lab/Qwen3-Coder-30B-A3B-DFlash",
-                    "num_speculative_tokens": 15,
-                },
-            )
+            for name in ("qwen3.8-27B", "qwen3-coder-30b-a3b-instruct"):
+                self.assertEqual(
+                    stack.models[name].model_info["attention_backend"], "flashinfer"
+                )
 
 
 class _StackEnvironmentTestCase(unittest.TestCase):
     def setUp(self):
-        log_root = tempfile.TemporaryDirectory(dir="/tmp")
+        log_root = tempfile.TemporaryDirectory()
         self.addCleanup(log_root.cleanup)
         self.assertTrue(Path(log_root.name).is_dir())
         self.assertFalse(Path(log_root.name).is_symlink())
@@ -1819,6 +1846,7 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                         "_docker_container_log_path",
                         return_value=docker_log_path,
                     ),
+                    patch.object(stack, "_sudo_prefix", return_value=["sudo", "-A"]),
                     redirect_stdout(io.StringIO()) as output,
                 ):
                     with self.assertRaises(SystemExit):
@@ -1847,6 +1875,7 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                 patch.object(
                     stack, "_docker_container_log_path", return_value=log_path
                 ),
+                patch.object(stack, "_sudo_prefix", return_value=["sudo", "-A"]),
                 patch.object(stack, "_docker_container_state", return_value="running"),
                 patch.object(hls_stack_support, "run_command") as run,
                 redirect_stdout(io.StringIO()) as output,
@@ -1870,12 +1899,8 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                         "Unexpected cleanup helper response", output.getvalue()
                     )
 
-    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
-    def test_log_cleanup_rejects_symlinks_and_preserves_targets(self, _proxy: Any) -> None:
-        stack = harinezumigel_llm_stack.LLMStack(
-            harinezumigel_llm_stack.AppConfig.from_env()
-        )
-        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+    def test_log_cleanup_rejects_symlinks_and_preserves_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertTrue(root.is_dir())
             self.assertFalse(root.is_symlink())
@@ -1915,39 +1940,6 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                 )
             self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
 
-            logs = root / "logs"
-            logs.mkdir()
-            (logs / "litellm_linked.log").symlink_to(outside)
-            managed = logs / "litellm_managed.log"
-            managed.write_text("managed", encoding="utf-8")
-            self.assertTrue(logs.is_dir())
-            self.assertTrue(managed.is_file())
-            self.assertTrue((logs / "litellm_linked.log").is_symlink())
-            with patch.object(hls_stack_support, "INSTALLED_BASE", root):
-                for dry_run in (True, False):
-                    with (
-                        redirect_stdout(io.StringIO()) as output,
-                        self.assertRaises(SystemExit),
-                    ):
-                        stack.clean_litellm_logs(dry_run=dry_run)
-                    self.assertIn("Symbolic link rejected", output.getvalue())
-                    self.assertTrue((logs / "litellm_linked.log").is_symlink())
-                    self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
-                    self.assertTrue(managed.exists())
-
-            real_base = root / "real-base"
-            real_base.mkdir()
-            (real_base / "logs").mkdir()
-            linked_base = root / "linked-base"
-            linked_base.symlink_to(real_base, target_is_directory=True)
-            with (
-                patch.object(hls_stack_support, "INSTALLED_BASE", linked_base),
-                redirect_stdout(io.StringIO()) as output,
-                self.assertRaises(SystemExit),
-            ):
-                stack.clean_litellm_logs()
-            self.assertIn("Refused unsafe logs directory", output.getvalue())
-
     def test_docker_cleanup_stops_on_helper_refusal(self) -> None:
         stack = harinezumigel_llm_stack.LLMStack(
             harinezumigel_llm_stack.AppConfig.from_env()
@@ -1964,6 +1956,7 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                     "_docker_container_log_path",
                     return_value="/var/lib/docker/containers/test/test-json.log",
                 ) as log_path,
+                patch.object(stack, "_sudo_prefix", return_value=["sudo", "-A"]),
                 patch.object(hls_stack_support, "run_command",
                     return_value=MagicMock(
                         returncode=1, stdout="", stderr="symbolic link rejected"
@@ -1981,7 +1974,7 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             self.assertIn("symbolic link rejected", output.getvalue())
 
     def test_docker_cleanup_rejects_file_replaced_by_symlink(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertTrue(root.is_dir())
             self.assertFalse(root.is_symlink())
@@ -2062,37 +2055,6 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
             stack._docker_remove_container("postgres", dry_run=False)
 
         mock_run.assert_not_called()
-
-    @patch("harinezumigel_llm_stack.load_env_file")
-    @patch("hls_stack_support.run_command")
-    def test_clean_litellm_logs_skips_unexpected_log_path(
-        self,
-        mock_run: Any,
-        mock_load: Any,
-    ) -> None:
-        """A configured path must not change the fixed LiteLLM logs directory."""
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        os.environ["LITELLM_LOG_FILE"] = "relative.log"
-
-        try:
-            config = AppConfig.from_env()
-            stack = LLMStack(config)
-
-            with tempfile.TemporaryDirectory() as directory:
-                with (
-                    patch.object(stack, "_managed_litellm_container", return_value=None),
-                    patch.object(stack, "_litellm_logs_dir", return_value=Path(directory) / "missing"),
-                ):
-                    stack.clean_litellm_logs(dry_run=False)
-
-            mock_run.assert_not_called()
-            self.assertEqual(
-                stack._litellm_logs_dir(),
-                hls_stack_support.INSTALLED_BASE / "logs",
-            )
-        finally:
-            os.environ.pop("LITELLM_LOG_FILE", None)
 
     def test_startup_missing_deployment_aborts(self) -> None:
         """Missing installation aborts before environment loading or dispatch."""
@@ -2178,39 +2140,6 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
         self.assertFalse(logs_dir.exists())
         self.assertEqual(stack._litellm_logs_dir(), logs_dir)
         self.assertTrue(logs_dir.is_dir())
-
-    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
-    def test_clean_litellm_logs_missing_directory_is_not_created(self, _proxy: Any) -> None:
-        """Cleaning absent logs leaves the directory absent."""
-        stack = harinezumigel_llm_stack.LLMStack(
-            harinezumigel_llm_stack.AppConfig.from_env()
-        )
-        stack.clean_litellm_logs()
-        self.assertFalse((hls_stack_support.INSTALLED_BASE / "logs").exists())
-
-    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
-    def test_clean_litellm_logs_empty_directory_reports_cleaned(self, _proxy: Any) -> None:
-        stack = harinezumigel_llm_stack.LLMStack(
-            harinezumigel_llm_stack.AppConfig.from_env()
-        )
-        stack._litellm_logs_dir()
-        with (
-            patch.object(sys.stdout, "isatty", return_value=False),
-            patch("builtins.print") as mock_print,
-        ):
-            stack.clean_litellm_logs()
-        mock_print.assert_any_call("  Status:   ✓ Cleaned")
-
-    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
-    def test_clean_litellm_logs_dry_run_preserves_files(self, _proxy: Any) -> None:
-        """Dry-run cleanup must leave existing logs untouched."""
-        stack = harinezumigel_llm_stack.LLMStack(
-            harinezumigel_llm_stack.AppConfig.from_env()
-        )
-        log_path = stack._litellm_logs_dir() / "litellm_20261018_101010.log"
-        log_path.write_text("keep", encoding="utf-8")
-        stack.clean_litellm_logs(dry_run=True)
-        self.assertEqual(log_path.read_text(encoding="utf-8"), "keep")
 
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_show_litellm_logs_enables_pretty_format_on_debug(
@@ -2986,41 +2915,6 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
 
 
     @patch("harinezumigel_llm_stack.load_env_file")
-    @patch.object(harinezumigel_llm_stack.LLMStack, "_managed_litellm_container", return_value=None)
-    def test_clean_litellm_logs_removes_managed_files(self, _proxy: Any, mock_load: Any) -> None:
-        """clean_litellm_logs should remove timestamped logs in managed directory."""
-        import tempfile
-
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            logs_dir = Path(temp_dir) / "logs"
-            logs_dir.mkdir(parents=True, exist_ok=True)
-
-            first = logs_dir / "litellm_20261018_101010.log"
-            second = logs_dir / "litellm_20261018_101011.log"
-            setup_log = logs_dir / "setup_20261018_101010.log"
-            legacy = Path(temp_dir) / "litellm.log"
-
-            first.write_text("first", encoding="utf-8")
-            second.write_text("second", encoding="utf-8")
-            setup_log.write_text("setup", encoding="utf-8")
-            legacy.write_text("legacy", encoding="utf-8")
-
-            with patch.object(
-                hls_stack_support, "INSTALLED_BASE", Path(temp_dir)
-            ):
-                config = AppConfig.from_env()
-                stack = LLMStack(config)
-                stack.clean_litellm_logs(dry_run=False)
-
-                self.assertFalse(first.exists())
-                self.assertFalse(second.exists())
-                self.assertEqual(setup_log.read_text(encoding="utf-8"), "setup")
-                self.assertTrue(legacy.exists())
-
-
-    @patch("harinezumigel_llm_stack.load_env_file")
     def test_top_level_rebuild_false_blocks_recreate_alias(
         self, mock_load: Any
     ) -> None:
@@ -3145,7 +3039,7 @@ class TestCLIProgramName(unittest.TestCase):
     """Keep user-facing commands consistent with the invoked filename."""
 
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory(dir="/tmp")
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         config = replace(
             harinezumigel_llm_stack.APP,
@@ -3273,9 +3167,9 @@ class TestCLIProgramName(unittest.TestCase):
             ),
             patch.object(app.PreflightChecks, "check_image_update", return_value=None),
             patch.object(
-                app.PreflightChecks, "_read_registry_json", return_value=response
+                ImageTagChecker, "_read_registry_json", return_value=response
             ),
-            patch.object(app.PreflightChecks, "_docker_platform") as platform,
+            patch.object(ImageTagChecker, "_docker_platform") as platform,
         ):
             self.stack._check_config_image(image, report)
         self.assertIn(f"No newer matching tags found for {image!r}", notes[image])
@@ -3306,13 +3200,13 @@ class TestCLIProgramName(unittest.TestCase):
             ),
             patch.object(app.PreflightChecks, "check_image_update", return_value=None),
             patch.object(
-                app.PreflightChecks, "_read_registry_json", return_value=response
+                ImageTagChecker, "_read_registry_json", return_value=response
             ),
             patch.object(
-                app.PreflightChecks, "_docker_platform", return_value=("linux", "arm64")
+                ImageTagChecker, "_docker_platform", return_value=("linux", "arm64")
             ),
             patch.object(
-                app.PreflightChecks,
+                ImageTagChecker,
                 "_registry_tag_platforms",
                 return_value=(f"sha256:{'a' * 64}", {("linux", "amd64")}),
             ) as inspect,
@@ -3343,7 +3237,7 @@ class TestCLIProgramName(unittest.TestCase):
         checks = harinezumigel_llm_stack.PreflightChecks(
             "nvcr.io/nvidia/vllm:26.02-py3@sha256:old", runner
         )
-        with patch.object(checks, "_registry_image_created", return_value="Created"):
+        with patch.object(checks._image_update_checker, "_registry_image_created", return_value="Created"):
             text = checks.check_image_update()
         assert text is not None
         self.assertIn("review and accept the image publisher's license terms", text)
@@ -3360,10 +3254,10 @@ class TestCLIProgramName(unittest.TestCase):
             ]
         }
         with (
-            patch.object(checks, "_read_registry_json", return_value=response),
-            patch.object(checks, "_docker_platform", return_value=("linux", "arm64")),
+            patch.object(checks._tag_checker, "_read_registry_json", return_value=response),
+            patch.object(checks._tag_checker, "_docker_platform", return_value=("linux", "arm64")),
             patch.object(
-                checks,
+                checks._tag_checker,
                 "_registry_tag_platforms",
                 return_value=(f"sha256:{'a' * 64}", {("linux", "arm64")}),
             ),
@@ -3474,7 +3368,7 @@ class TestStackStatus(unittest.TestCase):
     """Keep global status read-only and scoped to configured services."""
 
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory(dir="/tmp")
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         config = replace(
             harinezumigel_llm_stack.APP,
@@ -4268,10 +4162,23 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             verify()
             data["HostConfig"]["PidsLimit"] = 256
             data["Config"]["Env"][1] = "TEST_PROXY_SECRET=other-private-value"
+            with self.assertRaises(RuntimeError) as settings_error:
+                verify()
+            self.assertNotIn("configured model", str(settings_error.exception))
+            data["Config"]["Labels"][harinezumigel_llm_stack.LITELLM_CONFIG_LABEL] = "old-fingerprint"
             with self.assertRaises(RuntimeError) as error:
                 verify()
+        self.assertIn("configuration fingerprint: expected True, found False", str(error.exception))
+        self.assertIn("configured model or LiteLLM configuration", str(error.exception))
+        self.assertIn("referenced environment", str(error.exception))
+        self.assertIn("socket integration", str(error.exception))
+        self.assertIn("review the configuration", str(error.exception))
         self.assertIn("PID limit: expected 128, found 256", str(error.exception))
         self.assertIn("environment matches image and configuration", str(error.exception))
+        self.assertIn(
+            f"{hls_stack_support.program_name()} litellm --start --recreate",
+            str(error.exception),
+        )
         self.assertNotIn("private-value", str(error.exception))
 
     def test_proxy_preflight_mismatch_blocks_start(self) -> None:
@@ -4297,8 +4204,12 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unsafe ownership or permissions"):
                 self.stack._validate_proxy_runtime_file(path, "model_list: []\n")
             path.chmod(0o600)
-            with self.assertRaisesRegex(RuntimeError, "configuration differs"):
+            with self.assertRaisesRegex(RuntimeError, "configuration differs") as error:
                 self.stack._validate_proxy_runtime_file(path, "different")
+            self.assertIn(
+                f"{hls_stack_support.program_name()} litellm --start --recreate",
+                str(error.exception),
+            )
             path.unlink()
             path.symlink_to(Path(directory) / "elsewhere")
             with self.assertRaises(OSError):
@@ -4336,17 +4247,47 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
         ), patch.object(self.stack, "show_container_logs") as show:
             self.stack.show_litellm_logs(tail="10", follow=False, show_log_path=False)
             self.assertEqual(show.call_args.args[0], self.container_id)
+            self.assertEqual(show.call_args.kwargs["source"], "LiteLLM")
         with patch.object(
             self.stack, "_managed_litellm_container",
             return_value=(self.container_id, "running"),
-        ), patch.object(self.stack, "_clean_docker_logs") as clean, patch.object(
-            self.stack, "_litellm_logs_dir",
-            return_value=Path("/nonexistent-hls-logs-directory"),
-        ):
+        ), patch.object(self.stack, "_clean_docker_logs") as clean:
             self.stack.clean_litellm_logs(dry_run=True)
             clean.assert_called_once_with(
-                [self.container_id], dry_run=True, require_path=True
+                [self.container_id], dry_run=True, require_path=True, service="LiteLLM"
             )
+
+    def test_cleanup_leaves_legacy_logs_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "logs").mkdir()
+            legacy = root / "logs" / "litellm_20261018_101010.log"
+            legacy.write_text("keep", encoding="utf-8")
+            for dry_run in (True, False):
+                with (
+                    self.subTest(dry_run=dry_run),
+                    patch.object(hls_stack_support, "INSTALLED_BASE", root),
+                    patch.object(self.stack, "_managed_litellm_container",
+                                 return_value=(self.container_id, "running")),
+                    patch.object(self.stack, "_clean_docker_logs") as clean,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.stack.clean_litellm_logs(dry_run=dry_run)
+                clean.assert_called_once_with(
+                    [self.container_id], dry_run=dry_run, require_path=True, service="LiteLLM"
+                )
+                self.assertEqual(legacy.read_text(encoding="utf-8"), "keep")
+                self.assertNotIn("=== Cleaning LiteLLM logs ===", output.getvalue())
+
+    def test_cleanup_reports_missing_litellm_container(self) -> None:
+        with (
+            patch.object(self.stack, "_managed_litellm_container", return_value=None),
+            patch.object(self.stack, "_clean_docker_logs") as clean,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.stack.clean_litellm_logs()
+        clean.assert_not_called()
+        self.assertIn("No managed LiteLLM container found.", output.getvalue())
 
     def test_listener_stops_even_when_container_is_missing(self) -> None:
         with patch.object(

@@ -61,35 +61,38 @@ def parse_env_assignment(line: str) -> tuple[str, str] | None:
     return key.strip(), value
 
 
-def load_env_file(path: str) -> None:
-    """Load shell-style assignments, overriding process environment values.
+def read_env_text(text: str) -> dict[str, str]:
+    """Read shell-style assignments using the launcher's expansion rules."""
+    loaded: dict[str, str] = {}
+    for raw_line in text.split("\n"):
+        assignment = parse_env_assignment(raw_line)
+        if assignment is None:
+            continue
+        key, value = assignment
 
-    Values can contain shell-style variable references and inline comments.
-    This function only reads files and sets environment variables.
-    """
+        expansion_env = dict(os.environ)
+        expansion_env.update(loaded)
+
+        def replace_var(match: re.Match[str]) -> str:
+            var_name = match.group(1) or match.group(2)
+            return expansion_env.get(var_name, "")
+
+        loaded[key] = re.sub(
+            r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            replace_var,
+            value,
+        )
+    return loaded
+
+
+def read_env_file(path: str) -> dict[str, str]:
+    """Read an environment file without modifying the process environment."""
     env_path = Path(path)
     if not env_path.exists():
-        return
+        return {}
+    return read_env_text(env_path.read_text(encoding="utf-8"))
 
-    loaded: dict[str, str] = {}
-    with env_path.open("r", encoding="utf-8") as file_handle:
-        for raw_line in file_handle:
-            assignment = parse_env_assignment(raw_line)
-            if assignment is None:
-                continue
-            key, value = assignment
 
-            expansion_env = dict(os.environ)
-            expansion_env.update(loaded)
-
-            def replace_var(match: re.Match[str]) -> str:
-                var_name = match.group(1) or match.group(2)
-                return expansion_env.get(var_name, "")
-
-            loaded[key] = re.sub(
-                r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-                replace_var,
-                value,
-            )
-
-    os.environ.update(loaded)
+def load_env_file(path: str) -> None:
+    """Load shell-style assignments, overriding process environment values."""
+    os.environ.update(read_env_file(path))

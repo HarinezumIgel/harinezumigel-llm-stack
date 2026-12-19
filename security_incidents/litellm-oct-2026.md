@@ -1,14 +1,17 @@
 # LiteLLM October 2026 Incident
 
+> **Historical reference:** This report is retained for reference. The stack
+> now uses a different architecture: Caddy, LiteLLM, and vLLM run in Docker
+> containers, and LiteLLM is no longer installed natively on the host. The
+> launcher runs on the host and manages those containers. Mitigations described
+> below relate to the deployment at the time; see the current
+> [security architecture](../SECURITY.md#network-architecture--security-isolation)
+> and [installation guide](../INSTALL.md).
+
 See:
 
 - [Upstream advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 - [Upstream investigation](https://docs.litellm.ai/blog/security-incident-oct-21-2026-attack-chain)
-
-> **Historical record:** Installer and launcher mitigations described below
-> applied to the previous native LiteLLM installation. They are no longer
-> active: the current installer does not install native LiteLLM, and proxy
-> startup is disabled. See [installation details](../INSTALL.md).
 
 Upstream's [October incident advisory](https://docs.litellm.ai/blog/security-incident-oct-21-2026)
 identifies **1.107.0** as compromised on **both PyPI and official Docker

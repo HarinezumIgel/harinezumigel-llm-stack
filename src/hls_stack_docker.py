@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -16,9 +17,9 @@ from typing import Any, cast
 
 import hls_stack_support as dependencies
 from hls_container_security import managed_container_identity
+from hls_env import AppConfigData
 from hls_stack_base import StackBase
 from hls_stack_support import ModelDeployment
-
 
 MODEL_VALUE_FLAGS = {
     "tensor_parallel_size": "--tensor-parallel-size",
@@ -48,6 +49,10 @@ MODEL_SWITCH_FLAGS = {
     "enable_prefix_caching": "--enable-prefix-caching",
     "enable_auto_tool_choice": "--enable-auto-tool-choice",
 }
+MODEL_CHUNKED_PREFILL_FLAGS = {
+    True: "--enable-chunked-prefill",
+    False: "--no-enable-chunked-prefill",
+}
 MODEL_JSON_FIELDS = {
     "attention_config",
     "compilation_config",
@@ -56,12 +61,28 @@ MODEL_JSON_FIELDS = {
     "reasoning_config",
     "speculative_config",
 }
+VLLM_RUNTIME_SETTINGS_LABEL = "org.harinezumigel.llm-stack.vllm-runtime-settings"
+MODEL_RUNTIME_FIELDS = (
+    set(MODEL_VALUE_FLAGS)
+    | set(MODEL_SWITCH_FLAGS)
+    | {
+        "privileged",
+        "ipc",
+        "engine_ready_timeout_s",
+        "use_rust_frontend",
+        "model_dir",
+        "context_length",
+        "enable_chunked_prefill",
+    }
+)
 
 
 def _is_vllm_command(command: list[str]) -> bool:
     for index, arg in enumerate(command[:-1]):
         if arg == "-m" and command[index + 1] == "vllm.entrypoints.openai.api_server":
-            return any(Path(item).name in ("python", "python3") for item in command[:index])
+            return any(
+                Path(item).name in ("python", "python3") for item in command[:index]
+            )
         if Path(arg).name in ("vllm", "vllm-rs") and command[index + 1] == "serve":
             return True
     return False
@@ -77,27 +98,161 @@ def _model_command_argument(command: list[str], flag: str) -> tuple[bool, str | 
     return True, command[positions[0] + 1]
 
 
-def _display_model_setting(key: str, value: object) -> str:
+def _is_sensitive_model_field(name: object) -> bool:
+    normalized = str(name).lower().replace("-", "_")
+    return normalized in {
+        "key",
+        "api_key",
+        "apikey",
+        "token",
+        "password",
+        "secret",
+        "private",
+        "private_key",
+    } or normalized.endswith("_api_key")
+
+
+def _redact_model_value(value: object, secrets: tuple[str, ...]) -> object:
+    if isinstance(value, dict):
+        return {
+            _redact_model_value(name, secrets): (
+                "<not displayed>"
+                if _is_sensitive_model_field(name)
+                else _redact_model_value(item, secrets)
+            )
+            for name, item in cast(dict[object, object], value).items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_model_value(item, secrets)
+            for item in cast(list[object] | tuple[object, ...], value)
+        ]
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "<not displayed>")
+    return value
+
+
+def _hidden_model_field_differences(
+    path: str, configured: object, actual: object, secrets: tuple[str, ...]
+) -> list[tuple[str, str, str]]:
+    differences: list[tuple[str, str, str]] = []
+    missing = object()
+
+    def collect(path: str, configured: object, actual: object) -> None:
+        if isinstance(configured, dict) or isinstance(actual, dict):
+            left = (
+                cast(dict[str, object], configured)
+                if isinstance(configured, dict)
+                else {}
+            )
+            right = cast(dict[str, object], actual) if isinstance(actual, dict) else {}
+            for name in left.keys() | right.keys():
+                left_value, right_value = left.get(name, missing), right.get(
+                    name, missing
+                )
+                field_path = f"{path}.{_redact_model_value(name, secrets)}"
+                if _is_sensitive_model_field(name):
+                    if left_value != right_value:
+                        differences.append(
+                            (field_path, "<not displayed>", "<not displayed>")
+                        )
+                else:
+                    collect(field_path, left_value, right_value)
+        elif isinstance(configured, (list, tuple)) or isinstance(actual, (list, tuple)):
+            left_items = (
+                cast(list[object] | tuple[object, ...], configured)
+                if isinstance(configured, (list, tuple))
+                else ()
+            )
+            right_items = (
+                cast(list[object] | tuple[object, ...], actual)
+                if isinstance(actual, (list, tuple))
+                else ()
+            )
+            for index in range(max(len(left_items), len(right_items))):
+                collect(
+                    f"{path}[{index}]",
+                    left_items[index] if index < len(left_items) else missing,
+                    right_items[index] if index < len(right_items) else missing,
+                )
+
+    collect(path, configured, actual)
+    return differences
+
+
+def _model_redaction_values(
+    model: ModelDeployment, command: list[str] | None = None
+) -> tuple[str, ...]:
+    actual = _model_command_argument(command, "--api-key")[1] if command else None
+    return tuple(
+        value
+        for value in (model.api_key, os.environ.get("LOCAL_VLLM_API_KEY", ""), actual)
+        if value
+    )
+
+
+def _display_model_setting(
+    key: str, value: object, secrets: tuple[str, ...] = ()
+) -> str:
+    if key == "backend_api_key":
+        return "<not displayed>"
     if value is None:
         return "not passed"
+    value = _redact_model_value(value, secrets)
     if key in MODEL_JSON_FIELDS:
-        # JSON may contain secrets; only display known-safe speculative options.
-        if key == "speculative_config" and isinstance(value, dict):
-            speculative = cast(dict[str, Any], value)
-            numeric_keys = {
-                "num_speculative_tokens", "prompt_lookup_min", "prompt_lookup_max",
-            }
-            if all(
-                (name == "method" and item in ("ngram", "mtp", "dflash"))
-                or (
-                    name in numeric_keys
-                    and dependencies._is_positive_integer(item)  # pyright: ignore[reportPrivateUsage]
-                )
-                for name, item in speculative.items()
-            ):
-                return json.dumps(speculative, separators=(",", ":"))
-        return "<not displayed>"
+        return json.dumps(value, separators=(",", ":"))
     return str(value).replace("\n", "\\n").replace("\r", "\\r")
+
+
+def _display_configured_model_setting(
+    key: str, value: object, secrets: tuple[str, ...]
+) -> str:
+    if key in MODEL_JSON_FIELDS and isinstance(value, str):
+        value = json.loads(value)
+    return _display_model_setting(key, value, secrets)
+
+
+def model_runtime_settings(
+    model: ModelDeployment, config: AppConfigData
+) -> dict[str, dict[str, str]]:
+    """Record runtime setting presence and fingerprints without exposing secrets."""
+    settings: dict[str, Any] = {
+        key: model.model_info[key]
+        for key in MODEL_RUNTIME_FIELDS
+        if key in model.model_info
+    }
+    settings.update(
+        effective_docker_image=model.model_info.get(
+            "docker_image", config.vllm_docker_image
+        ),
+        model_root=config.model_root,
+        model_volume=config.vllm_model_volume,
+        cache_volume=config.vllm_cache_volume,
+        backend_api_key=model.api_key or os.environ.get("LOCAL_VLLM_API_KEY", ""),
+    )
+    result: dict[str, dict[str, str]] = {}
+    secrets = _model_redaction_values(model)
+    for key, value in sorted(settings.items()):
+        serialized = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        result[key] = {
+            "fingerprint": hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
+            "display": (
+                "<not displayed>"
+                if key in MODEL_JSON_FIELDS
+                else _display_model_setting(key, value, secrets)
+            ),
+        }
+    return result
+
+
+def model_runtime_settings_label(model: ModelDeployment, config: AppConfigData) -> str:
+    return json.dumps(
+        model_runtime_settings(model, config), sort_keys=True, separators=(",", ":")
+    )
 
 
 def _compare_model_json(
@@ -110,14 +265,20 @@ def _compare_model_json(
         if key == "reasoning_config" and isinstance(expected, dict):
             expected = dict(cast(dict[str, Any], expected))
             nested = expected.pop("reasoning_parser", None)
-            parser_known, parser = _model_command_argument(command, "--reasoning-parser")
+            parser_known, parser = _model_command_argument(
+                command, MODEL_VALUE_FLAGS["reasoning_parser"]
+            )
             known = known and parser_known
             if not expected:
                 expected = None
             if nested is not None:
                 expected = (expected, nested)
                 actual = (actual, parser)
-        elif expected == {} and key != "override_generation_config":
+        elif (
+            expected == {}
+            and key != "override_generation_config"
+            and not isinstance(configured, str)
+        ):
             expected = None
         return known, expected, actual
     except (ValueError, TypeError):
@@ -125,8 +286,12 @@ def _compare_model_json(
 
 
 def _model_setting_values(
-    key: str, configured: object, model_info: dict[str, Any],
-    docker_config: dict[str, Any], docker_host: dict[str, Any], command: list[str],
+    key: str,
+    configured: object,
+    model_info: dict[str, Any],
+    docker_config: dict[str, Any],
+    docker_host: dict[str, Any],
+    command: list[str],
 ) -> tuple[bool, object, object] | None:
     """Return verification status and expected/actual values, or None for metadata."""
     if key == "privileged":
@@ -160,14 +325,18 @@ def _model_setting_values(
         # The Rust frontend uses "serve PATH" instead of the Python --model flag.
         if actual is None and "serve" in command:
             known, actual = _model_command_argument(command, "serve")
-        actual_dir = Path(actual).name if actual is not None else None
-        return known, Path(str(configured)).name, actual_dir
+        expected = f"/models/{Path(str(configured)).name}"
+        return known, expected, actual
     if key in MODEL_SWITCH_FLAGS:
         flag = MODEL_SWITCH_FLAGS[key]
-        return command.count(flag) <= 1, dependencies.as_bool(configured), flag in command
+        return (
+            command.count(flag) <= 1,
+            dependencies.as_bool(configured),
+            flag in command,
+        )
     if key == "enable_chunked_prefill":
-        enabled = "--enable-chunked-prefill" in command
-        disabled = "--no-enable-chunked-prefill" in command
+        enabled = MODEL_CHUNKED_PREFILL_FLAGS[True] in command
+        disabled = MODEL_CHUNKED_PREFILL_FLAGS[False] in command
         expected = dependencies.as_bool(configured) if configured is not None else None
         actual = True if enabled else False if disabled else None
         return not (enabled and disabled), expected, actual
@@ -260,7 +429,9 @@ class StackDocker(StackBase):
         if not isinstance(privileged, bool) or not isinstance(command, list):
             raise RuntimeError(f"Cannot determine security settings for {name}")
         command_items = cast(list[object], command)
-        if not all(isinstance(arg, str) for arg in command_items) or not _is_vllm_command(
+        if not all(
+            isinstance(arg, str) for arg in command_items
+        ) or not _is_vllm_command(
             [arg for arg in command_items if isinstance(arg, str)]
         ):
             raise RuntimeError(f"Cannot determine security settings for {name}")
@@ -305,7 +476,9 @@ class StackDocker(StackBase):
                     code="33",
                 )
             )
-            dependencies.print(dependencies.terminal_style(dependencies.RISK_WARNING, code="0;91"))
+            dependencies.print(
+                dependencies.terminal_style(dependencies.RISK_WARNING, code="0;91")
+            )
         if actual is not None:
             inactive = [
                 setting
@@ -316,10 +489,18 @@ class StackDocker(StackBase):
                 dependencies.print(
                     f"NOTE: Existing container '{container_name}' was not recreated. "
                     f"These configured settings are still disabled in it: "
-                    f"{', '.join(inactive)}. Recreating it with the current "
-                    "configuration will enable them and introduce the risks "
-                    "described above."
+                    f"{', '.join(inactive)}."
                 )
+                if "privileged" in inactive:
+                    dependencies.print(
+                        "Privileged mode is prohibited by socket isolation and "
+                        "cannot be enabled by recreation."
+                    )
+                if "trust_remote_code" in inactive:
+                    dependencies.print(
+                        "Recreating with trust_remote_code enabled introduces "
+                        "the risks described above."
+                    )
             retained = [
                 setting
                 for setting, enabled in actual.items()
@@ -348,7 +529,12 @@ class StackDocker(StackBase):
             if data["Config"].get("Entrypoint") != ["env"]:
                 raise ValueError(
                     "container uses an outdated or unrecognized entrypoint; "
-                    "use --start --recreate"
+                    f"use {dependencies.program_name()} {shlex.quote(model.name)} --start --recreate"
+                    + (
+                        ""
+                        if model.allow_rebuild
+                        else " (first set rebuild: true on the model entry)"
+                    )
                 )
             mounts = data["Mounts"]
             networks = data["NetworkSettings"]["Networks"]
@@ -364,7 +550,9 @@ class StackDocker(StackBase):
                 or set(networks) - {"none"}
                 or not isinstance(command, list)
                 or cast("list[object]", command).count("--uds") != 1
-                or cast("list[object]", command)[cast("list[object]", command).index("--uds") + 1]
+                or cast("list[object]", command)[
+                    cast("list[object]", command).index("--uds") + 1
+                ]
                 != "/run/hls-socket/model.sock"
                 or not any(
                     mount["Type"] == "bind"
@@ -379,16 +567,27 @@ class StackDocker(StackBase):
             raise RuntimeError(f"Cannot safely reuse {name}: {exc}") from exc
 
     def _report_reused_model_settings(
-        self, model: ModelDeployment, critical: set[str],
-        mismatches: list[tuple[str, str, str]], unknown: list[str],
+        self,
+        model: ModelDeployment,
+        mismatches: list[tuple[str, str, str]],
+        unknown: list[str],
     ) -> None:
         if mismatches:
             key_width = max(len("Setting"), *(len(row[0]) for row in mismatches))
             config_width = max(len("Config"), *(len(row[1]) for row in mismatches))
-            dependencies.print("Model settings differ (Docker configuration, not running process):")
-            dependencies.print(f"  {'Setting':<{key_width}}  {'Config':<{config_width}}  Container")
+            dependencies.print(
+                "Model settings differ (Docker configuration, not running process):"
+            )
+            dependencies.print(
+                f"  {'Setting':<{key_width}}  {'Config':<{config_width}}  Container"
+            )
             for key, configured, actual in mismatches:
-                dependencies.print(f"  {key:<{key_width}}  {configured:<{config_width}}  {actual}")
+                row = f"  {key:<{key_width}}  {configured:<{config_width}}  {actual}"
+                dependencies.print(
+                    dependencies.terminal_style(row, code="31")
+                    if key in dependencies.MODEL_SECURITY_WARNINGS
+                    else row
+                )
             dependencies.print(
                 dependencies.terminal_style(
                     f"WARNING: Container settings differ from config: "
@@ -396,27 +595,41 @@ class StackDocker(StackBase):
                     code="33",
                 )
             )
+        if unknown:
+            dependencies.print(
+                dependencies.terminal_style(
+                    f"WARNING: Cannot compare container settings: {', '.join(unknown)}.",
+                    code=(
+                        "31"
+                        if set(unknown) & dependencies.MODEL_SECURITY_WARNINGS.keys()
+                        else "33"
+                    ),
+                )
+            )
+        if mismatches or unknown:
+            dependencies.print(
+                "Review the configuration before recreating the container."
+            )
+            if dependencies.as_bool(model.model_info.get("privileged", False)):
+                dependencies.print(
+                    dependencies.terminal_style(
+                        "Privileged mode is prohibited by socket isolation; "
+                        "disable it before recreating.",
+                        code="31",
+                    )
+                )
             if not model.allow_rebuild:
                 dependencies.print(
                     "First set rebuild: true at the model entry level in config.yaml."
                 )
             dependencies.print(
-                "Recreate to apply settings: harinezumigel-llm-stack "
+                f"Recreate to apply settings: {dependencies.program_name()} "
                 f"{shlex.quote(model.name)} --start --recreate"
             )
-        if unknown:
-            dependencies.print(
-                dependencies.terminal_style(
-                    f"WARNING: Cannot compare container settings: {', '.join(unknown)}.",
-                    code="33",
-                )
-            )
-        # A critical setting must be both verifiable and equal before reuse.
-        blocked = critical.intersection({row[0] for row in mismatches}.union(unknown))
-        if blocked:
+            blocked = [row[0] for row in mismatches] + unknown
             raise RuntimeError(
-                "Cannot reuse container: critical settings differ from config or "
-                f"could not be verified: {', '.join(sorted(blocked))}."
+                "Cannot reuse container: settings differ from config or "
+                f"could not be verified: {', '.join(blocked)}."
             )
         if not unknown and not mismatches:
             dependencies.print(
@@ -466,34 +679,162 @@ class StackDocker(StackBase):
                 container_name
             )
         except (ValueError, json.JSONDecodeError) as exc:
-            if critical:
-                raise RuntimeError(
-                    f"Cannot verify critical container settings for {container_name}: "
-                    f"{exc}. Reuse is blocked."
-                ) from exc
-            dependencies.print(
-                dependencies.terminal_style(
-                    f"WARNING: Cannot compare model settings for {container_name}: {exc}.",
-                    code="33",
-                )
-            )
-            return
+            raise RuntimeError(
+                f"Cannot compare model settings for {container_name}: {exc}. "
+                "Reuse is blocked; review the configuration before recreating with "
+                f"{dependencies.program_name()} {shlex.quote(model.name)} --start --recreate."
+            ) from exc
 
         mismatches, unknown = self._collect_reused_model_differences(
             model, critical, docker_config, docker_host, command
         )
-        self._report_reused_model_settings(model, critical, mismatches, unknown)
+        try:
+            raw_labels: object = docker_config.get("Labels")
+            if not isinstance(raw_labels, dict):
+                raise ValueError("missing Docker labels")
+            labels = cast(dict[str, object], raw_labels)
+            record = labels.get(VLLM_RUNTIME_SETTINGS_LABEL)
+            if not isinstance(record, str):
+                raise ValueError("missing runtime settings record")
+            stored: object = json.loads(record)
+            if not isinstance(stored, dict):
+                raise ValueError("invalid runtime settings record")
+            raw_previous = cast(dict[object, object], stored)
+            previous: dict[str, dict[str, str]] = {}
+            for key, raw_value in raw_previous.items():
+                if not isinstance(key, str) or not isinstance(raw_value, dict):
+                    raise ValueError("invalid runtime settings record")
+                value = cast(dict[object, object], raw_value)
+                display = value.get("display")
+                fingerprint = value.get("fingerprint")
+                if (
+                    set(value) != {"display", "fingerprint"}
+                    or not isinstance(display, str)
+                    or not isinstance(fingerprint, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                ):
+                    raise ValueError("invalid runtime settings record")
+                previous[key] = {"display": display, "fingerprint": fingerprint}
+            if (
+                not {
+                    "effective_docker_image",
+                    "model_root",
+                    "model_volume",
+                    "cache_volume",
+                    "backend_api_key",
+                }
+                <= previous.keys()
+            ):
+                raise ValueError("incomplete runtime settings record")
+        except (KeyError, TypeError, ValueError):
+            unknown.append("runtime settings record (missing or invalid)")
+            self._report_reused_model_settings(model, mismatches, unknown)
+            return
+
+        current = model_runtime_settings(model, self.config)
+        secrets = _model_redaction_values(model, command)
+        differences = {row[0]: row for row in mismatches}
+        for key in sorted(current.keys() | previous.keys()):
+            configured = current.get(key)
+            actual = previous.get(key)
+            configured_display = (
+                _display_configured_model_setting(key, model.model_info[key], secrets)
+                if configured is not None and key in MODEL_JSON_FIELDS
+                else (
+                    configured["display"]
+                    if configured is not None
+                    else "not configured"
+                )
+            )
+            if configured is None or actual is None:
+                container_display = (
+                    actual["display"] if actual is not None else "not configured"
+                )
+                if key in MODEL_RUNTIME_FIELDS:
+                    inspected = _model_setting_values(
+                        key,
+                        model.model_info.get(key),
+                        model.model_info,
+                        docker_config,
+                        docker_host,
+                        command,
+                    )
+                    if inspected is not None and inspected[0]:
+                        docker_value = (
+                            (
+                                "flag passed"
+                                if MODEL_SWITCH_FLAGS[key] in command
+                                else "flag not passed"
+                            )
+                            if key in MODEL_SWITCH_FLAGS
+                            else _display_model_setting(key, inspected[2], secrets)
+                        )
+                        if actual is None and inspected[2] is not None:
+                            container_display += f" (Docker: {docker_value})"
+                        elif actual is not None and key in MODEL_JSON_FIELDS:
+                            container_display = docker_value
+                differences[key] = (
+                    key,
+                    configured_display,
+                    container_display,
+                )
+            elif (
+                configured["fingerprint"] != actual["fingerprint"]
+                and key not in differences
+            ):
+                container_display = actual["display"]
+                if key in MODEL_JSON_FIELDS:
+                    inspected = _model_setting_values(
+                        key,
+                        model.model_info[key],
+                        model.model_info,
+                        docker_config,
+                        docker_host,
+                        command,
+                    )
+                    if inspected is not None and inspected[0]:
+                        container_display = _display_model_setting(
+                            key, inspected[2], secrets
+                        )
+                differences[key] = (key, configured_display, container_display)
+        self._report_reused_model_settings(model, list(differences.values()), unknown)
 
     def _collect_reused_model_differences(
-        self, model: ModelDeployment, critical: set[str],
-        docker_config: dict[str, Any], docker_host: dict[str, Any], command: list[str],
+        self,
+        model: ModelDeployment,
+        critical: set[str],
+        docker_config: dict[str, Any],
+        docker_host: dict[str, Any],
+        command: list[str],
     ) -> tuple[list[tuple[str, str, str]], list[str]]:
         """Compare supported fields, keeping unverifiable fields separate."""
         mismatches: list[tuple[str, str, str]] = []
         unknown: list[str] = []
+        secrets = _model_redaction_values(model, command)
         settings = dict(model.model_info)
         for setting in critical & dependencies.MODEL_SECURITY_WARNINGS.keys():
             settings.setdefault(setting, False)
+        for setting in MODEL_SWITCH_FLAGS:
+            settings.setdefault(setting, False)
+        for setting in ("privileged", "use_rust_frontend"):
+            settings.setdefault(setting, False)
+        settings.setdefault("enable_chunked_prefill", None)
+        for setting in MODEL_VALUE_FLAGS.keys() - {
+            "dtype",
+            "generation_config",
+            "max_model_len",
+            "reasoning_parser",
+        }:
+            settings.setdefault(setting, None)
+        settings.setdefault("dtype", "auto")
+        settings.setdefault("generation_config", "vllm")
+        reasoning: object = model.model_info.get("reasoning_config")
+        if isinstance(reasoning, str):
+            reasoning = json.loads(reasoning)
+        if not isinstance(reasoning, dict) or not cast(
+            dict[str, object], reasoning
+        ).get("reasoning_parser"):
+            settings.setdefault("reasoning_parser", None)
         for key, configured in settings.items():
             values = _model_setting_values(
                 key, configured, model.model_info, docker_config, docker_host, command
@@ -507,27 +848,54 @@ class StackDocker(StackBase):
                 mismatches.append(
                     (
                         key,
-                        _display_model_setting(
-                            key,
-                            (
-                                configured
-                                if key not in MODEL_JSON_FIELDS
-                                else (
-                                    json.loads(configured)
-                                    if isinstance(configured, str)
-                                    else configured
-                                )
-                            ),
+                        (
+                            "not configured"
+                            if key not in model.model_info
+                            else _display_configured_model_setting(
+                                key, configured, secrets
+                            )
                         ),
-                        _display_model_setting(key, actual),
+                        _display_model_setting(key, actual, secrets),
                     )
                 )
+                if key in MODEL_JSON_FIELDS:
+                    mismatches.extend(
+                        _hidden_model_field_differences(key, expected, actual, secrets)
+                    )
+
+        image = docker_config.get("Image")
+        expected_image = model.model_info.get(
+            "docker_image", self.config.vllm_docker_image
+        )
+        if not isinstance(image, str):
+            unknown.append("effective_docker_image")
+        elif image != expected_image and not any(
+            row[0] == "docker_image" for row in mismatches
+        ):
+            mismatches.append(("effective_docker_image", str(expected_image), image))
+
+        known, actual_key = _model_command_argument(command, "--api-key")
+        expected_key = model.api_key or os.environ.get("LOCAL_VLLM_API_KEY", "") or None
+        if not known:
+            unknown.append("backend_api_key")
+        elif actual_key != expected_key:
+            mismatches.append(("backend_api_key", "<not displayed>", "<not displayed>"))
+
+        known, served_name = _model_command_argument(command, "--served-model-name")
+        if not known:
+            unknown.append("served_model_name")
+        elif served_name != model.name:
+            mismatches.append(
+                ("served_model_name", model.name, served_name or "not passed")
+            )
 
         return mismatches, unknown
 
     def _docker_port_in_use(self, port: int) -> bool:
         """Return True if a Docker container already publishes the port."""
-        result = dependencies.run_command(["docker", "ps", "--format", "{{.Ports}}"], capture=True)
+        result = dependencies.run_command(
+            ["docker", "ps", "--format", "{{.Ports}}"], capture=True
+        )
         output = result.stdout
         host = self.config.vllm_bind_host
 
@@ -565,11 +933,15 @@ class StackDocker(StackBase):
             if result.returncode:
                 raise ValueError(result.stderr.strip() or "Docker inspect failed")
             return managed_container_identity(
-                result.stdout, name, dependencies.LITELLM_CONTAINER_LABEL,
+                result.stdout,
+                name,
+                dependencies.LITELLM_CONTAINER_LABEL,
                 dependencies.litellm_container_identity(),
             )
         except (ValueError, KeyError, TypeError) as exc:
-            dependencies.print(f"ERROR: Cannot safely manage LiteLLM container {name}: {exc}")
+            dependencies.print(
+                f"ERROR: Cannot safely manage LiteLLM container {name}: {exc}"
+            )
             sys.exit(1)
 
     def _is_managed_vllm_container_name(self, name: str) -> bool:
@@ -612,7 +984,9 @@ class StackDocker(StackBase):
 
     def _is_safe_docker_log_path(self, log_path: str) -> bool:
         """Return True only for Docker-managed json-file log paths."""
-        return self._is_safe_log_path(Path(log_path), allowed_root=dependencies.DOCKER_LOG_ROOT)
+        return self._is_safe_log_path(
+            Path(log_path), allowed_root=dependencies.DOCKER_LOG_ROOT
+        )
 
     def _docker_start_container(self, name: str, *, dry_run: bool = False) -> None:
         """Start an existing Docker container."""
@@ -749,7 +1123,9 @@ class StackDocker(StackBase):
         inspect = dependencies.run_command(inspect_command, capture=True)
         state = inspect.stdout.strip().split()
         if inspect.returncode != 0 or len(state) != 2 or state[1] != "running":
-            dependencies.print(f"WARNING: Cannot determine latest start for {container}")
+            dependencies.print(
+                f"WARNING: Cannot determine latest start for {container}"
+            )
             if inspect.stderr.strip():
                 dependencies.print(inspect.stderr.strip())
             return "unknown"
@@ -773,7 +1149,9 @@ class StackDocker(StackBase):
                         ready = True
                 returncode = logs.wait()
         except OSError as exc:
-            dependencies.print(f"WARNING: Cannot read startup logs for {container}: {exc}")
+            dependencies.print(
+                f"WARNING: Cannot read startup logs for {container}: {exc}"
+            )
             return "unknown"
         if returncode != 0:
             dependencies.print(
@@ -782,7 +1160,9 @@ class StackDocker(StackBase):
             return "unknown"
         current = dependencies.run_command(inspect_command, capture=True)
         if current.returncode != 0 or current.stdout.strip().split() != state:
-            dependencies.print(f"WARNING: Container state changed while checking {container}")
+            dependencies.print(
+                f"WARNING: Container state changed while checking {container}"
+            )
             return "unknown"
         return "ready" if ready else "starting"
 
@@ -790,10 +1170,14 @@ class StackDocker(StackBase):
         """Match timestamped Uvicorn startup messages to current proxy processes."""
         starts: dict[str, float] = {}
         for pid in pids:
-            result = dependencies.run_command(["ps", "-o", "etimes=", "-p", pid], capture=True)
+            result = dependencies.run_command(
+                ["ps", "-o", "etimes=", "-p", pid], capture=True
+            )
             elapsed = result.stdout.strip()
             if result.returncode != 0 or not elapsed.isascii() or not elapsed.isdigit():
-                dependencies.print(f"WARNING: Cannot determine start time for LiteLLM PID {pid}")
+                dependencies.print(
+                    f"WARNING: Cannot determine start time for LiteLLM PID {pid}"
+                )
                 if result.stderr.strip():
                     dependencies.print(result.stderr.strip())
                 return "unknown"

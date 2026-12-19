@@ -10,8 +10,7 @@
    Accept `/opt/hls_llm_stack` at the installation-root prompt or enter another
    absolute path ending in `hls_llm_stack`, at least two directories below `/`.
    **Existing installation?** Stop services first. Typing `DELETE` authorizes
-   a fresh install; configuration is backed up and logs are retained. Version 1
-   and TCP/native configurations are not migrated. See
+   a fresh install; configuration is backed up and logs are retained. See
    [reinstall or update](#reinstall-or-update).
 3. **Before starting, manually download the configured Docker image(s) and
    the complete LLM checkpoint.** `VLLM_DOCKER_IMAGE` is the shared base image;
@@ -67,11 +66,6 @@ It checks again before deletion, retaining the existing mount, symlink,
 backup, and `DELETE` safeguards. The installed environment records the chosen
 `INSTALL_ROOT`; the checkout's examples are unchanged.
 
-The previous `/opt/litellm` installation is not moved or deleted automatically.
-Stop its services before installing at the new root. Review and transfer any
-needed settings manually; command symlinks are retargeted to the new installation.
-The command names are `harinezumigel-llm-stack` and `test_configured_models`.
-
 All `/opt/hls_llm_stack` paths below assume the default; substitute your chosen root
 if you change it. `MODEL_ROOT` is separate and controls where model files live.
 Its default is `/opt/models`. It must be absolute and must not resolve to `/`.
@@ -96,10 +90,10 @@ If the Docker prerequisite check fails, run `docker info` as the same user to
 see whether the daemon is stopped or access is denied. Docker group membership
 grants root-equivalent privileges; do not run the installer as root.
 Startup and LiteLLM stop require a working systemd user manager to verify and
-stop any recognized legacy listener safely.
+stop a conflicting user listener safely.
 
-The installer does not install native LiteLLM or Prisma. It installs PyYAML
-if needed, using the system package manager or a hash-verified pip requirement.
+The installer installs PyYAML if needed, using the system package manager or a
+hash-verified pip requirement.
 It creates two command symlinks under `~/.local/bin`:
 
 - `harinezumigel-llm-stack` → `INSTALL_ROOT/src/harinezumigel-llm-stack.py`
@@ -162,8 +156,7 @@ Enter a valid Caddy bind IP explicitly, even when reconfiguring. Choose HTTPS,
 HTTP, or both and override either listener port if needed. The wizard displays
 both URLs and identifies which are enabled. HTTP sends credentials and requests
 in plaintext; restrict access to trusted networks.
-The wizard rejects native or backend TCP configuration. Newly initialized
-configuration files are private (mode `0600`).
+Newly initialized configuration files are private (mode `0600`).
 It suggests existing settings that you can accept or override, lets you keep or
 enter your own API keys (regenerating the master key means updating every
 caller), and reports per-model settings declared in
@@ -334,19 +327,25 @@ harinezumigel-llm-stack all --stop
 Update the repository, review its examples and selected `INSTALL_ROOT`, then
 rerun `python3 setup.py` from that checkout. If the installation
 directory exists, setup explains what will be kept and requires typing `DELETE`
-to proceed. It backs up current and legacy configuration files in `old_configs/`,
-then removes everything except `logs/`, `install_logs/`, `old_configs/`, and
-`sockets/`. Retaining sockets prevents unlinking endpoints of running backends.
-Existing configuration backups are retained. Configuration is initialized from
-the updated checkout examples, not restored automatically from backups.
+to proceed. It backs up configuration files in `old_configs/`,
+then removes everything except `logs/`, `install_logs/`, `old_configs/`,
+`sockets/`, and `Caddy/`. Retaining sockets prevents
+unlinking endpoints of running backends. `Caddy/` contains launcher-generated
+configuration and Caddy's working CA and private keys;
+keep it private. The separate CA copy specified by `CADDY_CA_DIR` (or its
+per-installation default in the user's home) and its private key must also be
+securely backed up. The suggested directory is
+`${HOME}/.local/share/hls-caddy-ca${INSTALL_ROOT}`; setup prepares it regardless
+of listener mode. A configured `CADDY_CA_DIR` is retained across reinstalls.
+Existing configuration backups are retained. Apart from `CADDY_CA_DIR`,
+configuration is initialized from the updated checkout examples, not restored
+automatically from backups.
 If a backup fails, deletion does not proceed. Declining `DELETE` cancels setup
 without changing the installation.
 Mounted paths and symlinked installation directories are refused.
-An existing unmarked, version 1, or TCP/native installation can be replaced
-after confirmation, but its configuration is not migrated. Configuration-only
-setup and the settings shortcut reject unsupported existing installations.
-The version 2 marker is written after launcher installation, before the
-configuration wizard.
+Configuration-only setup requires a supported installation. The installation
+format marker is written after launcher installation, before the configuration
+wizard.
 
 ## Logs and backups
 
@@ -354,7 +353,7 @@ Paths under the chosen installation root:
 
 - `old_configs/` — private backups of replaced configuration files.
 - `install_logs/` — retained copies of installer logs, when copying succeeds.
-- `logs/` — private `setup_*.log` files and any legacy native LiteLLM logs.
+- `logs/` — private `setup_*.log` files and any managed proxy logs.
 
 Installer logs are written to `install_logs/` in the checkout and copied to
 `/opt/hls_llm_stack/install_logs/` when possible. Setup writes a private

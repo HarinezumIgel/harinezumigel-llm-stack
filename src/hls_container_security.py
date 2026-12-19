@@ -7,8 +7,12 @@ from typing import Any, cast
 
 
 def managed_container_identity(
-    inspection: str, name: str, label: str, identity: str,
-    *, allowed_states: tuple[str, ...] | None = None,
+    inspection: str,
+    name: str,
+    label: str,
+    identity: str,
+    *,
+    allowed_states: tuple[str, ...] | None = None,
 ) -> tuple[str, str]:
     """Verify Docker inspection data before managing a named container."""
     data = json.loads(inspection)
@@ -49,7 +53,11 @@ def sandbox_settings(
         ("PID limit", host["PidsLimit"], 128),
         ("restart policy", host["RestartPolicy"]["Name"], "no"),
         ("logging driver", host["LogConfig"]["Type"], "json-file"),
-        ("logging options", host["LogConfig"]["Config"], {"max-size": "10m", "max-file": "3"}),
+        (
+            "logging options",
+            host["LogConfig"]["Config"],
+            {"max-size": "10m", "max-file": "3"},
+        ),
         ("tmpfs", host["Tmpfs"], tmpfs),
     ]
 

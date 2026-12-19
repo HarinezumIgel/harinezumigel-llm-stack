@@ -15,9 +15,16 @@ import sys
 import time
 from typing import Any, TextIO, cast
 from urllib.error import HTTPError
-from urllib.request import BaseHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    BaseHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 from hls_caddy import CaddyIngressConfig
+from hls_caddy_tls import CaddyTLS
 from hls_paths import validate_install_dir
 from hls_terminal import (
     print_banner,
@@ -148,8 +155,11 @@ def _running_backends() -> list[str]:
 
 
 def _request(
-    url: str, key: str, payload: dict[str, Any] | None = None,
-    *, tls_context: ssl.SSLContext | None = None,
+    url: str,
+    key: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    tls_context: ssl.SSLContext | None = None,
 ) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(
@@ -218,8 +228,12 @@ def _normalize_model_selections(selections: list[str] | None) -> list[str] | Non
 
 
 def _test_model(
-    base: str, key: str, model: Any, max_tokens: int,
-    *, tls_context: ssl.SSLContext | None = None,
+    base: str,
+    key: str,
+    model: Any,
+    max_tokens: int,
+    *,
+    tls_context: ssl.SSLContext | None = None,
 ) -> str:
     """Call the endpoint appropriate for this model and validate its response."""
     mode = str(model.model_info.get("mode", "inference")).lower()
@@ -330,7 +344,9 @@ def _main_impl() -> int:
             )
         )
         try:
-            confirmation = input("Type 'yes' to recreate Caddy, LiteLLM and the selected models: ")
+            confirmation = input(
+                "Type 'yes' to recreate Caddy, LiteLLM and the selected models: "
+            )
         except EOFError:
             confirmation = ""
         if confirmation.strip().lower() != "yes":
@@ -382,7 +398,9 @@ def _main_impl() -> int:
                 f"{' with recreate' if args.recreate else ''} -> test -> stop"
             )
 
-    print(f"PLAN Caddy and LiteLLM: start{' with recreate' if args.recreate else ''} -> stop")
+    print(
+        f"PLAN Caddy and LiteLLM: start{' with recreate' if args.recreate else ''} -> stop"
+    )
     if args.preview:
         print(
             "\nPreview only; no containers or requests changed. "
@@ -420,11 +438,9 @@ def _main_impl() -> int:
         _run_launcher("litellm", *proxy_options)
         tls_context = None
         if scheme == "https":
-            ca = (
-                launcher.INSTALLED_BASE / "ingress" / "data" / "caddy" /
-                "pki" / "authorities" / "local" / "root.crt"
-            )
-            tls_context = ssl.create_default_context(cafile=str(ca))
+            tls_context = CaddyTLS.from_environment(
+                launcher.INSTALLED_BASE, os.environ
+            ).client_context()
         proxy_status = "FAIL"
         try:
             _wait_for_proxy(base, key, args.startup_timeout, tls_context=tls_context)
@@ -447,7 +463,9 @@ def _main_impl() -> int:
                 if args.recreate:
                     options.append("--recreate")
                 _run_launcher(model.name, *options)
-                result = _test_model(base, key, model, args.max_tokens, tls_context=tls_context)
+                result = _test_model(
+                    base, key, model, args.max_tokens, tls_context=tls_context
+                )
                 status = "PASS"
                 print(f"PASS {model.name}: {result}")
             except (
