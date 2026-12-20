@@ -16,13 +16,17 @@
 [![Built with PyYAML](https://img.shields.io/badge/Built%20with-PyYAML-2C8EBB)](https://github.com/yaml/pyyaml)
 
 Manage a containerized [LiteLLM](https://github.com/BerriAI/litellm) proxy behind
-a [Caddy](https://caddyserver.com/) HTTP(S) ingress, plus
+a containerized [Caddy](https://caddyserver.com/) HTTP(S) ingress, plus
 [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI.
 Select models or groups, check configuration, monitor startup, and inspect logs.
 Your host architecture, GPU, and driver must support the selected vLLM image.
 Other Linux distributions could also work, but require testing and compatible
-Caddy, LiteLLM, and vLLM images. Please let me know if you manage to run it on
-another Linux distribution. **This version has been tested on a NVIDIA Spark DGX**.
+Caddy, LiteLLM, and vLLM images.
+
+**This version has been tested on a NVIDIA DGX Spark**
+
+Please let me know if you manage to run it on
+another Linux distribution. .
 Setup also installs [test_configured_models.py](#test_configured_modelspy)
 for sequential API smoke tests through LiteLLM.
 

@@ -22,8 +22,14 @@ Manage [vLLM](https://github.com/vllm-project/vllm) Docker backends with one CLI
 The [LiteLLM](https://github.com/BerriAI/litellm) proxy and a [Caddy](https://caddyserver.com/) ingress also run in containers.
 Select models or groups, check configuration, monitor startup, and inspect logs.
 Other Linux distributions could also work, but require testing and compatible
-Caddy, LiteLLM, and vLLM images. Please let me know if you manage to run it on
-another Linux distribution. **This version has been tested on a NVIDIA Spark DGX**.
+Caddy, LiteLLM, and vLLM images.
+
+
+**This version has been tested on a NVIDIA DGX Spark**
+
+
+ Please let me know if you manage to run it on
+another Linux distribution.
 Setup also installs [test_configured_models.py](#test_configured_modelspy) for
 sequential API smoke tests through LiteLLM.
 
