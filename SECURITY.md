@@ -214,8 +214,7 @@ Report vulnerabilities privately via one of these channels:
 
 ## Scope
 
-This tool manages local Docker containers and LiteLLM processes.
-Security issues in scope include:
+This tool manages local Docker containers running Caddy, LiteLLM, and vLLM, including their Unix domain sockets and configuration.
 
 - Command injection via model names or configuration values
 - Privilege escalation via `sudo` calls
