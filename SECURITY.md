@@ -27,17 +27,17 @@ A read-only socket directory does not prevent Caddy sending requests to LiteLLM.
 These controls reduce exposure, not the consequences of a Caddy compromise.
 
 On each Caddy and LiteLLM start, the launcher displays the fixed container
-security baseline. It compares reusable containers with the required image
-and local image ID, command, user, network, IPC and PID modes, capabilities,
-security options, mounts, tmpfs, PID limit, log settings, restart policy,
-privileged mode, published ports, automatic removal, devices, and device
-requests. It also checks the configured environment without printing secret
-values. Mismatches and missing required inspection properties block reuse.
-Missing optional `CapAdd`, `PortBindings`, `Devices`, or `DeviceRequests`
-properties are treated as empty. An explicit `--start --recreate` stops and
-removes only the container whose name and installation-identity label match
-this installation. Inspection checks Docker's stored configuration, not the
-runtime's effective behavior.
+security baseline. Before reusing a container, it checks that Docker's saved
+configuration matches the expected image and local image ID, command, user,
+network, IPC and PID settings, capabilities, security options, mounts, tmpfs,
+process limit, logging and restart settings, and isolation controls such as
+privileged mode, port publishing, automatic removal and devices. It also
+checks the configured environment without displaying secrets. A mismatch or
+missing required inspection data blocks reuse. Docker may omit optional
+capability, port-binding or device settings; the launcher treats those as
+unset. `--start --recreate` stops and removes only a container with this
+installation's expected name and identity label. These checks cover Docker's
+saved configuration, not the container's runtime behavior.
 
 The default `https` mode uses Caddy's internal CA. Clients must explicitly
 trust its root certificate and use the configured IP in their URL. The CA's
