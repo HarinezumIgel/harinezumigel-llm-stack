@@ -205,9 +205,8 @@ Report vulnerabilities privately via one of these channels:
 
 ### What to expect
 
-- Acknowledgement within a few days
-- A fix or mitigation will be worked on as soon as possible
-- You will be credited in the release notes (unless you prefer to remain anonymous)
+- This is a personal project maintained in my spare time. I may be unavailable for extended periods. I will investigate reported vulnerabilities when possible, but cannot promise response times or fixes.
+- Contributors who report vulnerabilities will be credited in release notes, unless they prefer to remain anonymous.
 
 ## Scope
 
