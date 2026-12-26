@@ -67,6 +67,7 @@ deploy.py
 /src/fix_settings.py
 /src/check_network_iocs.py
 /tests/test_network_iocs.py
+/tests/test_fix_settings.py
 /TUNING.md
 /download_models.py
 /tests/test_download_models.py

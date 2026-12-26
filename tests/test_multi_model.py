@@ -29,7 +29,6 @@ import hls_stack_docker
 import hls_startup
 import hls_terminal
 from hls_unix_sockets import model_socket_path, prepare_model_socket, secure_model_socket
-import fix_settings
 import test_configured_models as model_checker
 
 
@@ -4418,29 +4417,6 @@ class TestMultiModel(unittest.TestCase):
                     "\033[0;91m*** Assess the risks ***\033[0m",
                     output.getvalue(),
                 )
-
-    def test_local_settings_script_displays_risk_warning_in_bright_red(self):
-        config = self.root / "config" / "config.yaml"
-        config.parent.mkdir()
-        config.write_text(
-            "model_list:\n"
-            "  - model_name: qwen4-35b-a3b-fp8\n"
-            "    model_info:\n"
-            "      trust_remote_code: false\n",
-            encoding="utf-8",
-        )
-        output = io.StringIO()
-        with (
-            patch.dict(os.environ, {"TERM": "xterm"}, clear=True),
-            patch.object(output, "isatty", return_value=True),
-            redirect_stdout(output),
-        ):
-            fix_settings.enable_qwen4_remote_code(config)
-        self.assertIn(
-            "WARNING: Qwen4 runs checkpoint-provided code.\n"
-            "\033[0;91m*** Assess the risks ***\033[0m\n",
-            output.getvalue(),
-        )
 
     def test_batch_start_checks_shared_image_update_once(self):
         with (
