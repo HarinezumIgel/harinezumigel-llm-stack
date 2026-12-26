@@ -132,7 +132,7 @@ class TestModelSocketPath(unittest.TestCase):
             parent.mkdir(mode=0o777)
             parent.chmod(0o777)
             path = model_socket_path(parent / "sockets", "model")
-            with self.assertRaisesRegex(ValueError, "Untrusted socket parent"):
+            with self.assertRaisesRegex(ValueError, "Untrusted directory path"):
                 prepare_model_socket(path)
             parent.chmod(0o700)
             link = root / "link"
@@ -385,7 +385,7 @@ class TestMultiModel(unittest.TestCase):
         self.start_caddy = patch.object(self.stack, "start_caddy").start()
         patch.object(self.stack, "_plan_caddy_start").start()
         patch.object(
-            self.stack, "_plan_litellm_start", return_value=("", [], "", None)
+            self.stack, "_plan_litellm_start", return_value=([], "", None)
         ).start()
         self.connections = patch.object(
             self.stack, "show_running_model_connections"
@@ -565,6 +565,29 @@ class TestMultiModel(unittest.TestCase):
         self.assertIn("--network=none", command)
         self.assertIn("--uds", command)
         self.assertNotIn("-p", command)
+
+    def test_start_vllm_rejects_root_before_inspecting_containers(self):
+        model = self.stack.models["model_a"]
+        options = app.StartOptions(
+            port=None,
+            runtime=self.stack._resolve_runtime_settings(model),
+            dry_run=False,
+            reuse_existing=True,
+            recreate=False,
+        )
+        output = io.StringIO()
+        with (
+            patch("hls_container_security.os.getuid", return_value=0),
+            patch("hls_container_security.os.geteuid", return_value=0),
+            patch.object(runtime_deps, "run_command") as run,
+            redirect_stdout(output),
+            self.assertRaises(SystemExit) as error,
+        ):
+            app.LLMStack.start_vllm(self.stack, model, options)
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("non-root user", output.getvalue())
+        self.stack._docker_container_state.assert_not_called()
+        run.assert_not_called()
 
     def test_reuse_requires_verified_socket_isolation(self):
         model = self.stack.models["model_a"]
@@ -1828,7 +1851,7 @@ class TestMultiModel(unittest.TestCase):
     def test_start_reuses_verified_running_litellm(self):
         proxy = ("a" * 64, "running")
         with (
-            patch.object(self.stack, "_plan_litellm_start", return_value=("", [], "", proxy)) as plan,
+            patch.object(self.stack, "_plan_litellm_start", return_value=([], "", proxy)) as plan,
             patch.object(self.stack, "_stop_litellm_ingress"),
             patch.object(self.stack, "_wait_for_litellm_socket") as wait,
             patch.object(self.stack, "_docker_container_log_path", return_value=None),
@@ -1843,7 +1866,7 @@ class TestMultiModel(unittest.TestCase):
 
     def test_litellm_dry_run_does_not_change_container(self):
         with (
-            patch.object(self.stack, "_plan_litellm_start", return_value=("", [], "", ("a" * 64, "running"))),
+            patch.object(self.stack, "_plan_litellm_start", return_value=([], "", ("a" * 64, "running"))),
             patch.object(self.stack, "_stop_litellm_ingress") as legacy,
             patch.object(runtime_deps, "run_command") as run,
             redirect_stdout(self.output),
@@ -1852,6 +1875,10 @@ class TestMultiModel(unittest.TestCase):
         legacy.assert_not_called()
         run.assert_not_called()
         self.assertIn("Dry run only", self.output.getvalue())
+        self.assertIn(
+            f"{runtime_deps.INSTALLED_BASE / 'sockets' / 'proxy'} -> /s/proxy (read-write)",
+            self.output.getvalue(),
+        )
 
     def test_group_start_forwards_litellm_timeout(self):
         self.stack._start_litellm_for_batch(dry_run=False, recreate=False, timeout=12)
@@ -1870,7 +1897,7 @@ class TestMultiModel(unittest.TestCase):
 
     def test_litellm_reuse_timeout_does_not_start_another_container(self):
         with (
-            patch.object(self.stack, "_plan_litellm_start", return_value=("", [], "", ("a" * 64, "running"))),
+            patch.object(self.stack, "_plan_litellm_start", return_value=([], "", ("a" * 64, "running"))),
             patch.object(self.stack, "_stop_litellm_ingress"),
             patch.object(self.stack, "_wait_for_litellm_socket", side_effect=RuntimeError("socket timeout")),
             patch.object(runtime_deps, "run_command") as run,

@@ -15,10 +15,22 @@ from typing import Any
 from hls_unix_sockets import (
     _open_trusted_directory,
 )  # pyright: ignore[reportPrivateUsage]
-from hls_container_security import require_container_settings, sandbox_settings
+from hls_container_security import (
+    BindMount,
+    bind_mount_arguments,
+    bind_mount_settings,
+    container_user_setting,
+    require_container_settings,
+    require_non_root_invocation,
+    sandbox_settings,
+)
 
 INGRESS_LABEL = "org.harinezumigel.llm-stack.ingress"
 CONFIG_LABEL = "org.harinezumigel.llm-stack.ingress-config"
+
+
+def caddy_container_name(identity: str) -> str:
+    return f"hls-caddy-{identity[:32]}"
 
 
 def validate_caddy_image(image: str) -> None:
@@ -166,7 +178,14 @@ class CaddyContainer:
 
     @property
     def name(self) -> str:
-        return f"hls-caddy-{self.identity[:32]}"
+        return caddy_container_name(self.identity)
+
+    def bind_mounts(self) -> tuple[BindMount, ...]:
+        return (
+            (str(self.socket_dir), "/s/proxy", False),
+            (str(self.config_file), "/etc/caddy/Launcher_Caddyfile", False),
+            (str(self.data_dir), "/data", True),
+        )
 
     def command(self) -> list[str]:
         """Construct a no-pull, host-network container command."""
@@ -175,8 +194,7 @@ class CaddyContainer:
         if not re.fullmatch(r"[0-9a-f]{64}", self.fingerprint):
             raise ValueError("Invalid ingress configuration fingerprint")
         validate_caddy_image(self.image)
-        if os.getuid() == 0:
-            raise ValueError("Caddy ingress must be launched by a non-root user")
+        require_non_root_invocation()
         for path in (self.socket_dir, self.config_file, self.data_dir):
             if not path.is_absolute() or ".." in path.parts or "," in str(path):
                 raise ValueError(f"Invalid Caddy mount path: {path}")
@@ -207,12 +225,7 @@ class CaddyContainer:
             "/tmp:rw,noexec,nosuid,size=64m",
             "--tmpfs",
             "/config:rw,noexec,nosuid,size=16m",
-            "--mount",
-            f"type=bind,src={self.socket_dir},dst=/s/proxy,readonly",
-            "--mount",
-            f"type=bind,src={self.config_file},dst=/etc/caddy/Launcher_Caddyfile,readonly",
-            "--mount",
-            f"type=bind,src={self.data_dir},dst=/data",
+            *bind_mount_arguments(self.bind_mounts()),
             "--env",
             "HOME=/tmp",
             "--env",
@@ -237,16 +250,6 @@ class CaddyContainer:
             host = data["HostConfig"]
             mounts = data["Mounts"]
             labels = config["Labels"]
-            expected_mounts = {
-                (str(self.socket_dir), "/s/proxy", False),
-                (str(self.config_file), "/etc/caddy/Launcher_Caddyfile", False),
-                (str(self.data_dir), "/data", True),
-            }
-            actual_mounts = {
-                (mount["Source"], mount["Destination"], mount["RW"])
-                for mount in mounts
-                if mount["Type"] == "bind"
-            }
             environment = dict(item.split("=", 1) for item in config["Env"])
             require_container_settings(
                 [
@@ -263,7 +266,7 @@ class CaddyContainer:
                     ),
                     ("image", config["Image"], self.image),
                     ("image ID", data["Image"], image_id),
-                    ("user", config["User"], f"{os.getuid()}:{os.getgid()}"),
+                    container_user_setting(config["User"]),
                     ("entrypoint", config["Entrypoint"] in (None, []), True),
                     (
                         "command",
@@ -305,8 +308,7 @@ class CaddyContainer:
                             "/config": "rw,noexec,nosuid,size=16m",
                         },
                     ),
-                    ("mount count", len(mounts), len(expected_mounts)),
-                    ("bind mounts", sorted(actual_mounts), sorted(expected_mounts)),
+                    *bind_mount_settings(mounts, set(self.bind_mounts())),
                 ]
             )
         except (KeyError, TypeError, ValueError) as exc:

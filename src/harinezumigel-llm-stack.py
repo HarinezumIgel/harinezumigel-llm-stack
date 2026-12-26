@@ -122,10 +122,15 @@ from pathlib import Path
 from typing import Any, Callable, NoReturn, cast
 from urllib.parse import ParseResult, urlparse
 
-import yaml
-
 # Resolve the source directory so renamed/symlinked commands find sibling modules.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hls_container_security import reject_root_command
+
+if __name__ == "__main__":
+    reject_root_command("harinezumigel-llm-stack")
+
+import yaml
+
 from hls_env import AppConfigData, load_env_file, parse_env_assignment
 from hls_caddy_tls import CaddyTLS
 from hls_startup import (
@@ -342,7 +347,7 @@ from hls_stack_caddy import StackCaddy
 from hls_stack_cli import StackCLI
 from hls_stack_parser import (
     _ArgumentParser,  # pyright: ignore[reportPrivateUsage]
-    _build_argument_parser,  # pyright: ignore[reportPrivateUsage]
+    build_argument_parser as _build_argument_parser,
     parse_args,
     program_name,
 )

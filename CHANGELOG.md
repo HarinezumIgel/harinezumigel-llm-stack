@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Mount the configured LiteLLM YAML directly in the proxy instead of generating
+  a separate runtime copy. Configuration must include
+  `hls_litellm_socket.socket_handler` in `litellm_settings.callbacks`; recreate
+  LiteLLM after changing the file.
+- Show Caddy and LiteLLM bind-mount paths and access modes at startup, including
+  dry runs, and show Caddy's container name in status output.
+- Describe unsafe directory ownership or permissions without referring to
+  sockets when the shared directory check is used for Caddy.
+
+### Security
+- Reject root invocation of the launcher and `test_configured_models` before
+  reading configuration or creating logs, with a message to run without sudo.
+  Verify Caddy and LiteLLM bind mounts and container user settings when reusing
+  existing containers.
+
 ## [12/19/2026 Version 2.0.0/190]
 
 ### Added

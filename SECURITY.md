@@ -20,9 +20,14 @@ Firewall rules must restrict access to its host listeners. UFW filtering and
 restart/reload behavior have not been verified; test the actual rules and do
 not assume Docker or the launcher enforces them.
 
-Caddy runs as the invoking non-root user with a read-only root filesystem,
-all capabilities dropped and `no-new-privileges`. Its socket and Caddyfile
-mounts are read-only; its persistent CA data mount is writable and private.
+The launcher and `test_configured_models` refuse to run when their real or
+effective UID is root. Run them as your normal user without sudo; individual
+operations may separately request sudo. Managed containers are assigned the
+invoking UID:GID. This does not make the Docker daemon rootless.
+
+Caddy runs with a read-only root filesystem, all capabilities dropped, and
+`no-new-privileges`. Its socket and Caddyfile mounts are read-only; its
+persistent CA data mount is writable and private.
 A read-only socket directory does not prevent Caddy sending requests to LiteLLM.
 These controls reduce exposure, not the consequences of a Caddy compromise.
 

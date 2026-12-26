@@ -10,11 +10,9 @@ import sys
 from typing import Any, cast
 
 import hls_stack_support as dependencies
-from hls_caddy import CaddyIngressConfig
+from hls_caddy import CaddyIngressConfig, caddy_container_name
 from hls_stack_base import StackBase
-from hls_stack_parser import (
-    _build_argument_parser,
-)  # pyright: ignore[reportPrivateUsage]
+from hls_stack_parser import build_argument_parser
 
 
 class StackStatus(StackBase):
@@ -229,7 +227,8 @@ class StackStatus(StackBase):
         caddy = self._managed_caddy_container()
         dependencies.print(f"Caddy: {caddy[1] if caddy else 'not created'}")
         if caddy:
-            dependencies.print(f"  Container ID: {caddy[0][:12]}")
+            name = caddy_container_name(dependencies.litellm_container_identity())
+            dependencies.print(f"  Container: {name} ({caddy[0][:12]})")
         mode = os.environ.get("CADDY_INGRESS_MODE", "https").strip().lower()
         dependencies.print(f"  Ingress mode: {mode or '(not configured)'}")
         bind_host = self.config.caddy_bind_host or "(not configured)"
@@ -570,5 +569,5 @@ Examples:
     {prog} caddy --stop
 
 """
-        text += "\nCLI options:\n" + _build_argument_parser().format_help()
+        text += "\nCLI options:\n" + build_argument_parser().format_help()
         return dependencies.style_help(text, prog)

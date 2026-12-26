@@ -238,6 +238,9 @@ installation; existing regular files require confirmation before
 replacement. If `~/.local/bin` is not already on `PATH`, setup warns; add
 `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.
 
+Run both commands as your normal user, without `sudo`; root is rejected before
+configuration is read. Some operations may separately request sudo when needed.
+
 **Deployment configuration is in `$INSTALL_ROOT/config/`**; the checkout's
 `config/` directory contains example files. Paths below use the default root;
 substitute your chosen root if different.
@@ -811,6 +814,8 @@ restarts after reboot.
   HTTP `/health` over the Unix socket to return 200. Docker's `running` state
   alone is not readiness. Already healthy reused backends do not replay old logs.
   Single-model `--stream-log` follows logs instead of bounded monitoring.
+- Caddy and LiteLLM startup show their bind mount source, destination, and
+  read-only or read-write access, including during dry runs.
 - `--startup-timeout SECONDS` sets a per-backend deadline (default 900).
   `--quiet` suppresses routine startup logs, not progress or failure diagnostics.
 - Failure or timeout stops the sequence with an error, diagnostics, a startup
@@ -822,7 +827,9 @@ restarts after reboot.
   reflect changes to configured models, LiteLLM settings, referenced
   environment values, the image, or socket integration. Review changes and use
   `litellm --start --recreate` to apply them; this also works in a group and
-  does not require a proxy `rebuild` setting.
+  does not require a proxy `rebuild` setting. The proxy mounts `config/config.yaml`
+  directly; it must include `hls_litellm_socket.socket_handler` in
+  `litellm_settings.callbacks`. Recreate the proxy after changing the file.
 
 ❗ **Important: Dry-run is not offline**
 

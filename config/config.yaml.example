@@ -8,6 +8,8 @@ config_metadata:
     current license and terms applicable to each model.
 
 litellm_settings:
+  callbacks:
+    - hls_litellm_socket.socket_handler
   drop_params: true
   set_verbose: false
   keep_alive: 15

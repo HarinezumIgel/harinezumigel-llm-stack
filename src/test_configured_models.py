@@ -25,6 +25,7 @@ from urllib.request import (
 
 from hls_caddy import CaddyIngressConfig
 from hls_caddy_tls import CaddyTLS
+from hls_container_security import reject_root_command
 from hls_paths import validate_install_dir
 from hls_terminal import (
     print_banner,
@@ -506,6 +507,7 @@ def _main_impl() -> int:
 
 
 def _main() -> int:
+    reject_root_command("test_configured_models")
     with _smoke_log_context():
         return _main_impl()
 

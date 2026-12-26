@@ -96,7 +96,7 @@ class StackBase:
 
         def _plan_litellm_start(
             self, *, recreate: bool
-        ) -> tuple[str, list[str], str, tuple[str, str] | None]: ...
+        ) -> tuple[list[str], str, tuple[str, str] | None]: ...
 
         def _plan_caddy_start(
             self, *, recreate: bool

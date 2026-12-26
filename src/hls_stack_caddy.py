@@ -17,12 +17,13 @@ from hls_caddy import (
     INGRESS_LABEL,
     CaddyContainer,
     CaddyIngressConfig,
+    caddy_container_name,
     prepare_ingress_files,
     validate_ingress_files,
 )
 from hls_caddy_tls import CaddyTLS
 from hls_stack_base import StackBase
-from hls_container_security import managed_container_identity
+from hls_container_security import format_bind_mounts, managed_container_identity
 from hls_unix_sockets import prepare_socket_directory
 
 
@@ -54,7 +55,7 @@ class StackCaddy(StackBase):
 
     def _managed_caddy_container(self) -> tuple[str, str] | None:
         identity = dependencies.litellm_container_identity()
-        name = f"hls-caddy-{identity[:32]}"
+        name = caddy_container_name(identity)
         if name not in self._docker_list_container_names(all_containers=True):
             return None
         result = dependencies.run_command(
@@ -183,17 +184,14 @@ class StackCaddy(StackBase):
         dependencies.print(
             "  tmpfs: /tmp (64m) and /config (16m), noexec, nosuid; Docker logs: json-file, 10m x 3"
         )
-        dependencies.print(
-            "  Mounts: proxy socket and Caddyfile read-only; CA data writable"
-        )
 
     def _print_caddy_ingress_settings(
         self, config: CaddyIngressConfig, spec: CaddyContainer
     ) -> None:
         dependencies.print(f"Caddy container: {spec.name}")
         dependencies.print(f"Ingress mode: {config.mode}; bind: {config.bind_host}")
-        dependencies.print(f"  Launcher Caddyfile: {spec.config_file}")
-        dependencies.print(f"  Caddy data: {spec.data_dir}")
+        dependencies.print("  Bind mounts:")
+        dependencies.print(format_bind_mounts(spec.bind_mounts()))
         if config.mode in ("http", "both"):
             dependencies.print(f"  HTTP port: {config.http_port}")
         if config.mode in ("https", "both"):

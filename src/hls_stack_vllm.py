@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import hls_stack_support as dependencies
+from hls_container_security import require_non_root_invocation
 from hls_stack_base import StackBase
 from hls_stack_docker import (
     MODEL_CHUNKED_PREFILL_FLAGS,
@@ -535,6 +536,11 @@ class StackVllm(StackBase):
         - Checks the per-model socket before binding
         - Respects dry_run flag throughout
         """
+        try:
+            require_non_root_invocation()
+        except ValueError as exc:
+            dependencies.print(f"ERROR: {exc}")
+            sys.exit(1)
         dependencies.validate_model_info(model.name, model.model_info)
         if options.recreate and not model.allow_rebuild:
             if not model.rebuild_key_present:

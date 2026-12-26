@@ -202,6 +202,29 @@ class TestInstalledStartup(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("ERROR: INSTALL_ROOT must be set", result.stdout)
 
+    def test_root_is_rejected_before_configuration_is_loaded(self) -> None:
+        self.env_file.write_text("")
+        environment = {**os.environ, "PYTHONPATH": str(SCRIPT_DIR)}
+        for uid, euid in ((0, 0), (0, 1000), (1000, 0)):
+            for args in (["--help"], ["--status"], ["all", "--start"]):
+                with self.subTest(uid=uid, euid=euid, args=args):
+                    result = subprocess.run(
+                        [
+                            sys.executable, "-c",
+                            f"import os, runpy, sys; os.getuid = lambda: {uid}; "
+                            f"os.geteuid = lambda: {euid}; sys.argv = sys.argv[1:]; "
+                            "runpy.run_path(sys.argv[0], run_name='__main__')",
+                            str(self.command), *args,
+                        ],
+                        env=environment, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("harinezumigel-llm-stack", result.stderr)
+                    self.assertIn("cannot run as root", result.stderr)
+                    self.assertIn("without sudo", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertNotIn("INSTALL_ROOT", result.stdout)
+
     def test_missing_caddy_ca_directory_stops_launch_and_is_reported_by_check(self) -> None:
         ca_dir = self.root.parent / "missing-ca"
         with self.env_file.open("a") as env:
@@ -630,7 +653,7 @@ class TestFormatLogLine(unittest.TestCase):
         command = [sys.executable, "-c", f"print({record!r})"]
         for pretty in (False, True):
             with self.subTest(pretty=pretty), redirect_stdout(io.StringIO()) as output:
-                status = hls_stack_support._stream_formatted_logs(
+                status = hls_stack_support._stream_formatted_logs(  # pyright: ignore[reportPrivateUsage]
                     command, pretty_debug=pretty, redact_values=("secret",), source="LiteLLM"
                 )
             self.assertEqual(status, 0)
@@ -3606,18 +3629,23 @@ class TestStackStatus(unittest.TestCase):
             self.assertEqual("  HTTPS bind: [::1]:4443" in caddy_status, https)
             self.assertNotIn("bind:", litellm_status.lower())
             if caddy:
-                self.assertIn(f"Container ID: {caddy[0][:12]}", caddy_status)
+                name = f"hls-caddy-{hls_stack_support.litellm_container_identity()[:32]}"
+                self.assertIn(f"  Container: {name} ({caddy[0][:12]})", caddy_status)
+            else:
+                self.assertNotIn("  Container:", caddy_status)
 
     def test_container_status_does_not_show_socket_paths(self) -> None:
         model_names = list(self.stack.models)
         output = io.StringIO()
+
+        def find_vllm_containers(name: str) -> list[str]:
+            return [harinezumigel_llm_stack.vllm_container_name(name)]
+
         with (
             patch.object(
                 self.stack,
                 "_find_all_vllm_containers",
-                side_effect=lambda name: [
-                    harinezumigel_llm_stack.vllm_container_name(name)
-                ],
+                side_effect=find_vllm_containers,
             ),
             patch.object(self.stack, "_docker_container_state", return_value="running"),
             redirect_stdout(output),
@@ -4074,6 +4102,20 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             },
         }
 
+    def test_start_rejects_root_before_container_changes(self) -> None:
+        output = io.StringIO()
+        with (
+            patch("hls_container_security.os.getuid", return_value=0),
+            patch("hls_container_security.os.geteuid", return_value=0),
+            patch("hls_stack_support.run_command") as run,
+            redirect_stdout(output),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.stack.start_litellm()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("non-root user", output.getvalue())
+        run.assert_not_called()
+
     def test_identity_validation_and_name_collision(self) -> None:
         with patch.object(
             self.stack, "_docker_list_container_names", return_value=[self.name]
@@ -4108,7 +4150,7 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
         mounts = [
             (socket_root, "/s", False),
             (socket_root / "proxy", "/s/proxy", True),
-            (root / "config" / ".litellm-runtime.yaml", "/plugin/config.yaml", False),
+            (Path(self.stack.config.litellm_config).resolve(), "/plugin/config.yaml", False),
             (Path(hls_stack_litellm.__file__).resolve().with_name("hls_litellm_socket.py"),
              "/plugin/hls_litellm_socket.py", False),
             (Path(hls_stack_litellm.__file__).resolve().with_name("hls_unix_sockets.py"),
@@ -4160,6 +4202,10 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
 
         with patch.dict(os.environ, {"TEST_PROXY_SECRET": "private-value"}):
             verify()
+            data["Mounts"][2]["Source"] = str(root / "config" / ".litellm-runtime.yaml")
+            with self.assertRaisesRegex(RuntimeError, "bind mounts"):
+                verify()
+            data["Mounts"][2]["Source"] = str(Path(self.stack.config.litellm_config).resolve())
             data["HostConfig"]["PidsLimit"] = 256
             data["Config"]["Env"][1] = "TEST_PROXY_SECRET=other-private-value"
             with self.assertRaises(RuntimeError) as settings_error:
@@ -4193,27 +4239,6 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             self.stack.start_litellm()
         legacy.assert_not_called()
         command.assert_not_called()
-
-    def test_proxy_runtime_file_must_match_and_remain_private(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "runtime.yaml"
-            path.write_text("model_list: []\n")
-            path.chmod(0o600)
-            self.stack._validate_proxy_runtime_file(path, "model_list: []\n")
-            path.chmod(0o644)
-            with self.assertRaisesRegex(RuntimeError, "unsafe ownership or permissions"):
-                self.stack._validate_proxy_runtime_file(path, "model_list: []\n")
-            path.chmod(0o600)
-            with self.assertRaisesRegex(RuntimeError, "configuration differs") as error:
-                self.stack._validate_proxy_runtime_file(path, "different")
-            self.assertIn(
-                f"{hls_stack_support.program_name()} litellm --start --recreate",
-                str(error.exception),
-            )
-            path.unlink()
-            path.symlink_to(Path(directory) / "elsewhere")
-            with self.assertRaises(OSError):
-                self.stack._validate_proxy_runtime_file(path, "model_list: []\n")
 
     def test_stop_uses_verified_id_and_checks_shutdown(self) -> None:
         with patch.object(
@@ -4345,7 +4370,7 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
         with patch.object(
             self.stack,
             "_plan_litellm_start",
-            return_value=("", [], "fingerprint", (self.container_id, "running")),
+            return_value=([], "fingerprint", (self.container_id, "running")),
         ), patch.object(
             self.stack, "_wait_for_litellm_socket"
         ), patch.object(
@@ -4361,33 +4386,51 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
         self.assertIn(
             f"Socket: {harinezumigel_llm_stack.litellm_socket_path()}", text
         )
+        root = hls_stack_support.INSTALLED_BASE / "sockets"
+        self.assertIn(f"{root} -> /s (read-only)", text)
+        self.assertIn(f"{root / 'proxy'} -> /s/proxy (read-write)", text)
+        self.assertIn(
+            f"{Path(self.stack.config.litellm_config).resolve()} -> /plugin/config.yaml (read-only)",
+            text,
+        )
+        for module in ("hls_litellm_socket.py", "hls_unix_sockets.py"):
+            source = Path(hls_stack_litellm.__file__).resolve().with_name(module)
+            self.assertIn(f"{source} -> /plugin/{module} (read-only)", text)
         self.assertIn("Log file: /var/lib/docker/litellm.log", text)
 
-    def test_proxy_config_adds_callback_and_tracks_settings(self) -> None:
+    def test_proxy_config_requires_callback_and_tracks_settings(self) -> None:
         import yaml
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
-            path.write_text(yaml.safe_dump({
+            callback = "hls_litellm_socket.socket_handler"
+            config = {
                 "model_list": [],
-                "litellm_settings": {"callbacks": "existing.callback"},
+                "litellm_settings": {"callbacks": ["existing.callback", callback]},
                 "general_settings": {"master_key": "os.environ/HLS_TEST_MASTER"},
-            }), encoding="utf-8")
+            }
+            text = yaml.safe_dump(config)
+            path.write_text(text, encoding="utf-8")
             self.stack.config = replace(
                 self.stack.config,
                 litellm_config=str(path),
                 litellm_docker_image="test-image",
             )
             with patch.dict(os.environ, {"HLS_TEST_MASTER": "test-key"}):
-                text, keys, initial = self.stack._proxy_configuration()
-                config = yaml.safe_load(text)
-                self.assertEqual(
-                    config["litellm_settings"]["callbacks"],
-                    ["existing.callback", "hls_litellm_socket.socket_handler"],
-                )
+                keys, initial = self.stack._proxy_configuration()
                 self.assertEqual(keys, ["HLS_TEST_MASTER"])
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
                 with patch.dict(os.environ, {"HLS_TEST_MASTER": "changed-key"}):
-                    self.assertNotEqual(initial, self.stack._proxy_configuration()[2])
+                    self.assertNotEqual(initial, self.stack._proxy_configuration()[1])
+                path.write_text(text + "# changed\n", encoding="utf-8")
+                self.assertNotEqual(initial, self.stack._proxy_configuration()[1])
+                for callbacks in ([], callback, [callback, 1]):
+                    with self.subTest(callbacks=callbacks):
+                        config["litellm_settings"]["callbacks"] = callbacks
+                        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+                        with self.assertRaisesRegex(RuntimeError, "litellm_settings.callbacks"):
+                            self.stack._proxy_configuration()
+                path.write_text(text, encoding="utf-8")
             with patch.dict(os.environ, {"HLS_TEST_MASTER": "sk-change-me"}):
                 with self.assertRaisesRegex(RuntimeError, "non-placeholder"):
                     self.stack._proxy_configuration()
@@ -4395,16 +4438,26 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
     def test_stop_all_stops_listener_before_backends(self) -> None:
         import argparse
 
-        calls = []
+        calls: list[str] = []
+
+        def record_listener(**_: Any) -> None:
+            calls.append("listener")
+
+        def record_caddy(**_: Any) -> None:
+            calls.append("caddy")
+
+        def record_models(**_: Any) -> None:
+            calls.append("models")
+
         with patch.object(
             self.stack, "_stop_litellm_ingress",
-            side_effect=lambda **_: calls.append("listener"),
+            side_effect=record_listener,
         ), patch.object(
-            self.stack, "stop_caddy", side_effect=lambda **_: calls.append("caddy")
+            self.stack, "stop_caddy", side_effect=record_caddy
         ), patch.object(
             self.stack, "_managed_litellm_container", return_value=None
         ), patch.object(
-            self.stack, "stop_all_vllm", side_effect=lambda **_: calls.append("models")
+            self.stack, "stop_all_vllm", side_effect=record_models
         ):
             self.stack.handle_stop(
                 argparse.Namespace(stop=True, model="all", dry_run=False)
@@ -4425,14 +4478,17 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             root = Path(directory)
             (root / "config").mkdir()
             (root / "sockets" / "proxy").mkdir(parents=True)
+            config_path = root / "config" / "config.yaml"
+            config_path.write_text("model_list: []\n", encoding="utf-8")
             self.stack.config = replace(
-                self.stack.config, litellm_docker_image="litellm:test"
+                self.stack.config, litellm_docker_image="litellm:test",
+                litellm_config=str(config_path),
             )
             with patch.object(
                 hls_stack_support, "INSTALLED_BASE", root
             ), patch.object(
                 self.stack, "_plan_litellm_start",
-                return_value=("model_list: []\n", [], "fingerprint", None),
+                return_value=([], "fingerprint", None),
             ), patch.object(
                 hls_stack_support, "prepare_model_socket"
             ), patch.object(
@@ -4447,9 +4503,14 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
                 ],
             ) as run, self.assertRaises(SystemExit):
                 self.stack.start_litellm()
+            self.assertEqual(config_path.read_text(encoding="utf-8"), "model_list: []\n")
+            self.assertFalse((root / "config" / ".litellm-runtime.yaml").exists())
         command = run.call_args_list[0].args[0]
         self.assertIn("--network=none", command)
         self.assertNotIn("-p", command)
+        self.assertIn(
+            f"type=bind,src={config_path},dst=/plugin/config.yaml,readonly", command
+        )
         self.assertEqual(run.call_args_list[1].args[0], ["docker", "stop", self.container_id])
         self.assertEqual(stop_ingress.call_count, 1)
         self.assertTrue(all(call.kwargs == {"dry_run": False} for call in stop_ingress.call_args_list))

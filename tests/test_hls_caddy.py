@@ -104,7 +104,9 @@ class CaddyContainerTests(unittest.TestCase):
             Path("/opt/hls/sockets/proxy"), Path("/opt/hls/Caddy/Launcher_Caddyfile"),
             Path("/opt/hls/Caddy/data"), "c" * 64,
         )
-        with patch("hls_caddy.os.getuid", return_value=1000):
+        with patch("hls_caddy.os.getuid", return_value=1000), patch(
+            "hls_caddy.os.geteuid", return_value=1000
+        ):
             command = spec.command()
         self.assertIn("--network=host", command)
         self.assertIn("--pull=never", command)
@@ -119,18 +121,37 @@ class CaddyContainerTests(unittest.TestCase):
         self.assertIn("dst=/etc/caddy/Launcher_Caddyfile,readonly", mounts[1])
         self.assertIn("/etc/caddy/Launcher_Caddyfile", command)
 
+    def test_command_rejects_root_real_or_effective_uid(self):
+        spec = CaddyContainer(
+            "a" * 64, "caddy:2@sha256:" + "b" * 64,
+            Path("/opt/hls/sockets/proxy"), Path("/opt/hls/Caddy/Launcher_Caddyfile"),
+            Path("/opt/hls/Caddy/data"), "c" * 64,
+        )
+        for uid, euid in ((0, 0), (1000, 0), (0, 1000)):
+            with (
+                self.subTest(uid=uid, euid=euid),
+                patch("hls_container_security.os.getuid", return_value=uid),
+                patch("hls_container_security.os.geteuid", return_value=euid),
+                self.assertRaisesRegex(ValueError, "non-root user"),
+            ):
+                spec.command()
+
     def test_rejects_unpinned_image_and_mount_injection(self):
         spec = CaddyContainer(
             "a" * 64, "caddy:latest", Path("/sockets"), Path("/config"),
             Path("/data"), "b" * 64,
         )
-        with patch("hls_caddy.os.getuid", return_value=1000), self.assertRaisesRegex(ValueError, "sha256"):
+        with patch("hls_caddy.os.getuid", return_value=1000), patch(
+            "hls_caddy.os.geteuid", return_value=1000
+        ), self.assertRaisesRegex(ValueError, "sha256"):
             spec.command()
         spec = CaddyContainer(
             "a" * 64, "caddy@sha256:" + "b" * 64,
             Path("/sockets,bad"), Path("/config"), Path("/data"), "c" * 64,
         )
-        with patch("hls_caddy.os.getuid", return_value=1000), self.assertRaisesRegex(ValueError, "mount path"):
+        with patch("hls_caddy.os.getuid", return_value=1000), patch(
+            "hls_caddy.os.geteuid", return_value=1000
+        ), self.assertRaisesRegex(ValueError, "mount path"):
             spec.command()
 
     def test_state_is_private_and_existing_ca_is_preserved(self):
@@ -238,6 +259,21 @@ class CaddyContainerTests(unittest.TestCase):
                 CaddyTLS(data, saved).check()
             self.assertFalse(saved.exists())
 
+    def test_ca_directory_errors_describe_directory_not_socket(self):
+        with self.assertRaisesRegex(ValueError, "Invalid directory path"):
+            CaddyTLS.validate_directory(Path("relative"))
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "unsafe"
+            parent.mkdir(mode=0o700)
+            saved = parent / "saved"
+            saved.mkdir(mode=0o700)
+            parent.chmod(0o777)
+            with self.assertRaisesRegex(
+                ValueError, "Untrusted directory path.*unsafe ownership or permissions"
+            ) as error:
+                CaddyTLS.validate_directory(saved)
+            self.assertIn(str(saved), str(error.exception))
+
     def test_ca_fingerprint_uses_the_certificate_der_and_rejects_invalid_pem(self):
         with tempfile.TemporaryDirectory() as directory:
             saved = Path(directory)
@@ -336,6 +372,7 @@ class CaddyLifecycleTests(unittest.TestCase):
                 "CADDY_INGRESS_MODE": "https",
             }),
             patch("hls_caddy.os.getuid", return_value=1000),
+            patch("hls_caddy.os.geteuid", return_value=1000),
         ):
             _, spec = self.stack._caddy_spec()
         self.assertEqual(spec.config_file, root / "Caddy/Launcher_Caddyfile")
@@ -368,6 +405,7 @@ class CaddyLifecycleTests(unittest.TestCase):
             patch("hls_stack_caddy.prepare_socket_directory"),
             patch("hls_stack_caddy.prepare_ingress_files"),
             patch("hls_stack_caddy.os.getuid", return_value=1000),
+            patch("hls_stack_caddy.os.geteuid", return_value=1000),
             patch("hls_stack_caddy.dependencies.run_command", return_value=result) as command,
         ):
             events.attach_mock(legacy, "legacy")
@@ -402,6 +440,7 @@ class CaddyLifecycleTests(unittest.TestCase):
             patch("hls_stack_caddy.prepare_socket_directory"),
             patch("hls_stack_caddy.prepare_ingress_files"),
             patch("hls_stack_caddy.os.getuid", return_value=1000),
+            patch("hls_stack_caddy.os.geteuid", return_value=1000),
             patch("hls_stack_caddy.dependencies.run_command", return_value=result) as command,
             self.assertRaises(SystemExit),
         ):
@@ -422,18 +461,26 @@ class CaddyLifecycleTests(unittest.TestCase):
         command.assert_not_called()
 
     def test_dry_run_does_not_change_any_service_or_file(self):
+        output = io.StringIO()
         with (
             patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, self.spec, None)),
             patch.object(self.stack, "_stop_litellm_ingress", create=True) as legacy,
             patch("hls_stack_caddy.prepare_socket_directory") as sockets,
             patch("hls_stack_caddy.prepare_ingress_files") as files,
             patch("hls_stack_caddy.dependencies.run_command") as command,
+            redirect_stdout(output),
         ):
             self.stack.start_caddy(dry_run=True, recreate=True)
         legacy.assert_not_called()
         sockets.assert_not_called()
         files.assert_not_called()
         command.assert_not_called()
+        self.assertIn("/opt/hls/sockets/proxy -> /s/proxy (read-only)", output.getvalue())
+        self.assertIn(
+            "/opt/hls/Caddy/Launcher_Caddyfile -> /etc/caddy/Launcher_Caddyfile (read-only)",
+            output.getvalue(),
+        )
+        self.assertIn("/opt/hls/Caddy/data -> /data (read-write)", output.getvalue())
 
     def test_name_collision_is_not_managed(self):
         identity = "a" * 64

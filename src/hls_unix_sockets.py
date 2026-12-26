@@ -37,7 +37,7 @@ def validate_socket_root(socket_root: Path) -> None:
 
 def _open_trusted_directory(path: Path) -> int:
     if not path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"Invalid socket parent: {path}")
+        raise ValueError(f"Invalid directory path: {path}")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     directory = os.open("/", flags)
     try:
@@ -50,7 +50,9 @@ def _open_trusted_directory(path: Path) -> int:
             if info.st_uid not in (0, os.geteuid()) or (
                 info.st_mode & 0o022 and not sticky_root
             ):
-                raise ValueError(f"Untrusted socket parent directory: {path}")
+                raise ValueError(
+                    f"Untrusted directory path (unsafe ownership or permissions): {path}"
+                )
         result = directory
         directory = -1
         return result

@@ -19,7 +19,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 program_name = dependencies.program_name
 
 
-def _build_argument_parser() -> argparse.ArgumentParser:
+def build_argument_parser() -> argparse.ArgumentParser:
     """Build the shared CLI parser for parsing and complete option help."""
     parser = _ArgumentParser(
         prog=dependencies.program_name(),
@@ -119,7 +119,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments."""
-    parser = _build_argument_parser()
+    parser = build_argument_parser()
     args = parser.parse_intermixed_args()
     if args.status and len(sys.argv[1:]) != 1:
         parser.error("--status must be used alone")

@@ -2,8 +2,67 @@
 
 from collections.abc import Iterable
 import json
+import os
 import re
+import sys
 from typing import Any, cast
+
+from hls_terminal import terminal_print
+
+BindMount = tuple[str, str, bool]
+
+
+def require_non_root_invocation() -> None:
+    """Reject managed container launches from a real or effective root UID."""
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise ValueError("Managed containers must be launched by a non-root user")
+
+
+def reject_root_command(command: str) -> None:
+    """Reject root before a command accesses configuration or creates files."""
+    try:
+        require_non_root_invocation()
+    except ValueError:
+        terminal_print(
+            f"ERROR: {command} cannot run as root. Run it without sudo as your normal user.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+
+
+def container_user_setting(actual: Any) -> tuple[str, Any, Any]:
+    """Return the expected launcher UID:GID comparison."""
+    return ("user", actual, f"{os.getuid()}:{os.getgid()}")
+
+
+def bind_mount_settings(
+    mounts: list[dict[str, Any]], expected: set[BindMount]
+) -> list[tuple[str, Any, Any]]:
+    """Return mount count and bind-mount comparisons for a container."""
+    actual = {
+        (mount["Source"], mount["Destination"], mount["RW"])
+        for mount in mounts
+        if mount["Type"] == "bind"
+    }
+    return [
+        ("mount count", len(mounts), len(expected)),
+        ("bind mounts", sorted(actual), sorted(expected)),
+    ]
+
+
+def bind_mount_arguments(mounts: Iterable[BindMount]) -> list[str]:
+    arguments: list[str] = []
+    for source, destination, writable in mounts:
+        option = f"type=bind,src={source},dst={destination}"
+        arguments.extend(["--mount", option if writable else f"{option},readonly"])
+    return arguments
+
+
+def format_bind_mounts(mounts: Iterable[BindMount]) -> str:
+    return "\n".join(
+        f"    {source} -> {destination} ({'read-write' if writable else 'read-only'})"
+        for source, destination, writable in mounts
+    )
 
 
 def managed_container_identity(

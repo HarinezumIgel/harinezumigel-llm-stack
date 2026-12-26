@@ -19,9 +19,75 @@ from urllib.error import URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import test_configured_models as check
+from hls_container_security import reject_root_command
 
 
 class TestConfiguredModelRegeneration(unittest.TestCase):
+    def test_root_is_rejected_before_log_or_launcher_access(self) -> None:
+        for uid, euid in ((0, 0), (0, 1000), (1000, 0)):
+            errors = io.StringIO()
+            with (
+                self.subTest(uid=uid, euid=euid),
+                patch("hls_container_security.os.getuid", return_value=uid),
+                patch("hls_container_security.os.geteuid", return_value=euid),
+                patch.object(check, "_smoke_log_context") as log_context,
+                patch.object(check, "_load_launcher") as launcher,
+                contextlib.redirect_stderr(errors),
+                self.assertRaises(SystemExit) as error,
+            ):
+                check._main()
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn("test_configured_models cannot run as root", errors.getvalue())
+            self.assertIn("without sudo", errors.getvalue())
+            log_context.assert_not_called()
+            launcher.assert_not_called()
+
+    def test_root_error_uses_terminal_color_only_when_enabled(self) -> None:
+        for command in ("harinezumigel-llm-stack", "test_configured_models"):
+            for tty, no_color, colored in (
+                (True, False, True), (True, True, False), (False, False, False)
+            ):
+                errors = io.StringIO()
+                environment = {"TERM": "xterm"}
+                if no_color:
+                    environment["NO_COLOR"] = "1"
+                with (
+                    self.subTest(command=command, tty=tty, no_color=no_color),
+                    patch("hls_container_security.os.getuid", return_value=0),
+                    patch.object(errors, "isatty", return_value=tty),
+                    patch.dict(os.environ, environment, clear=True),
+                    contextlib.redirect_stderr(errors),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    reject_root_command(command)
+                self.assertEqual(error.exception.code, 1)
+                self.assertIn(f"{command} cannot run as root", errors.getvalue())
+                self.assertEqual("\x1b[1;31m" in errors.getvalue(), colored)
+
+    def test_root_entrypoint_reports_error_without_creating_log(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "missing-installation"
+            result = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import os, runpy, sys; os.getuid = lambda: 1000; "
+                    "os.geteuid = lambda: 0; sys.argv = sys.argv[1:]; "
+                    "runpy.run_path(sys.argv[0], run_name='__main__')",
+                    str(Path(check.__file__)), "--preview",
+                ],
+                env={
+                    **os.environ,
+                    "INSTALL_ROOT": str(root),
+                    "PYTHONPATH": str(Path(check.__file__).parent),
+                },
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("test_configured_models cannot run as root", result.stderr)
+            self.assertIn("without sudo", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(root.exists())
+
     def setUp(self) -> None:
         environment = patch.dict(os.environ, {"CADDY_INGRESS_MODE": "http"})
         environment.start()
