@@ -19,7 +19,14 @@ from hls_unix_sockets import (
     _open_trusted_directory,
 )  # pyright: ignore[reportPrivateUsage]
 
-_CREATE_CADDY_CA_DIR = r"""
+MAX_CA_FILE_BYTES = 1024 * 1024
+# The script exits with this status if it needs to be run again with sudo.
+EXIT_PERMISSION_DENIED = 77
+# Runs as a separate process, possibly as root through sudo. It therefore uses only
+# the standard library and must not import modules from this project.
+# Each directory is opened relative to its parent and without following symlinks, so
+# nobody can replace a path component between the check and its use.
+_CREATE_CA_DIRECTORY_SCRIPT = r"""
 import os
 import stat
 import sys
@@ -78,6 +85,7 @@ class CaddyTLS:
     def from_environment(
         cls, install_root: Path, environment: Mapping[str, str]
     ) -> CaddyTLS:
+        """Locate both CA copies of an installation."""
         return cls(
             install_root / "Caddy" / "data",
             cls.resolve_directory(install_root, environment),
@@ -85,6 +93,12 @@ class CaddyTLS:
 
     @staticmethod
     def resolve_directory(install_root: Path, environment: Mapping[str, str]) -> Path:
+        """Return the directory for the persistent CA copy without creating it.
+
+        Raises:
+            ValueError: If the path is unsafe or inside the installation, where a
+                reinstallation could delete it.
+        """
         configured = environment.get("CADDY_CA_DIR", "").strip()
         variables = {**os.environ, **environment}
 
@@ -123,6 +137,7 @@ class CaddyTLS:
 
     @staticmethod
     def _validate_private_directory(fd: int, directory: Path) -> None:
+        """Require that only this user can access the opened directory."""
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError(
@@ -131,6 +146,7 @@ class CaddyTLS:
 
     @classmethod
     def validate_directory(cls, directory: Path) -> None:
+        """Raise ValueError unless the directory exists and is private."""
         try:
             fd = _open_trusted_directory(directory)
         except FileNotFoundError as exc:
@@ -147,19 +163,23 @@ class CaddyTLS:
     def prepare_directory(
         cls, directory: Path, ask_sudo: Callable[[str], bool]
     ) -> None:
+        """Create the private CA directory.
+
+        ``ask_sudo`` is called only if the user may not create it without sudo.
+        """
         command = [
             sys.executable,
             "-I",
             "-S",
             "-c",
-            _CREATE_CADDY_CA_DIR,
+            _CREATE_CA_DIRECTORY_SCRIPT,
             str(directory),
             str(os.getuid()),
             str(os.getgid()),
         ]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode:
-            if result.returncode != 77:
+            if result.returncode != EXIT_PERMISSION_DENIED:
                 raise ValueError(
                     f"Cannot prepare Caddy CA directory {directory}: {result.stderr.strip()}"
                 )
@@ -171,18 +191,26 @@ class CaddyTLS:
 
     @property
     def certificate(self) -> Path:
+        """The public certificate to distribute to clients."""
         return self.saved_dir / self.CERTIFICATE
 
     @property
     def internal_certificate(self) -> Path:
+        """The certificate in Caddy's own data directory."""
         return self.data_dir / self.CA_DIRECTORY / self.CERTIFICATE
 
     def client_context(self, *, internal: bool = False) -> ssl.SSLContext:
+        """Return a TLS context that trusts only this CA."""
         certificate = self.internal_certificate if internal else self.certificate
         return ssl.create_default_context(cafile=str(certificate))
 
     @classmethod
     def _read_pair(cls, directory: Path) -> tuple[bytes, bytes] | None:
+        """Return (certificate, private key), or None if neither file exists.
+
+        Raises:
+            ValueError: If only one file exists or a file is not private.
+        """
         try:
             parent = _open_trusted_directory(directory)
         except FileNotFoundError:
@@ -194,6 +222,7 @@ class CaddyTLS:
                 try:
                     fd = os.open(
                         name,
+                        # O_NONBLOCK keeps open() from hanging on a named pipe.
                         os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
                         dir_fd=parent,
                     )
@@ -210,8 +239,9 @@ class CaddyTLS:
                         raise ValueError(
                             f"Caddy CA file must be user-owned and mode 0600: {directory / name}"
                         )
-                    value = file.read(1024 * 1024 + 1)
-                    if not value or len(value) > 1024 * 1024:
+                    # Read one extra byte to detect a file above the limit.
+                    value = file.read(MAX_CA_FILE_BYTES + 1)
+                    if not value or len(value) > MAX_CA_FILE_BYTES:
                         raise ValueError(
                             f"Invalid Caddy CA file size: {directory / name}"
                         )
@@ -228,6 +258,7 @@ class CaddyTLS:
             os.close(parent)
 
     def fingerprint(self) -> str:
+        """Return the saved certificate's SHA-256 fingerprint as AA:BB:..."""
         pair = self._read_pair(self.saved_dir)
         if pair is None:
             raise ValueError(
@@ -269,6 +300,7 @@ class CaddyTLS:
 
     @staticmethod
     def _private_child(parent: int, name: str) -> int:
+        """Create or open a private directory below an opened one."""
         created = False
         try:
             os.mkdir(name, 0o700, dir_fd=parent)
@@ -295,6 +327,7 @@ class CaddyTLS:
 
     @classmethod
     def _write_pair(cls, directory: Path, pair: tuple[bytes, bytes]) -> None:
+        """Write both files, or neither: existing files are never replaced."""
         parent = _open_trusted_directory(directory)
         created: list[str] = []
         try:
@@ -317,6 +350,7 @@ class CaddyTLS:
             os.close(parent)
 
     def save(self) -> None:
+        """Copy Caddy's CA to the persistent directory and verify the copy."""
         pair = self._read_pair(self.data_dir / self.CA_DIRECTORY)
         if pair is None:
             raise ValueError("Caddy did not create its CA certificate and private key")
@@ -326,6 +360,7 @@ class CaddyTLS:
             raise ValueError("Cannot verify the saved Caddy CA")
 
     def restore(self) -> None:
+        """Copy the persistent CA back to Caddy and verify the copy."""
         pair = self._read_pair(self.saved_dir)
         if pair is None:
             raise ValueError(f"Persistent Caddy CA is missing from {self.saved_dir}")

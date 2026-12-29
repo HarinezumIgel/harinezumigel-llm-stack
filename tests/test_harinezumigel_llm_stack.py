@@ -10,7 +10,6 @@ This module tests the core functionality of the LLM stack launcher including:
 - Model deployment operations
 """
 
-import errno
 import io
 import json
 import os
@@ -486,51 +485,6 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertEqual(docker_ipc_arg("host"), "--ipc=host")
         self.assertEqual(docker_ipc_arg(" --ipc=host "), "--ipc=host")
         self.assertEqual(docker_ipc_arg("ipc=private"), "--ipc=private")
-
-    def test_port_in_use(self):
-        """Test port_in_use check."""
-        from harinezumigel_llm_stack import port_in_use  # type: ignore
-
-        # Create a temporary server to occupy a port
-        test_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        test_socket.bind(("127.0.0.1", 0))
-        _, port = test_socket.getsockname()
-        test_socket.listen(1)
-
-        try:
-            # Port should be in use
-            self.assertTrue(port_in_use(port, "127.0.0.1"))
-        finally:
-            test_socket.close()
-
-        # Port should now be free (after a brief moment)
-        import time
-
-        time.sleep(0.1)
-        self.assertFalse(port_in_use(port, "127.0.0.1"))
-
-    @patch("harinezumigel_llm_stack.socket.socket")
-    def test_port_in_use_reports_bind_errors(self, mock_socket: Any) -> None:
-        """Do not misreport invalid hosts or permission errors as occupied ports."""
-        errors = [
-            socket.gaierror(socket.EAI_NONAME, "Name or service not known"),
-            OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address"),
-            PermissionError(errno.EACCES, "Permission denied"),
-        ]
-        for error in errors:
-            with self.subTest(error=error):
-                mock_socket.return_value.bind.side_effect = error
-                with (
-                    patch.object(sys.stdout, "isatty", return_value=False),
-                    patch("builtins.print") as mock_print,
-                ):
-                    with self.assertRaises(SystemExit) as context:
-                        harinezumigel_llm_stack.port_in_use(8011, "invalid-host")
-                self.assertEqual(context.exception.code, 1)
-                mock_print.assert_called_once_with(
-                    f"ERROR: Could not check port 8011 on invalid-host: {error}"
-                )
-                mock_socket.return_value.close.assert_called()
 
     def test_redact_command(self):
         """Test redact_command for sensitive data."""
@@ -1200,23 +1154,6 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
         self.assertIn("vllm-model2", names)
         self.assertIn("other-container", names)
         self.assertEqual(len(names), 3)
-
-    @patch("harinezumigel_llm_stack.load_env_file")
-    @patch("hls_stack_support.run_command")
-    def test_docker_port_in_use(self, mock_run: Any, mock_load: Any) -> None:
-        """Test _docker_port_in_use."""
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        config = AppConfig.from_env()
-        stack = LLMStack(config)
-
-        # Mock docker ps output with port format
-        mock_run.return_value = MagicMock(
-            stdout="0.0.0.0:8001->8000/tcp\n0.0.0.0:8002->8000/tcp\n", returncode=0
-        )
-        self.assertTrue(stack._docker_port_in_use(8001))
-        self.assertTrue(stack._docker_port_in_use(8002))
-        self.assertFalse(stack._docker_port_in_use(8003))
 
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_build_vllm_command_includes_ipc_when_configured(
@@ -2154,16 +2091,6 @@ class TestLLMStackDockerOperations(_StackEnvironmentTestCase):
                         self.assertEqual(result.returncode, 1, result.stdout)
                         self.assertIn(expected, result.stdout)
 
-    def test_litellm_logs_directory_created(self) -> None:
-        """Log access creates only the deployment's logs subdirectory."""
-        stack = harinezumigel_llm_stack.LLMStack(
-            harinezumigel_llm_stack.AppConfig.from_env()
-        )
-        logs_dir = hls_stack_support.INSTALLED_BASE / "logs"
-        self.assertFalse(logs_dir.exists())
-        self.assertEqual(stack._litellm_logs_dir(), logs_dir)
-        self.assertTrue(logs_dir.is_dir())
-
     @patch("harinezumigel_llm_stack.load_env_file")
     def test_show_litellm_logs_enables_pretty_format_on_debug(
         self, mock_load: Any
@@ -2895,9 +2822,7 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
 
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
-        with patch.object(stack, "_stop_litellm_ingress") as stop_ingress:
-            stack.stop_litellm(dry_run=True)
-        stop_ingress.assert_called_once_with(dry_run=True)
+        stack.stop_litellm(dry_run=True)
 
         self.assertEqual(mock_run.call_count, 1)
         commands = [call.args[0] for call in mock_run.call_args_list]
@@ -2907,33 +2832,6 @@ class TestSafetyGuards(_StackEnvironmentTestCase):
                 ["docker", "ps", "-a", "--format", "{{.Names}}"],
             ],
         )
-
-    @patch("harinezumigel_llm_stack.load_env_file")
-    @patch("hls_stack_support.run_command")
-    def test_find_litellm_pids_filters_non_process_matches(
-        self,
-        mock_run: Any,
-        mock_load: Any,
-    ) -> None:
-        """Only true LiteLLM process argv entries should be matched."""
-        from harinezumigel_llm_stack import AppConfig, LLMStack  # type: ignore
-
-        config = AppConfig.from_env()
-        stack = LLMStack(config)
-
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout=(
-                f"1001 logview --name litellm --config {config.litellm_config}\n"
-                f"1002 bash -lc litellm --config {config.litellm_config}\n"
-                f"1003 /opt/old/bin/litellm --config {config.litellm_config} --port 4000\n"
-                f"1004 python3 /opt/old/bin/litellm --config={config.litellm_config} --port 4001\n"
-                "1005 litellm --config /tmp/other-config.yaml --port 4010\n"
-            ),
-            stderr="",
-        )
-
-        self.assertEqual(stack._find_litellm_pids(), ["1003", "1004"])
 
 
 
@@ -3787,7 +3685,6 @@ class TestStackStatus(unittest.TestCase):
                 ),
                 patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
                 patch.object(self.stack, "_vllm_readiness", return_value="ready"),
-                patch.object(self.stack, "_litellm_readiness", return_value="ready"),
                 redirect_stdout(output),
                 patch.object(output, "isatty", return_value=tty),
             ):
@@ -3814,7 +3711,6 @@ class TestStackStatus(unittest.TestCase):
                 return_value=MagicMock(returncode=0, stdout=""),
             ),
             patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
-            patch.object(self.stack, "_litellm_readiness", return_value="unknown"),
             redirect_stdout(output),
         ):
             self.stack.show_status()
@@ -3847,7 +3743,6 @@ class TestStackStatus(unittest.TestCase):
             ),
             patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
             patch.object(self.stack, "_vllm_readiness", return_value="starting"),
-            patch.object(self.stack, "_litellm_readiness", return_value="unknown"),
             redirect_stdout(output),
             patch.object(output, "isatty", return_value=True),
         ):
@@ -3960,75 +3855,6 @@ class TestStackStatus(unittest.TestCase):
         ):
             self.assertEqual(self.stack._vllm_readiness("vllm-test"), "unknown")
         self.assertIn("state changed", output.getvalue())
-
-    def test_litellm_readiness_rejects_old_runs_and_other_pids(self) -> None:
-        now = 1_800_000_000.0
-        stamp = harinezumigel_llm_stack.datetime.datetime.fromtimestamp(
-            now - 5, harinezumigel_llm_stack.datetime.timezone.utc
-        ).isoformat()
-        old_stamp = harinezumigel_llm_stack.datetime.datetime.fromtimestamp(
-            now - 100, harinezumigel_llm_stack.datetime.timezone.utc
-        ).isoformat()
-
-        def _entry(message: str, timestamp: str = stamp) -> str:
-            return json.dumps(
-                {
-                    "component": "uvicorn.error",
-                    "message": message,
-                    "timestamp": timestamp,
-                }
-            )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            logs = Path(temp_dir) / "logs"
-            logs.mkdir()
-            path = logs / "litellm_20261111_100000.log"
-            with (
-                patch.object(hls_stack_support, "INSTALLED_BASE", Path(temp_dir)),
-                patch.object(harinezumigel_llm_stack.time, "time", return_value=now),
-                patch.object(hls_stack_support, "run_command",
-                    return_value=MagicMock(returncode=0, stdout="10\n"),
-                ),
-            ):
-                for content, expected in (
-                    (
-                        [
-                            _entry("Started server process [123]", old_stamp),
-                            _entry("Application startup complete."),
-                        ],
-                        "unknown",
-                    ),
-                    (
-                        [
-                            _entry("Started server process [456]"),
-                            _entry("Application startup complete."),
-                        ],
-                        "unknown",
-                    ),
-                    ([_entry("Started server process [123]")], "starting"),
-                    (
-                        [
-                            _entry("Started server process [123]"),
-                            _entry("Application startup complete."),
-                        ],
-                        "ready",
-                    ),
-                    (
-                        [
-                            _entry("Started server process [123]"),
-                            _entry("Application startup complete."),
-                            json.dumps({"event": "litellm_start_attempt"}),
-                            _entry("Started server process [123]"),
-                        ],
-                        "starting",
-                    ),
-                ):
-                    with self.subTest(expected=expected, content=content):
-                        path.write_text("\n".join(content), encoding="utf-8")
-                        os.utime(path, (now, now))
-                        self.assertEqual(
-                            self.stack._litellm_readiness(["123"]), expected
-                        )
 
     def test_status_query_errors_are_not_reported_as_stopped(self) -> None:
         cases = [
@@ -4232,20 +4058,16 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             patch.object(self.stack, "_plan_litellm_start", side_effect=RuntimeError(
                 "PID limit: expected 128, found 256"
             )),
-            patch.object(self.stack, "_stop_litellm_ingress") as legacy,
             patch.object(hls_stack_support, "run_command") as command,
             self.assertRaises(SystemExit),
         ):
             self.stack.start_litellm()
-        legacy.assert_not_called()
         command.assert_not_called()
 
     def test_stop_uses_verified_id_and_checks_shutdown(self) -> None:
         with patch.object(
             self.stack, "_managed_litellm_container",
             return_value=(self.container_id, "running"),
-        ), patch.object(
-            self.stack, "_stop_litellm_ingress"
         ), patch.object(hls_stack_support, "run_command") as run:
             run.side_effect = [
                 subprocess.CompletedProcess([], 0, self.container_id, ""),
@@ -4259,8 +4081,6 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
         with patch.object(
             self.stack, "_managed_litellm_container",
             return_value=(self.container_id, "running"),
-        ), patch.object(
-            self.stack, "_stop_litellm_ingress"
         ), patch.object(hls_stack_support, "run_command") as run:
             self.stack.stop_litellm(dry_run=True)
             run.assert_not_called()
@@ -4314,57 +4134,6 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
         clean.assert_not_called()
         self.assertIn("No managed LiteLLM container found.", output.getvalue())
 
-    def test_listener_stops_even_when_container_is_missing(self) -> None:
-        with patch.object(
-            self.stack, "_litellm_ingress_state", side_effect=["active", None]
-        ), patch.object(
-            self.stack, "_managed_litellm_container", return_value=None
-        ), patch.object(
-            hls_stack_support, "run_command",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ) as run:
-            self.stack.stop_litellm()
-        self.assertEqual(
-            run.call_args.args[0],
-            ["systemctl", "--user", "--no-ask-password", "stop",
-             harinezumigel_llm_stack.litellm_ingress_unit()],
-        )
-
-    def test_listener_collision_is_not_stopped(self) -> None:
-        collision = (
-            "LoadState=loaded\nActiveState=active\n"
-            "Transient=no\nDescription=unrelated\n"
-        )
-        with patch.object(
-            hls_stack_support, "run_command",
-            return_value=subprocess.CompletedProcess([], 0, collision, ""),
-        ) as run, self.assertRaises(SystemExit):
-            self.stack.stop_litellm()
-        self.assertEqual(run.call_count, 1)
-
-    def test_listener_dry_run_does_not_stop(self) -> None:
-        with patch.object(
-            self.stack, "_litellm_ingress_state", return_value="active"
-        ), patch.object(hls_stack_support, "run_command") as run:
-            self.stack._stop_litellm_ingress(dry_run=True)
-            run.assert_not_called()
-
-    def test_listener_stop_requires_verified_shutdown(self) -> None:
-        with patch.object(
-            self.stack, "_litellm_ingress_state", side_effect=["active", "active"]
-        ), patch.object(
-            hls_stack_support, "run_command",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ), self.assertRaises(SystemExit):
-            self.stack._stop_litellm_ingress(dry_run=False)
-
-    def test_unavailable_service_manager_is_an_error(self) -> None:
-        with patch.object(
-            hls_stack_support, "run_command",
-            side_effect=FileNotFoundError("systemctl unavailable"),
-        ), self.assertRaises(SystemExit):
-            self.stack._stop_litellm_ingress(dry_run=False)
-
     def test_litellm_start_shows_socket_and_log_file(self) -> None:
         output = io.StringIO()
         with patch.object(
@@ -4373,8 +4142,6 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             return_value=([], "fingerprint", (self.container_id, "running")),
         ), patch.object(
             self.stack, "_wait_for_litellm_socket"
-        ), patch.object(
-            self.stack, "_stop_litellm_ingress"
         ), patch.object(
             self.stack,
             "_docker_container_log_path",
@@ -4435,13 +4202,13 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "non-placeholder"):
                     self.stack._proxy_configuration()
 
-    def test_stop_all_stops_listener_before_backends(self) -> None:
+    def test_stop_all_stops_proxies_before_backends(self) -> None:
         import argparse
 
         calls: list[str] = []
 
-        def record_listener(**_: Any) -> None:
-            calls.append("listener")
+        def record_litellm(**_: Any) -> None:
+            calls.append("litellm")
 
         def record_caddy(**_: Any) -> None:
             calls.append("caddy")
@@ -4450,19 +4217,16 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             calls.append("models")
 
         with patch.object(
-            self.stack, "_stop_litellm_ingress",
-            side_effect=record_listener,
+            self.stack, "stop_litellm", side_effect=record_litellm
         ), patch.object(
             self.stack, "stop_caddy", side_effect=record_caddy
-        ), patch.object(
-            self.stack, "_managed_litellm_container", return_value=None
         ), patch.object(
             self.stack, "stop_all_vllm", side_effect=record_models
         ):
             self.stack.handle_stop(
                 argparse.Namespace(stop=True, model="all", dry_run=False)
             )
-        self.assertEqual(calls, ["caddy", "listener", "models"])
+        self.assertEqual(calls, ["caddy", "litellm", "models"])
 
     def test_standalone_recreate_is_passed_to_proxy_start(self) -> None:
         with patch.object(
@@ -4494,8 +4258,6 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             ), patch.object(
                 self.stack, "_wait_for_litellm_socket", side_effect=RuntimeError("socket failed")
             ), patch.object(
-                self.stack, "_stop_litellm_ingress"
-            ) as stop_ingress, patch.object(
                 hls_stack_support, "run_command",
                 side_effect=[
                     subprocess.CompletedProcess([], 0, self.container_id, ""),
@@ -4512,8 +4274,6 @@ class TestLiteLLMContainerManagement(unittest.TestCase):
             f"type=bind,src={config_path},dst=/plugin/config.yaml,readonly", command
         )
         self.assertEqual(run.call_args_list[1].args[0], ["docker", "stop", self.container_id])
-        self.assertEqual(stop_ingress.call_count, 1)
-        self.assertTrue(all(call.kwargs == {"dry_run": False} for call in stop_ingress.call_args_list))
 
 
 class TestCLIParseArgs(unittest.TestCase):

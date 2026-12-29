@@ -347,14 +347,12 @@ class TestMultiModel(unittest.TestCase):
         patch.object(
             self.stack, "_find_running_vllm_containers", return_value=[]
         ).start()
-        patch.object(self.stack, "_docker_port_in_use", return_value=False).start()
         patch.object(
             self.stack, "_docker_security_settings", return_value=(False, False)
         ).start()
         patch.object(self.stack, "_validate_socket_container").start()
         patch.object(self.stack, "_compare_reused_model_settings").start()
         patch.object(runtime_deps, "prepare_model_socket").start()
-        patch.object(runtime_deps, "port_in_use", return_value=False).start()
         patch.object(self.stack, "_build_vllm_command", return_value=[]).start()
         self.vram_check = patch.object(
             self.stack.preflight_checks, "check_gpu_memory"
@@ -391,7 +389,6 @@ class TestMultiModel(unittest.TestCase):
         ).start()
         self.stop_litellm = patch.object(self.stack, "stop_litellm").start()
         self.stop_caddy = patch.object(self.stack, "stop_caddy").start()
-        patch.object(self.stack, "_find_litellm_pids", return_value=[]).start()
         self.monitor = patch.object(hls_startup.StartupMonitor, "wait").start()
         self.started_at = patch.object(
             hls_startup,
@@ -1514,6 +1511,21 @@ class TestMultiModel(unittest.TestCase):
             self.run_command("--check-config")
         self.assertIn("litellm_settings.keep_alive", self.output.getvalue())
 
+    def test_start_rejects_keep_alive_that_is_not_finite_and_positive(self):
+        for keep_alive in (float("inf"), float("nan"), 0, -1):
+            with self.subTest(keep_alive=keep_alive):
+                self.data["litellm_settings"] = {"keep_alive": keep_alive}
+                self.write_config()
+                with self.assertRaises(SystemExit):
+                    self.run_command("first", "--start")
+                self.assertIn(
+                    "keep_alive must be a finite positive number",
+                    self.output.getvalue(),
+                )
+                self.start.assert_not_called()
+                self.output.seek(0)
+                self.output.truncate()
+
     def test_diagnostic_app_config_accepts_missing_env_for_reporting(self):
         with patch.dict(os.environ, {}, clear=True):
             config = app.AppConfig.from_env(diagnostic=True)
@@ -1851,7 +1863,6 @@ class TestMultiModel(unittest.TestCase):
         proxy = ("a" * 64, "running")
         with (
             patch.object(self.stack, "_plan_litellm_start", return_value=([], "", proxy)) as plan,
-            patch.object(self.stack, "_stop_litellm_ingress"),
             patch.object(self.stack, "_wait_for_litellm_socket") as wait,
             patch.object(self.stack, "_docker_container_log_path", return_value=None),
             patch.object(runtime_deps, "run_command") as run,
@@ -1866,12 +1877,10 @@ class TestMultiModel(unittest.TestCase):
     def test_litellm_dry_run_does_not_change_container(self):
         with (
             patch.object(self.stack, "_plan_litellm_start", return_value=([], "", ("a" * 64, "running"))),
-            patch.object(self.stack, "_stop_litellm_ingress") as legacy,
             patch.object(runtime_deps, "run_command") as run,
             redirect_stdout(self.output),
         ):
             app.LLMStack.start_litellm(self.stack, dry_run=True, recreate=True)
-        legacy.assert_not_called()
         run.assert_not_called()
         self.assertIn("Dry run only", self.output.getvalue())
         self.assertIn(
@@ -1897,7 +1906,6 @@ class TestMultiModel(unittest.TestCase):
     def test_litellm_reuse_timeout_does_not_start_another_container(self):
         with (
             patch.object(self.stack, "_plan_litellm_start", return_value=([], "", ("a" * 64, "running"))),
-            patch.object(self.stack, "_stop_litellm_ingress"),
             patch.object(self.stack, "_wait_for_litellm_socket", side_effect=RuntimeError("socket timeout")),
             patch.object(runtime_deps, "run_command") as run,
             redirect_stdout(self.output),
@@ -2163,12 +2171,6 @@ class TestMultiModel(unittest.TestCase):
         ] = "http://localhost:8101/v1"
         self.write_config()
         self.run_command("--group", "rag", "--start")
-        self.assertEqual(self.start.call_count, 2)
-
-    def test_backend_start_does_not_probe_tcp_ports(self):
-        with patch.object(runtime_deps, "port_in_use") as port_probe:
-            self.run_command("--group", "rag", "--start")
-        port_probe.assert_not_called()
         self.assertEqual(self.start.call_count, 2)
 
     def test_removed_deployment_overrides_are_not_cli_options(self):
@@ -2581,7 +2583,6 @@ class TestMultiModel(unittest.TestCase):
 
     def test_stop_waits_for_litellm_container_exit(self):
         with (
-            patch.object(self.stack, "_stop_litellm_ingress"),
             patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
             patch.object(runtime_deps, "run_command") as command,
             patch.object(app.time, "sleep") as sleep,
@@ -2625,7 +2626,6 @@ class TestMultiModel(unittest.TestCase):
 
     def test_stop_dry_run_does_not_wait_or_signal(self):
         with (
-            patch.object(self.stack, "_stop_litellm_ingress") as legacy,
             patch.object(self.stack, "_managed_litellm_container", return_value=("a" * 64, "running")),
             patch.object(
                 self.stack,
@@ -2640,7 +2640,6 @@ class TestMultiModel(unittest.TestCase):
             self.stack.stop_vllm("model_a", dry_run=True)
         wait.assert_not_called()
         command.assert_not_called()
-        legacy.assert_called_once_with(dry_run=True)
 
     def test_stop_all_verifies_each_configured_model(self):
         with (
@@ -2690,26 +2689,22 @@ class TestMultiModel(unittest.TestCase):
             (("--group", "proxy"), ["litellm"]),
         ]
         for selection, targets in selections:
-            for pids in ([], ["123"]):
-                with (
-                    self.subTest(selection=selection, pids=pids),
-                    patch.object(self.stack, "_find_litellm_pids", return_value=pids),
-                ):
-                    self.output.seek(0)
-                    self.output.truncate()
-                    self.run_command(*selection, "--start")
-                    commands = [
-                        line.strip()
-                        for line in self.output.getvalue().splitlines()
-                        if line.endswith(" --stream-log")
-                    ]
-                    self.assertEqual(
-                        commands,
-                        [
-                            f"{app.program_name()} {target} --stream-log"
-                            for target in targets
-                        ],
-                    )
+            with self.subTest(selection=selection):
+                self.output.seek(0)
+                self.output.truncate()
+                self.run_command(*selection, "--start")
+                commands = [
+                    line.strip()
+                    for line in self.output.getvalue().splitlines()
+                    if line.endswith(" --stream-log")
+                ]
+                self.assertEqual(
+                    commands,
+                    [
+                        f"{app.program_name()} {target} --stream-log"
+                        for target in targets
+                    ],
+                )
 
     def test_startup_display_groups_modes_without_reordering_launches(self):
         self.data["model_groups"]["stack"] = ["first", "litellm", "second", "first"]

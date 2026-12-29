@@ -10,7 +10,10 @@ import hls_stack_support as dependencies
 
 
 class _ArgumentParser(argparse.ArgumentParser):
+    """Report errors in the launcher's own style."""
+
     def error(self, message: str) -> NoReturn:
+        """Print a short error instead of the long usage text."""
         dependencies.print(f"ERROR: {self.prog}: {message}", file=sys.stderr)
         dependencies.print(f"For help, run {self.prog} --help", file=sys.stderr)
         self.exit(2)
@@ -88,12 +91,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--show-log-path",
         action="store_true",
-        help="Show log file paths (Docker + LiteLLM)",
+        help="Show log file paths",
     )
     parser.add_argument(
         "--clean-log",
         action="store_true",
-        help="Clean/truncate log files (Docker + LiteLLM)",
+        help="Clean/truncate log files",
     )
     parser.add_argument(
         "--follow",

@@ -19,7 +19,11 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from hls_terminal import terminal_print as print, terminal_style
+from hls_terminal import (
+    STYLE_SUCCESS_BOLD,
+    terminal_print as print,
+    terminal_style,
+)
 from hls_unix_sockets import secure_model_socket
 
 
@@ -76,6 +80,72 @@ def group_startup_jobs(jobs: list[StartupJob]) -> dict[str, list[StartupJob]]:
     return groups
 
 
+def _print_ready_banner(job: StartupJob, backend: BackendHandle) -> None:
+    """Announce that a backend is ready and where it can be reached."""
+    message = f"READY: {job.label}"
+    border = "=" * (len(message) + 4)
+    banner = f"{border}\n| {message} |\n{border}"
+    endpoint = (
+        f"Socket: {backend.socket_path}"
+        if backend.socket_path is not None
+        else f"Port: {job.port}"
+    )
+    print(
+        f"\n{terminal_style(banner, code=STYLE_SUCCESS_BOLD)}\n{endpoint}\n",
+        flush=True,
+    )
+
+
+def _wait_until_ready(
+    job: StartupJob, *, timeout: float, quiet: bool, format_line: Callable[[str], str]
+) -> None:
+    """Wait for a launched backend, showing its logs with secrets removed."""
+    if job.backend is None or (job.port is None and job.backend.socket_path is None):
+        raise StartupError(f"Missing readiness endpoint for {job.name}")
+    # A reused container is already running, so its older logs are not interesting.
+    since = (
+        datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+        if job.reused
+        else container_started_at(job.backend.container)
+    )
+
+    def sanitized_line(line: str) -> str:
+        for secret in job.secrets:
+            if secret:
+                line = line.replace(secret, "***REDACTED***")
+        return format_line(line)
+
+    StartupMonitor(sanitized_line).wait(
+        job.backend,
+        timeout=timeout,
+        show_logs=not quiet,
+        since=since,
+    )
+    _print_ready_banner(job, job.backend)
+
+
+def _summary_endpoint(job: StartupJob, result: str) -> str:
+    """Describe where a target can be reached or how it was checked."""
+    if job.backend is not None and job.backend.socket_path is not None:
+        return f"socket={job.backend.socket_path}"
+    if job.readiness_in_launch:
+        return "launch checks passed" if result == "started" else ""
+    return f"port={job.port}" if job.port is not None else "no readiness check"
+
+
+def _print_startup_summary(jobs: list[StartupJob], results: list[str]) -> None:
+    """Print the result of every job, grouped by category."""
+    print("\n=== Startup summary ===")
+    results_by_name = {job.name: result for job, result in zip(jobs, results)}
+    label_width = max(24, max((len(job.label) for job in jobs), default=0))
+    for category, members in group_startup_jobs(jobs).items():
+        print("\n" + terminal_style(category, accent=True))
+        for job in members:
+            result = results_by_name[job.name]
+            endpoint = _summary_endpoint(job, result)
+            print(f"{job.label:<{label_width}} {result:<16} {endpoint}")
+
+
 def run_startup(
     jobs: list[StartupJob],
     *,
@@ -87,7 +157,11 @@ def run_startup(
     diagnose: Callable[[StartupJob], None],
     show_connections: Callable[[], None] | None = None,
 ) -> int:
-    """Execute a validated sequence, retaining backends on failure or interruption."""
+    """Execute a validated sequence, retaining backends on failure or interruption.
+
+    Returns:
+        The process exit code: 0, 1 after a failure, or 130 after Ctrl+C.
+    """
     results = ["not loaded"] * len(jobs)
     exit_code = 0
     for index, job in enumerate(jobs):
@@ -100,49 +174,17 @@ def run_startup(
             if not job.monitor:
                 results[index] = "started"
                 continue
-            if job.backend is None or (
-                job.port is None and job.backend.socket_path is None
-            ):
-                raise StartupError(f"Missing readiness endpoint for {job.name}")
-            since = (
-                datetime.datetime.now(datetime.timezone.utc).isoformat(
-                    timespec="microseconds"
-                )
-                if job.reused
-                else container_started_at(job.backend.container)
-            )
-
-            def sanitized_line(line: str) -> str:
-                for secret in job.secrets:
-                    if secret:
-                        line = line.replace(secret, "***REDACTED***")
-                return format_line(line)
-
-            StartupMonitor(sanitized_line).wait(
-                job.backend,
-                timeout=timeout,
-                show_logs=not quiet,
-                since=since,
+            _wait_until_ready(
+                job, timeout=timeout, quiet=quiet, format_line=format_line
             )
             results[index] = "ready"
-            message = f"READY: {job.label}"
-            border = "=" * (len(message) + 4)
-            banner = f"{border}\n| {message} |\n{border}"
-            endpoint = (
-                f"Socket: {job.backend.socket_path}"
-                if job.backend.socket_path is not None
-                else f"Port: {job.port}"
-            )
-            print(
-                f"\n{terminal_style(banner, code='1;32')}\n{endpoint}\n",
-                flush=True,
-            )
         except KeyboardInterrupt:
             results[index] = "interrupted"
             print("\nStartup interrupted; started containers are left running.")
             exit_code = 130
             break
         except (RuntimeError, ValueError, OSError, SystemExit) as exc:
+            # launch() may call sys.exit(); the summary must still be printed.
             results[index] = "failed"
             print(f"ERROR: Startup failed for {job.name}: {exc}")
             try:
@@ -159,22 +201,7 @@ def run_startup(
                 print(f"WARNING: {job.label} has not been loaded.")
     if not dry_run and show_connections is not None:
         show_connections()
-    print("\n=== Startup summary ===")
-    results_by_name = {job.name: result for job, result in zip(jobs, results)}
-    label_width = max(24, max((len(job.label) for job in jobs), default=0))
-    for category, members in group_startup_jobs(jobs).items():
-        print("\n" + terminal_style(category, accent=True))
-        for job in members:
-            result = results_by_name[job.name]
-            if job.backend is not None and job.backend.socket_path is not None:
-                endpoint = f"socket={job.backend.socket_path}"
-            elif job.readiness_in_launch:
-                endpoint = "launch checks passed" if result == "started" else ""
-            else:
-                endpoint = (
-                    f"port={job.port}" if job.port is not None else "no readiness check"
-                )
-            print(f"{job.label:<{label_width}} {result:<16} {endpoint}")
+    _print_startup_summary(jobs, results)
     return exit_code
 
 
@@ -250,6 +277,120 @@ def unix_health_ready(path: str, timeout: float = 2.0) -> bool:
         connection.close()
 
 
+def _require_active_container(container: str) -> str:
+    """Return the container's status; raise StartupError if it has stopped."""
+    status, exit_code = container_state(container)
+    if status not in ("running", "created", "restarting"):
+        raise StartupError(f"{container} is {status} (exit code {exit_code})")
+    return status
+
+
+def _backend_is_ready(backend: BackendHandle, timeout: float) -> bool:
+    """Probe the backend's socket or HTTP health endpoint once."""
+    if backend.socket_path is not None:
+        return unix_health_ready(backend.socket_path, timeout)
+    if backend.health_url is not None:
+        return health_ready(backend.health_url, timeout)
+    raise StartupError("Missing backend health endpoint")
+
+
+class _LogPrinter:
+    """Turn raw ``docker logs --timestamps`` output into printed lines.
+
+    Output arrives in chunks that can end inside a line or even inside a UTF-8
+    character, so incomplete data is kept until the rest arrives.
+    """
+
+    def __init__(
+        self, format_line: Callable[[str], str], oldest_log_time: str | None
+    ) -> None:
+        self._format_line = format_line
+        self._oldest_log_time = (
+            datetime.datetime.fromisoformat(oldest_log_time)
+            if oldest_log_time is not None
+            else None
+        )
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._incomplete_line = ""
+
+    def add(self, chunk: bytes, *, final: bool = False) -> None:
+        """Print all lines completed by this chunk."""
+        self._incomplete_line += self._decoder.decode(chunk, final=final)
+        while "\n" in self._incomplete_line:
+            line, self._incomplete_line = self._incomplete_line.split("\n", 1)
+            self._print_line(line)
+
+    def finish(self) -> None:
+        """Print the last line if it did not end with a newline."""
+        self.add(b"", final=True)
+        if self._incomplete_line:
+            self._print_line(self._incomplete_line)
+            self._incomplete_line = ""
+
+    def _print_line(self, line: str) -> None:
+        """Print a line without Docker's timestamp, skipping earlier runs."""
+        timestamp, separator, message = line.partition(" ")
+        if separator:
+            try:
+                recorded_at = datetime.datetime.fromisoformat(timestamp)
+            except ValueError:
+                pass
+            else:
+                if recorded_at.tzinfo is not None:
+                    if (
+                        self._oldest_log_time is not None
+                        and recorded_at < self._oldest_log_time
+                    ):
+                        return
+                    line = message
+        builtins.print(self._format_line(line.rstrip("\r")), flush=True)
+
+
+def _start_log_follower(container: str, since: str | None) -> subprocess.Popen[bytes]:
+    """Start ``docker logs --follow``; the caller must stop the process."""
+    command = [
+        "docker",
+        "logs",
+        # _LogPrinter uses the timestamps to skip earlier runs, then removes them.
+        "--timestamps",
+        "--tail",
+        "200",
+        "--follow",
+    ]
+    if since is not None:
+        command.extend(["--since", since])
+    command.append(container)
+    return subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def _stop_log_follower(
+    follower: subprocess.Popen[bytes], log_printer: _LogPrinter
+) -> None:
+    """Stop the log follower and print the output that is still buffered."""
+    try:
+        if follower.poll() is None:
+            follower.terminate()
+        try:
+            follower.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            follower.kill()
+            follower.wait()
+        assert follower.stdout is not None
+        while True:
+            chunk = follower.stdout.read(65536)
+            if not chunk:
+                break
+            log_printer.add(chunk)
+        log_printer.finish()
+    finally:
+        if follower.stdout is not None:
+            follower.stdout.close()
+
+
 class StartupMonitor:
     """Follow one backend's logs until healthy, failed, interrupted, or timed out."""
 
@@ -264,123 +405,58 @@ class StartupMonitor:
         show_logs: bool,
         since: str | None = None,
     ) -> None:
-        """Wait for real readiness and always close/reap the log follower."""
+        """Wait for real readiness and always close/reap the log follower.
+
+        Raises:
+            StartupError: If the container stops, the logs end or time runs out.
+        """
         deadline = time.monotonic() + timeout
         follower: subprocess.Popen[bytes] | None = None
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        pending = ""
-        cutoff = datetime.datetime.fromisoformat(since) if since is not None else None
-
-        def _print_line(line: str) -> None:
-            timestamp, separator, message = line.partition(" ")
-            if separator:
-                try:
-                    recorded_at = datetime.datetime.fromisoformat(timestamp)
-                except ValueError:
-                    pass
-                else:
-                    if recorded_at.tzinfo is not None:
-                        if cutoff is not None and recorded_at < cutoff:
-                            return
-                        line = message
-            builtins.print(self.format_line(line.rstrip("\r")), flush=True)
-
-        def emit(chunk: bytes, *, final: bool = False) -> None:
-            nonlocal pending
-            pending += decoder.decode(chunk, final=final)
-            while "\n" in pending:
-                line, pending = pending.split("\n", 1)
-                _print_line(line)
-            if final and pending:
-                _print_line(pending)
-                pending = ""
+        log_printer = _LogPrinter(self.format_line, since)
 
         with selectors.DefaultSelector() as selector:
             try:
                 while True:
-                    status, exit_code = container_state(backend.container)
-                    if status not in ("running", "created", "restarting"):
-                        raise StartupError(
-                            f"{backend.container} is {status} (exit code {exit_code})"
-                        )
+                    status = _require_active_container(backend.container)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise StartupError(
                             f"Readiness timeout after {timeout:g}s; "
                             f"{backend.container} is still {status}"
                         )
-                    if status == "running":
-                        probe_timeout = min(2.0, remaining)
-                        if backend.socket_path is not None:
-                            ready = unix_health_ready(
-                                backend.socket_path, probe_timeout
-                            )
-                        elif backend.health_url is not None:
-                            ready = health_ready(backend.health_url, probe_timeout)
-                        else:
-                            raise StartupError("Missing backend health endpoint")
-                        if ready:
-                            break
+                    if status == "running" and _backend_is_ready(
+                        backend, min(2.0, remaining)
+                    ):
+                        break
                     if show_logs and follower is None:
-                        command = [
-                            "docker",
-                            "logs",
-                            "--timestamps",
-                            "--tail",
-                            "200",
-                            "--follow",
-                        ]
-                        if since is not None:
-                            command.extend(["--since", since])
-                        command.append(backend.container)
-                        follower = subprocess.Popen(
-                            command,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                        )
+                        follower = _start_log_follower(backend.container, since)
                         assert follower.stdout is not None
+                        # Our end of the log pipe: reading it while it is empty must
+                        # not delay the readiness checks. Set this only after
+                        # follower is assigned, so that finally can stop the process
+                        # if it fails.
                         os.set_blocking(follower.stdout.fileno(), False)
                         selector.register(follower.stdout, selectors.EVENT_READ)
+
+                    pause = min(0.5, max(0, deadline - time.monotonic()))
                     if follower is None:
-                        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
-                    else:
-                        for key, _ in selector.select(
-                            min(0.5, max(0, deadline - time.monotonic()))
-                        ):
-                            chunk = os.read(key.fd, 65536)
-                            if chunk:
-                                emit(chunk)
-                            else:
-                                selector.unregister(key.fileobj)
-                        if follower.poll() is not None:
-                            # Check container state first on the next iteration so an
-                            # exited backend is reported instead of just a closed pipe.
-                            status, exit_code = container_state(backend.container)
-                            if status not in ("running", "created", "restarting"):
-                                raise StartupError(
-                                    f"{backend.container} is {status} (exit code {exit_code})"
-                                )
-                            raise StartupError(
-                                f"Startup log follower ended unexpectedly "
-                                f"(exit code {follower.returncode})"
-                            )
+                        time.sleep(pause)
+                        continue
+                    # Wait for new log output, but not longer than the pause.
+                    for ready_stream, _ in selector.select(pause):
+                        chunk = os.read(ready_stream.fd, 65536)
+                        if chunk:
+                            log_printer.add(chunk)
+                        else:
+                            selector.unregister(ready_stream.fileobj)
+                    if follower.poll() is not None:
+                        # If the container has exited, report that instead of
+                        # only the closed log pipe.
+                        _require_active_container(backend.container)
+                        raise StartupError(
+                            f"Startup log follower ended unexpectedly "
+                            f"(exit code {follower.returncode})"
+                        )
             finally:
                 if follower is not None:
-                    try:
-                        if follower.poll() is None:
-                            follower.terminate()
-                        try:
-                            follower.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            follower.kill()
-                            follower.wait()
-                        assert follower.stdout is not None
-                        while True:
-                            chunk = follower.stdout.read(65536)
-                            if not chunk:
-                                break
-                            emit(chunk)
-                        emit(b"", final=True)
-                    finally:
-                        if follower.stdout is not None:
-                            follower.stdout.close()
+                    _stop_log_follower(follower, log_printer)

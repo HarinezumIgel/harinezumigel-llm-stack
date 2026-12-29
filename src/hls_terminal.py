@@ -5,6 +5,14 @@ import os
 import sys
 from typing import TextIO
 
+# ANSI style codes. Users can change the standard colors through _PALETTE.
+STYLE_ERROR = "31"
+STYLE_ERROR_BOLD = "1;31"
+STYLE_SUCCESS = "32"
+STYLE_SUCCESS_BOLD = "1;32"
+STYLE_WARNING = "33"
+STYLE_ACCENT = "36"
+STYLE_RISK = "0;91"
 WARNING_ORANGE = "38;5;208"
 ASSESS_RISKS = "Assess the risks"
 RISK_WARNING = f"*** {ASSESS_RISKS} ***"
@@ -56,6 +64,7 @@ def print_banner(title: str) -> None:
 
 
 def _configured_color(variable: str, default: str) -> str:
+    """Return the color code that the user selected with a variable."""
     value = os.environ.get(variable, default).strip().lower()
     if value not in _COLORS:
         raise ValueError(
@@ -79,7 +88,7 @@ def terminal_style(
         or os.environ.get("TERM", "").lower() in ("", "dumb")
     ):
         return text
-    style = code or ("36" if accent else "1")
+    style = code or (STYLE_ACCENT if accent else "1")
     base = style.removeprefix("1;")
     if base in _PALETTE:
         variable, default = _PALETTE[base]
@@ -92,7 +101,11 @@ def terminal_style(
 
 
 def style_status_line(line: str) -> str:
-    """Highlight launcher structure without recoloring arbitrary model logs."""
+    """Highlight launcher structure without recoloring arbitrary model logs.
+
+    The rules are checked from top to bottom and the first match wins, so their
+    order matters.
+    """
     if "\033[" in line:
         return line
     text = line.strip()
@@ -103,23 +116,28 @@ def style_status_line(line: str) -> str:
             "NVIDIA pre-run compatibility check",
         )
     ):
-        return terminal_style(line, code="32" if " passed" in text else "1;31")
+        return terminal_style(
+            line, code=STYLE_SUCCESS if " passed" in text else STYLE_ERROR_BOLD
+        )
     if text.startswith("Docker image:"):
-        return terminal_style(line, code="36")
+        return terminal_style(line, code=STYLE_ACCENT)
     if text.startswith(("ERROR:", "Follow logs:")):
-        return terminal_style(line, code="1;31" if text.startswith("ERROR:") else "36")
+        return terminal_style(
+            line,
+            code=STYLE_ERROR_BOLD if text.startswith("ERROR:") else STYLE_ACCENT,
+        )
     if text == "Affected models:" or text.startswith(
         ("New image creation date unavailable:", "LATEST  ")
     ):
-        return terminal_style(line, code="36")
+        return terminal_style(line, code=STYLE_ACCENT)
     if text.startswith(
         ("WARNING:", "Warning:", "Startup interrupted", "Startup stopped")
     ):
-        return terminal_style(line, code="33")
+        return terminal_style(line, code=STYLE_WARNING)
     if text.startswith(("READY:", "SUCCESS:", "✓", "Stopped:", "Status:   ✓")):
-        return terminal_style(line, code="32")
+        return terminal_style(line, code=STYLE_SUCCESS)
     if text.startswith(("✗", "Status:   ✗")):
-        return terminal_style(line, code="1;31")
+        return terminal_style(line, code=STYLE_ERROR_BOLD)
     if text.startswith("===") or text.endswith(":"):
         return terminal_style(line)
     if " - Unified LiteLLM" in text or " — Unified LiteLLM" in text:
@@ -173,7 +191,7 @@ def terminal_print(
     if file is None or file is sys.stdout:
         text = "\n".join(style_status_line(line) for line in text.split("\n"))
     elif file is sys.stderr and text.lstrip().startswith(("ERROR:", "FAIL ")):
-        text = terminal_style(text, code="1;31", file=file)
+        text = terminal_style(text, code=STYLE_ERROR_BOLD, file=file)
     if end == "\n" and file is None and not flush:
         builtins.print(text)
     else:

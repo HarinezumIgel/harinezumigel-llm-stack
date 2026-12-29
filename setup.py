@@ -26,10 +26,18 @@ if TYPE_CHECKING:
     from yaml.nodes import MappingNode, ScalarNode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
-from hls_terminal import RISK_WARNING, terminal_print as print, terminal_style
+from hls_terminal import (
+    RISK_WARNING,
+    STYLE_ACCENT,
+    STYLE_RISK,
+    STYLE_SUCCESS,
+    STYLE_WARNING,
+    terminal_print as print,
+    terminal_style,
+)
 from hls_backup import write_config_backup
 from hls_model_validation import required_setting_warning
-from hls_env import parse_env_assignment, read_env_file
+from hls_env import expand_env_references, parse_env_assignment, read_env_file
 from hls_caddy_tls import CaddyTLS
 from hls_unix_sockets import validate_socket_root
 from hls_install_format import (
@@ -68,7 +76,6 @@ RUNTIME_MODULES = (
     "hls_model_validation.py",
     "hls_image_checks.py",
     "hls_preflight.py",
-    "hls_proxy_ingress.py",
     "hls_safe_logs.py",
     "hls_selection.py",
     "hls_startup.py",
@@ -80,16 +87,22 @@ RUNTIME_MODULES = (
 )
 
 
+# Kept in place when an existing installation is replaced.
+RETAINED_ENTRIES = ("logs", "install_logs", "old_configs", "sockets", "Caddy")
+
+
 class InstallError(RuntimeError):
     """Installation cannot continue safely."""
 
 
 def _validate_install_root(path: Path) -> None:
+    """Require a safe path that is short enough for Unix sockets."""
     validate_install_dir(path)
     validate_socket_root(path.resolve() / "sockets")
 
 
 def _configured_install_root(repository: Path) -> Path:
+    """Read the default installation root from env.example."""
     example = repository / "config" / "env.example"
     if not example.is_file():
         raise InstallError(
@@ -101,6 +114,7 @@ def _configured_install_root(repository: Path) -> Path:
 
 
 def _is_current_installation(install_dir: Path) -> bool:
+    """Return whether the directory has the current format marker."""
     marker = install_dir / INSTALL_FORMAT_FILE
     if marker.is_symlink():
         raise InstallError(
@@ -112,7 +126,40 @@ def _is_current_installation(install_dir: Path) -> bool:
         return False
 
 
+def _replace_file(path: Path, text: str) -> None:
+    """Write a private (0600) file atomically.
+
+    The temporary file is in the same directory, so os.replace() is one rename
+    and readers see either the old or the new file, never a partial one.
+    """
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as output:
+            temporary = output.name
+            output.write(text)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _terminal_stream(stream: TextIO) -> TextIO:
+    """Return the real terminal behind a stream that is copied to the log."""
+    return stream.terminal if isinstance(stream, _Tee) else stream
+
+
+def _require_nonempty_config(path: Path) -> None:
+    """Raise InstallError if a configuration file is missing or empty."""
+    if not path.is_file() or path.stat().st_size == 0:
+        raise InstallError(f"Configuration is missing or empty: {path}")
+
+
 class _Tee:
+    """Write output to the terminal and to the install log."""
+
     def __init__(self, terminal: TextIO, log: IO[str]) -> None:
         self.terminal = terminal
         self.log = log
@@ -132,19 +179,15 @@ class _Tee:
 
 
 def _confirm(question: str, log: IO[str] | None = None) -> bool:
-    while True:
-        answer = input(terminal_style(f"{question} [y/N]: ", code="36")).strip().lower()
-        if log is not None:
-            log.write(f"[answer: {answer!r}]\n")
-            log.flush()
-        if answer in ("", "n", "no"):
-            return False
-        if answer in ("y", "yes"):
-            return True
-        print("Enter yes or no.")
+    """Ask a yes/no question that defaults to no, optionally logging the answer."""
+    return _ask_yes_no(question, default=False, log=log)
 
 
 def _run(command: list[str], *, capture: bool = False) -> str:
+    """Run a command and return its output if ``capture`` is set.
+
+    Otherwise the output is printed line by line, so it also reaches the log.
+    """
     if capture:
         return subprocess.run(
             command, check=True, text=True, capture_output=True
@@ -162,6 +205,7 @@ def _run(command: list[str], *, capture: bool = False) -> str:
 
 
 def _platform_hint() -> None:
+    """Explain what to check if the PyYAML download fails."""
     print(
         "Platform compatibility: reviewed artifacts support Linux glibc/musl "
         "on arm64 and amd64. Check Python, libc, architecture, Docker and "
@@ -171,11 +215,14 @@ def _platform_hint() -> None:
 
 
 def _mounted_paths() -> set[Path]:
+    """Return all current mount points."""
     mounts: set[Path] = set()
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
         fields = line.split()
         if len(fields) < 5:
             raise InstallError("Cannot safely parse mount information.")
+        # The fifth field is the mount point. Spaces and other special characters
+        # are written as octal numbers, for example \040.
         name = re.sub(
             r"\\([0-7]{3})",
             lambda match: chr(int(match.group(1), 8)),
@@ -186,6 +233,8 @@ def _mounted_paths() -> set[Path]:
 
 
 class Installer:
+    """Install the launcher; run() calls the other steps in order."""
+
     def __init__(
         self, repository: Path, install_dir: Path, home: Path, log: IO[str]
     ) -> None:
@@ -198,9 +247,11 @@ class Installer:
         self.caddy_ca_setting: str | None = None
 
     def ask(self, question: str) -> bool:
+        """Ask a yes/no question and log the answer."""
         return _confirm(question, self.log)
 
     def validate_sources(self) -> None:
+        """Check that the checkout is complete before changing anything."""
         paths = [self.repository / "src" / name for name in RUNTIME_MODULES]
         paths += [
             self.repository / "config" / name
@@ -217,6 +268,7 @@ class Installer:
             raise InstallError("Missing setup.py; use a complete checkout.")
 
     def check_prerequisites(self) -> None:
+        """Require Python, Docker and, unless declined, an NVIDIA GPU."""
         if sys.version_info < (3, 10):
             raise InstallError("Python 3.10 or higher is required.")
         if not shutil.which("docker"):
@@ -248,6 +300,7 @@ class Installer:
             raise InstallError("Aborted; install NVIDIA drivers and nvidia-smi.")
 
     def create_install_dir(self) -> None:
+        """Create the directory with sudo, or clean an existing one."""
         _validate_install_root(self.install_dir)
         if self.install_dir.is_dir():
             self.remove_existing_installation()
@@ -265,8 +318,26 @@ class Installer:
             )
 
     def remove_existing_installation(self) -> None:
+        """Back up the configuration and delete the old installation.
+
+        Safety: nothing is changed before the path checks, the typed confirmation
+        and the mount check have passed. Do not reorder these steps.
+        """
         root = self.install_dir
         validate_install_dir(root)
+        self._require_safe_reinstall_target(root)
+        self._confirm_reinstall(root)
+        self._remember_caddy_ca_setting()
+        entries = self._entries_to_delete(root)
+        self._backup_existing_configs(root)
+        self._delete_entries(root, entries)
+        print(
+            f"Removed old installation contents; retained logs, sockets, Caddy state "
+            f"and config backups in {root}."
+        )
+
+    def _require_safe_reinstall_target(self, root: Path) -> None:
+        """Refuse system directories, symlinks and mounted directories."""
         if (
             not root.is_absolute()
             or root.is_symlink()
@@ -296,6 +367,10 @@ class Installer:
         for path in (state_dir, state_dir / "data"):
             if path.is_symlink() or (path.exists() and not path.is_dir()):
                 raise InstallError(f"Refusing unsafe Caddy state directory: {path}")
+
+    @staticmethod
+    def _confirm_reinstall(root: Path) -> None:
+        """Explain what will be deleted and require the typed word DELETE."""
         print(
             _warn(
                 f"Reinstalling replaces the contents of {root} with a fresh installation.\n"
@@ -310,11 +385,14 @@ class Installer:
         confirmation = input(
             terminal_style(
                 f"Type DELETE to back up configuration and reinstall {root}: ",
-                code="33",
+                code=STYLE_WARNING,
             )
         ).strip()
         if confirmation != "DELETE":
             raise InstallError("Aborted; existing installation remains unchanged.")
+
+    def _remember_caddy_ca_setting(self) -> None:
+        """Keep CADDY_CA_DIR, so the new installation finds the existing CA."""
         env_file = self.config / "env"
         if env_file.is_file():
             loaded: dict[str, str] = {}
@@ -325,25 +403,24 @@ class Installer:
                 name, value = assignment
                 if name == "CADDY_CA_DIR" and name in loaded:
                     raise InstallError("Duplicate CADDY_CA_DIR assignments in env.")
-                variables = {**os.environ, **loaded}
-                value = re.sub(
-                    r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-                    lambda match: variables.get(match.group(1) or match.group(2), ""),
-                    value,
-                )
-                loaded[name] = value
+                loaded[name] = expand_env_references(value, {**os.environ, **loaded})
             self.caddy_ca_setting = loaded.get("CADDY_CA_DIR")
-        entries = [
-            path
-            for path in root.iterdir()
-            if path.name not in ("logs", "install_logs", "old_configs", "sockets", "Caddy")
-        ]
 
+    @staticmethod
+    def _entries_to_delete(root: Path) -> list[Path]:
+        """Return everything except retained data; refuse to delete mounts."""
+        entries = [
+            path for path in root.iterdir() if path.name not in RETAINED_ENTRIES
+        ]
         for mount in _mounted_paths():
             if mount == root or any(
                 mount == path or path in mount.parents for path in entries
             ):
                 raise InstallError(f"Refusing to delete mounted path: {mount}")
+        return entries
+
+    def _backup_existing_configs(self, root: Path) -> None:
+        """Back up the current and all legacy configuration files."""
         for source in (
             self.config / "env",
             self.config / "config.yaml",
@@ -354,6 +431,10 @@ class Installer:
         ):
             if source.is_file():
                 self.backup_config(source)
+
+    @staticmethod
+    def _delete_entries(root: Path, entries: list[Path]) -> None:
+        """Delete the entries; for a symlink only the link itself is removed."""
         for path in entries:
             if path.is_symlink() or not path.is_dir():
                 path.unlink()
@@ -361,12 +442,12 @@ class Installer:
                 if path.resolve(strict=True).parent != root:
                     raise InstallError(f"Refusing to delete unsafe path: {path}")
                 shutil.rmtree(path)
-        print(
-            f"Removed old installation contents; retained logs, sockets, Caddy state "
-            f"and config backups in {root}."
-        )
 
     def install_launcher_pyyaml(self) -> None:
+        """Install PyYAML, if missing, with apt or dnf, or else with pip.
+
+        pip installs only the reviewed version, verified by its hash.
+        """
         try:
             _run([sys.executable, "-c", "import yaml"], capture=True)
             print("PyYAML is available for the launcher.")
@@ -411,6 +492,7 @@ class Installer:
             raise InstallError("PyYAML is still unavailable to the launcher.") from exc
 
     def backup_config(self, source: Path) -> Path:
+        """Back up a file once per run and return the backup's path."""
         if source in self.backups:
             return self.backups[source]
         backup_dir = self.install_dir / "old_configs"
@@ -420,6 +502,7 @@ class Installer:
         return path
 
     def configure_files(self) -> None:
+        """Create or, if confirmed, replace env and config.yaml."""
         self.config.mkdir(parents=True, exist_ok=True)
         for legacy in (
             self.config / ".env",
@@ -454,6 +537,7 @@ class Installer:
                 print(f"Keeping {destination}")
 
     def install_launcher(self) -> None:
+        """Copy the modules and link both commands into ~/.local/bin."""
         target_dir = self.install_dir / "src"
         target_dir.mkdir(parents=True, exist_ok=True)
         for name in RUNTIME_MODULES:
@@ -490,44 +574,35 @@ class Installer:
             print("WARNING: Add $HOME/.local/bin to your PATH.")
 
     def update_install_root(self) -> None:
+        """Set INSTALL_ROOT in config/env to the selected directory."""
         env = self.config / "env"
         text = env.read_text(encoding="utf-8")
-        values = {
-            "INSTALL_ROOT": str(self.install_dir),
-        }
+        assignment = f"INSTALL_ROOT={shlex.quote(str(self.install_dir))}\n"
         lines = text.splitlines(keepends=True)
-        for key, value in values.items():
-            replacement = f"{key}={shlex.quote(value)}\n"
-            matches = [
-                i
-                for i, line in enumerate(lines)
-                if re.match(rf"^\s*(?:export\s+)?{re.escape(key)}=", line)
-            ]
-            if len(matches) > 1:
-                raise InstallError(f"Duplicate {key} assignments in {env}.")
-            if matches:
-                lines[matches[0]] = replacement
-            else:
-                if lines and not lines[-1].endswith("\n"):
-                    lines[-1] += "\n"
-                lines.append(replacement)
+        matches = [
+            index
+            for index, line in enumerate(lines)
+            if re.match(r"^\s*(?:export\s+)?INSTALL_ROOT=", line)
+        ]
+        if len(matches) > 1:
+            raise InstallError(f"Duplicate INSTALL_ROOT assignments in {env}.")
+        if matches:
+            lines[matches[0]] = assignment
+        else:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines.append(assignment)
         updated = "".join(lines)
         if updated != text:
             self.backup_config(env)
-            temporary: str | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=env.parent, delete=False
-                ) as output:
-                    temporary = output.name
-                    output.write(updated)
-                os.replace(temporary, env)
-            finally:
-                if temporary is not None and os.path.exists(temporary):
-                    os.unlink(temporary)
+            _replace_file(env, updated)
         print(f"Updated installation root in {env}")
 
     def run_wizard(self) -> None:
+        """Run the configuration wizard in a separate process.
+
+        Its output goes directly to the terminal, so no secrets reach the log.
+        """
         print("Running interactive deployment setup; its prompts are not logged.")
         self.log.write(
             "[setup prompts and answers are not included in the install log]\n"
@@ -541,30 +616,20 @@ class Installer:
                 "--install-root",
                 str(self.install_dir),
             ],
-            stdout=sys.stdout.terminal if isinstance(sys.stdout, _Tee) else sys.stdout,
-            stderr=sys.stderr.terminal if isinstance(sys.stderr, _Tee) else sys.stderr,
+            stdout=_terminal_stream(sys.stdout),
+            stderr=_terminal_stream(sys.stderr),
             check=True,
         )
         for name in ("env", "config.yaml"):
-            path = self.config / name
-            if not path.is_file() or path.stat().st_size == 0:
-                raise InstallError(f"Configuration is missing or empty: {path}")
+            _require_nonempty_config(self.config / name)
 
     def write_install_format(self) -> None:
+        """Mark the installation as complete for this format version."""
         marker = self.install_dir / INSTALL_FORMAT_FILE
-        temporary: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="ascii", dir=self.install_dir, delete=False
-            ) as output:
-                temporary = output.name
-                output.write(f"{INSTALL_FORMAT_VERSION}\n")
-            os.replace(temporary, marker)
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                os.unlink(temporary)
+        _replace_file(marker, f"{INSTALL_FORMAT_VERSION}\n")
 
     def report(self) -> None:
+        """Print the next steps and all backups."""
         print("Setup complete. Download models, pull a compatible vLLM image,")
         print("review the configuration, then run harinezumigel-llm-stack --list.")
         print("Previous configuration backups:")
@@ -574,20 +639,21 @@ class Installer:
             print(f"  {backup}")
 
     def offer_config_views(self) -> None:
+        """Offer to open both configuration files in an editor."""
         print(
             "Configuration files may contain secrets; editor sessions are not logged."
         )
         for name in ("env", "config.yaml"):
             path = self.config / name
             if _confirm(f"Open {path} for viewing/editing?"):
-                if not path.is_file() or path.stat().st_size == 0:
-                    raise InstallError(f"Configuration is missing or empty: {path}")
+                _require_nonempty_config(path)
                 editor = shlex.split(os.environ.get("EDITOR", "nano"))
                 if not editor:
                     raise InstallError("EDITOR must name an executable.")
                 subprocess.run([*editor, str(path)], check=True)
 
     def prepare_caddy_ca_directory(self) -> None:
+        """Create the CA directory selected in config/env."""
         env_file = self.config / "env"
         if not env_file.is_file():
             raise InstallError(f"Configuration is missing: {env_file}")
@@ -596,6 +662,7 @@ class Installer:
             self.backups.setdefault(env_file, backup)
 
     def run(self) -> None:
+        """Run all installation steps; each may raise InstallError."""
         _validate_install_root(self.install_dir)
         print(_heading("Checking prerequisites"))
         self.validate_sources()
@@ -617,6 +684,10 @@ class Installer:
 
 @contextmanager
 def install_log(repository: Path, install_dir: Path) -> Iterator[IO[str]]:
+    """Copy all output of the installation to a private log file.
+
+    The log is also copied to the installation directory, even after a failure.
+    """
     directory = repository / "install_logs"
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -665,6 +736,7 @@ def install_log(repository: Path, install_dir: Path) -> Iterator[IO[str]]:
 
 
 def _install_main() -> int:
+    """Ask for the directory, install, and return the exit status."""
     if os.geteuid() == 0:
         print(
             "ERROR: Do not run as root; the installer uses sudo when needed.",
@@ -700,9 +772,9 @@ def _install_main() -> int:
         with install_log(REPOSITORY, install_dir) as log:
             installer = Installer(REPOSITORY, install_dir, Path.home(), log)
             installer.run()
-            terminal_out = sys.stdout.terminal if isinstance(sys.stdout, _Tee) else sys.stdout
-            terminal_err = sys.stderr.terminal if isinstance(sys.stderr, _Tee) else sys.stderr
-            with redirect_stdout(terminal_out), redirect_stderr(terminal_err):
+            with redirect_stdout(_terminal_stream(sys.stdout)), redirect_stderr(
+                _terminal_stream(sys.stderr)
+            ):
                 installer.offer_config_views()
             installer.prepare_caddy_ca_directory()
             installer.report()
@@ -725,6 +797,13 @@ def _install_main() -> int:
 
 
 EXAMPLE_BIND_HOST = "192.168.100.50"
+# Caddy must be recreated if one of these settings changes.
+INGRESS_KEYS = (
+    "CADDY_BIND_HOST",
+    "CADDY_HTTP_PORT",
+    "CADDY_HTTPS_PORT",
+    "CADDY_INGRESS_MODE",
+)
 PLACEHOLDER_KEYS = ("", "sk-change-me")
 ENV_KEYS = (
     "MODEL_ROOT",
@@ -745,6 +824,11 @@ ENV_KEYS = (
 
 
 def _read_environment(text: str, *, keys: tuple[str, ...] = ENV_KEYS) -> dict[str, str]:
+    """Read the given settings from env text, expanding references.
+
+    This is stricter than hls_env: unclear or duplicate values raise ValueError,
+    because the wizard is going to rewrite them.
+    """
     values: dict[str, str] = {}
     for line in text.splitlines():
         match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
@@ -757,14 +841,7 @@ def _read_environment(text: str, *, keys: tuple[str, ...] = ENV_KEYS) -> dict[st
         if len(parts) > 1:
             raise ValueError(f"Cannot safely read {key} in env; edit it manually.")
         value = parts[0] if parts else ""
-        values[key] = re.sub(
-            r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-            lambda reference: values.get(
-                reference[1] or reference[2],
-                os.environ.get(reference[1] or reference[2], ""),
-            ),
-            value,
-        )
+        values[key] = expand_env_references(value, {**os.environ, **values})
     missing = [key for key in keys if key not in values]
     if missing:
         raise ValueError(f"Missing env settings: {', '.join(missing)}.")
@@ -772,6 +849,10 @@ def _read_environment(text: str, *, keys: tuple[str, ...] = ENV_KEYS) -> dict[st
 
 
 def _docker_image_presence(image: str) -> tuple[bool | None, str | None]:
+    """Return whether an image exists locally.
+
+    The first value is None if that is unknown; the second one then says why.
+    """
     command = ["docker", "image", "inspect", "--format={{.Id}}", image]
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -790,6 +871,7 @@ def _docker_image_presence(image: str) -> tuple[bool | None, str | None]:
 
 
 def _configured_model_docker_images(text: str) -> dict[str, list[tuple[str, str]]]:
+    """Return model-specific images with their (model, directory) users."""
     import yaml
 
     raw: object = yaml.safe_load(text)
@@ -832,7 +914,8 @@ def _configured_model_docker_images(text: str) -> dict[str, list[tuple[str, str]
 def _report_docker_image(
     image: str, configured_for: list[tuple[str, Path | None]]
 ) -> None:
-    violet = "38;5;141"
+    """Print whether an image exists and how to download it."""
+    hint_color = "38;5;141"
     presence, detail = _docker_image_presence(image)
     context = "; ".join(label for label, _ in configured_for)
     target_directories = [target for _, target in configured_for if target is not None]
@@ -853,18 +936,22 @@ def _report_docker_image(
             print(
                 terminal_style(
                     f"Target directory for {label}: {target}",
-                    code=violet,
+                    code=hint_color,
                 )
             )
     if presence is False:
         pull = shlex.join(["docker", "pull", image])
-        print(terminal_style(f"Download command: {pull}{target_comment}", code=violet))
+        print(
+            terminal_style(
+                f"Download command: {pull}{target_comment}", code=hint_color
+            )
+        )
     elif presence is None:
         pull = shlex.join(["docker", "pull", image])
         print(
             terminal_style(
                 f"If missing, download with: {pull}{target_comment}",
-                code=violet,
+                code=hint_color,
             )
         )
 
@@ -875,6 +962,7 @@ def _report_configured_docker_images(
     model_images: dict[str, list[tuple[str, str]]],
     model_root: Path,
 ) -> None:
+    """Report the shared and all model-specific images once each."""
     images: dict[str, list[tuple[str, Path | None]]] = {}
     images.setdefault(suggested_image, []).append(("suggested shared image", None))
     images.setdefault(shared_image, []).append(("selected VLLM_DOCKER_IMAGE", None))
@@ -892,6 +980,7 @@ def _report_configured_docker_images(
 
 
 def _update_environment(text: str, values: dict[str, str]) -> str:
+    """Replace existing assignments, keeping all other lines unchanged."""
     lines = text.splitlines(keepends=True)
     for index, line in enumerate(lines):
         match = re.match(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)=", line)
@@ -906,6 +995,7 @@ def _update_environment(text: str, values: dict[str, str]) -> str:
 
 
 def _node_value(mapping: MappingNode, name: str) -> Any:
+    """Return the YAML node of a key, or None; reject duplicate keys."""
     from yaml.nodes import ScalarNode
 
     matches = [
@@ -919,6 +1009,7 @@ def _node_value(mapping: MappingNode, name: str) -> Any:
 
 
 def _model_info_node(text: str, model_name: str) -> MappingNode:
+    """Return the model_info node, which knows its position in the text."""
     import yaml
     from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
@@ -1019,17 +1110,18 @@ def _required_model_settings(text: str) -> list[dict[str, Any]]:
 def _ask_value(
     label: str, default: str, valid: Callable[[str], bool], *, highlight: str = ""
 ) -> str:
+    """Ask until the answer is valid; an empty answer selects the default."""
     suffix = f" [{default}]" if default else ""
     prompt = f"{label}{suffix}: "
     if highlight:
         before, _, after = prompt.partition(highlight)
         prompt = (
-            terminal_style(before, code="36")
-            + terminal_style(highlight, code="33")
-            + terminal_style(after, code="36")
+            terminal_style(before, code=STYLE_ACCENT)
+            + terminal_style(highlight, code=STYLE_WARNING)
+            + terminal_style(after, code=STYLE_ACCENT)
         )
     else:
-        prompt = terminal_style(prompt, code="36")
+        prompt = terminal_style(prompt, code=STYLE_ACCENT)
     while True:
         answer = input(prompt).strip() or default
         if (
@@ -1045,6 +1137,11 @@ def _ask_value(
 def _update_model_setting(
     text: str, model_name: str, setting: str, enabled: bool
 ) -> str:
+    """Set one boolean in config.yaml and return the new text.
+
+    The text is edited directly, because writing parsed YAML would drop comments
+    and formatting. The result is parsed again to prove that nothing else changed.
+    """
     import yaml
     from yaml.nodes import MappingNode
 
@@ -1080,10 +1177,15 @@ def _update_model_setting(
     return updated
 
 
-def _ask_yes_no(label: str, *, default: bool) -> bool:
+def _ask_yes_no(label: str, *, default: bool, log: IO[str] | None = None) -> bool:
+    """Ask until the answer is yes, no or empty; empty means the default."""
     suffix = "[Y/n]" if default else "[y/N]"
+    prompt = terminal_style(f"{label} {suffix}: ", code=STYLE_ACCENT)
     while True:
-        answer = input(terminal_style(f"{label} {suffix}: ", code="36")).strip().lower()
+        answer = input(prompt).strip().lower()
+        if log is not None:
+            log.write(f"[answer: {answer!r}]\n")
+            log.flush()
         if not answer:
             return default
         if answer in ("y", "yes"):
@@ -1094,14 +1196,17 @@ def _ask_yes_no(label: str, *, default: bool) -> bool:
 
 
 def _heading(text: str) -> str:
-    return terminal_style(text, code="36")
+    """Highlight a section title."""
+    return terminal_style(text, code=STYLE_ACCENT)
 
 
 def _warn(text: str) -> str:
-    return terminal_style(text, code="33")
+    """Highlight a warning."""
+    return terminal_style(text, code=STYLE_WARNING)
 
 
 def _print_socket_migration_notice() -> None:
+    """Remind the user of the firewall and of rejected model options."""
     print(
         _warn(
             "WARNING: Caddy uses host networking; restrict access with host firewall rules. "
@@ -1113,7 +1218,15 @@ def _print_socket_migration_notice() -> None:
     )
 
 
+# Control characters that a terminal sends in cbreak mode.
+CTRL_D = "\x04"
+CTRL_U = "\x15"
+ESCAPE = "\x1b"
+BACKSPACE_KEYS = ("\b", "\x7f")
+
+
 def _masked_secret(prompt: str) -> str:
+    """Read a secret from the terminal, showing * for each character."""
     try:
         terminal = open("/dev/tty", "r", encoding="utf-8")
     except OSError:
@@ -1130,8 +1243,10 @@ def _masked_secret(prompt: str) -> str:
             output.flush()
             while True:
                 char = terminal.read(1)
-                if not char or char == "\x04":
+                if not char or char == CTRL_D:
                     raise EOFError
+                # Skip sequences such as ESC [ D, which arrow keys send. They end
+                # with a character between @ and ~.
                 if escape:
                     escape += char
                     if len(escape) == 2 and char not in "[O":
@@ -1139,15 +1254,15 @@ def _masked_secret(prompt: str) -> str:
                     elif len(escape) > 2 and "@" <= char <= "~":
                         escape = ""
                     continue
-                if char == "\x1b":
+                if char == ESCAPE:
                     escape = char
                 elif char in ("\n", "\r"):
                     return "".join(chars)
-                elif char in ("\b", "\x7f"):
+                elif char in BACKSPACE_KEYS:
                     if chars:
                         chars.pop()
                         output.write("\b \b")
-                elif char == "\x15":
+                elif char == CTRL_U:
                     output.write("\b \b" * len(chars))
                     chars.clear()
                 elif char.isprintable():
@@ -1155,16 +1270,18 @@ def _masked_secret(prompt: str) -> str:
                     output.write("*")
                 output.flush()
         finally:
+            # Always restore the terminal, or it would stay without echo.
             termios.tcsetattr(fd, termios.TCSADRAIN, settings)
             output.write("\n")
             output.flush()
 
 
 def _ask_secret(key: str) -> str:
+    """Ask for a key until it is empty or neither a placeholder nor malformed."""
     while True:
         answer = _masked_secret(
             terminal_style(
-                f"Enter your {key} (masked; Enter leaves it blank): ", code="36"
+                f"Enter your {key} (masked; Enter leaves it blank): ", code=STYLE_ACCENT
             )
         ).strip()
         if not answer:
@@ -1175,26 +1292,21 @@ def _ask_secret(key: str) -> str:
 
 
 def _backup_and_write(path: Path, text: str, backup_dir: Path) -> Path:
+    """Back up a file, replace it atomically and return the backup's path."""
     backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup_path = write_config_backup(path, path.read_bytes(), backup_dir)
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as output:
-            temporary = output.name
-            output.write(text)
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None and os.path.exists(temporary):
-            os.unlink(temporary)
+    _replace_file(path, text)
     return backup_path
 
 
 def _prepare_configured_caddy_ca(
     install_dir: Path, env_path: Path, ask_sudo: Callable[[str], bool]
 ) -> Path | None:
+    """Create or validate the CA directory, asking for it if necessary.
+
+    Returns:
+        The backup of config/env if CADDY_CA_DIR was changed there.
+    """
     env_text = env_path.read_text(encoding="utf-8")
     assignments = [
         assignment for line in env_text.splitlines()
@@ -1258,6 +1370,7 @@ def _prepare_configured_caddy_ca(
 
 
 def _valid_model_root(value: str) -> bool:
+    """Return whether the path can be used as a Docker volume source."""
     path = Path(value)
     if not path.is_absolute() or ":" in value or any(c in value for c in "\n\r\0"):
         return False
@@ -1268,6 +1381,7 @@ def _valid_model_root(value: str) -> bool:
 
 
 def _valid_ip_address(value: str) -> bool:
+    """Return whether value is an IPv4 address or an unscoped IPv6 address."""
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
@@ -1276,6 +1390,7 @@ def _valid_ip_address(value: str) -> bool:
 
 
 def _valid_ingress_port(value: str) -> bool:
+    """Return whether a non-root process may listen on the port."""
     if not value.isascii() or not value.isdigit():
         return False
     try:
@@ -1285,6 +1400,7 @@ def _valid_ingress_port(value: str) -> bool:
 
 
 def _print_ingress_urls(values: dict[str, str]) -> None:
+    """Print both client URLs and whether each listener is enabled."""
     address = ipaddress.ip_address(values["CADDY_BIND_HOST"])
     host = "<host-ip>" if address.is_unspecified else (
         f"[{address}]" if address.version == 6 else str(address)
@@ -1356,13 +1472,17 @@ def run_setup(install_dir: Path) -> None:
 
 
 def _configure(install_dir: Path, log: IO[str]) -> None:
+    """Ask for all settings, then write the changed configuration files.
+
+    Nothing is written before the last question has been answered.
+    """
     env_path = install_dir / "config" / "env"
     yaml_path = install_dir / "config" / "config.yaml"
     env_text = env_path.read_text(encoding="utf-8")
     yaml_text = yaml_path.read_text(encoding="utf-8")
-    current = _read_environment(env_text)
+    existing_values = _read_environment(env_text)
     requirements = _required_model_settings(yaml_text)
-    values = current.copy()
+    new_values = existing_values.copy()
     print(_heading("Every value below can be overridden."))
     print(
         "Press Enter to accept a suggested value shown in brackets, or type "
@@ -1372,11 +1492,54 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
     )
     print()
     print("The model volume must mount the model root at /models in the container.")
-    values["MODEL_ROOT"] = _ask_value(
+    new_values["MODEL_ROOT"] = _ask_value(
         "Model root directory",
-        current["MODEL_ROOT"],
+        existing_values["MODEL_ROOT"],
         _valid_model_root,
     )
+    _ask_ingress_settings(new_values, existing_values)
+    _ask_image_and_volumes(new_values, existing_values, yaml_text)
+    print()
+    print(_heading("API keys"))
+    print(
+        "LITELLM_MASTER_KEY authenticates callers (clients) to LiteLLM; "
+        "LOCAL_VLLM_API_KEY authenticates LiteLLM to the vLLM backends."
+    )
+    for key in ("LITELLM_MASTER_KEY", "LOCAL_VLLM_API_KEY"):
+        _ask_api_key(key, new_values, existing_values[key], env_path)
+    updated_yaml = _ask_model_requirements(yaml_text, requirements)
+
+    changed = {
+        key: value for key, value in new_values.items() if value != existing_values[key]
+    }
+    updated_env = _update_environment(env_text, changed)
+    for path, old, updated in (
+        (env_path, env_text, updated_env),
+        (yaml_path, yaml_text, updated_yaml),
+    ):
+        if updated != old:
+            backup = _backup_and_write(path, updated, install_dir / "old_configs")
+            log.write(f"Updated {path.name}; previous configuration backed up.\n")
+            log.flush()
+            print(f"Updated {path}; backup: {backup}")
+    if "LOCAL_VLLM_API_KEY" in changed or updated_yaml != yaml_text:
+        print("Recreate affected existing vLLM containers to apply the changes.")
+    if any(key in changed for key in INGRESS_KEYS):
+        print(
+            "Recreate Caddy to apply ingress changes: "
+            "harinezumigel-llm-stack caddy --start --recreate"
+        )
+    print(_heading("Review before starting:"))
+    print(f"Model root: {new_values['MODEL_ROOT']}")
+    print(f"Configuration: {yaml_path}")
+    print(f"Environment: {env_path}")
+    _print_socket_migration_notice()
+
+
+def _ask_ingress_settings(
+    new_values: dict[str, str], existing_values: dict[str, str]
+) -> None:
+    """Ask for Caddy's address, ports and mode; ask again if they conflict."""
     print()
     print(_heading("Caddy bind address (deployment specific)"))
     print(
@@ -1386,150 +1549,166 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
         "specify an IP address assigned to this host and ensure the host is "
         "reachable over the network. Restrict LAN access with firewall rules."
     )
-    if current["CADDY_BIND_HOST"] == EXAMPLE_BIND_HOST:
+    if existing_values["CADDY_BIND_HOST"] == EXAMPLE_BIND_HOST:
         print(
             _warn(
                 f"The example value {EXAMPLE_BIND_HOST} is a placeholder, not "
                 "your address. Enter this host's IP (see: ip -brief addr)."
             )
         )
-    values["CADDY_BIND_HOST"] = _ask_value(
+    new_values["CADDY_BIND_HOST"] = _ask_value(
         "Caddy bind host (127.0.0.1 or External IP of this host)",
         "",
         _valid_ip_address,
         highlight="127.0.0.1 or External IP of this host",
     )
-    values["CADDY_HTTP_PORT"] = _ask_value(
+    new_values["CADDY_HTTP_PORT"] = _ask_value(
         "Caddy HTTP port (used in http or both mode)",
-        current["CADDY_HTTP_PORT"],
+        existing_values["CADDY_HTTP_PORT"],
         _valid_ingress_port,
     )
-    values["CADDY_HTTPS_PORT"] = _ask_value(
+    new_values["CADDY_HTTPS_PORT"] = _ask_value(
         "Caddy HTTPS port (used in https or both mode)",
-        current["CADDY_HTTPS_PORT"],
+        existing_values["CADDY_HTTPS_PORT"],
         _valid_ingress_port,
     )
-    values["CADDY_INGRESS_MODE"] = _ask_value(
+    new_values["CADDY_INGRESS_MODE"] = _ask_value(
         "Caddy ingress mode (https, both, or http)",
         "",
         lambda value: value in ("https", "both", "http"),
     )
-    if values["CADDY_INGRESS_MODE"] in ("https", "both"):
-        if ipaddress.ip_address(values["CADDY_BIND_HOST"]).is_unspecified:
+    if new_values["CADDY_INGRESS_MODE"] in ("https", "both"):
+        if ipaddress.ip_address(new_values["CADDY_BIND_HOST"]).is_unspecified:
             print(_warn("HTTPS requires a specific bind IP, not a wildcard."))
-            values["CADDY_BIND_HOST"] = _ask_value(
+            new_values["CADDY_BIND_HOST"] = _ask_value(
                 "Caddy bind host (specific IP required for HTTPS)",
                 "",
                 lambda value: _valid_ip_address(value)
                 and not ipaddress.ip_address(value).is_unspecified,
             )
-    if values["CADDY_INGRESS_MODE"] == "both" and (
-        int(values["CADDY_HTTPS_PORT"]) == int(values["CADDY_HTTP_PORT"])
+    if new_values["CADDY_INGRESS_MODE"] == "both" and (
+        int(new_values["CADDY_HTTPS_PORT"]) == int(new_values["CADDY_HTTP_PORT"])
     ):
-        print(_warn("HTTP and HTTPS ports must be different when both listeners are enabled."))
-        values["CADDY_HTTPS_PORT"] = _ask_value(
-            "Caddy HTTPS port (used in https or both mode)",
-            values["CADDY_HTTPS_PORT"],
-            lambda value: _valid_ingress_port(value)
-            and int(value) != int(values["CADDY_HTTP_PORT"]),
+        print(
+            _warn(
+                "HTTP and HTTPS ports must be different when both listeners are enabled."
+            )
         )
-    if values["CADDY_INGRESS_MODE"] in ("http", "both"):
+        new_values["CADDY_HTTPS_PORT"] = _ask_value(
+            "Caddy HTTPS port (used in https or both mode)",
+            new_values["CADDY_HTTPS_PORT"],
+            lambda value: _valid_ingress_port(value)
+            and int(value) != int(new_values["CADDY_HTTP_PORT"]),
+        )
+    if new_values["CADDY_INGRESS_MODE"] in ("http", "both"):
         print(_warn("WARNING: HTTP sends API keys and requests without encryption."))
-    _print_ingress_urls(values)
+    _print_ingress_urls(new_values)
 
+
+def _ask_image_and_volumes(
+    new_values: dict[str, str], existing_values: dict[str, str], yaml_text: str
+) -> None:
+    """Ask for the shared vLLM image and the model and cache volumes."""
     print(
         "Select a vLLM image compatible with your NVIDIA driver; verify its digest.\n"
         "This is the shared image used by all defined models unless explicitly "
         "overridden by model_info.docker_image in config.yaml."
     )
-    suggested_image = current["VLLM_DOCKER_IMAGE"]
-    values["VLLM_DOCKER_IMAGE"] = _ask_value("vLLM Docker image", suggested_image, bool)
+    suggested_image = existing_values["VLLM_DOCKER_IMAGE"]
+    new_values["VLLM_DOCKER_IMAGE"] = _ask_value(
+        "vLLM Docker image", suggested_image, bool
+    )
     _report_configured_docker_images(
-        values["VLLM_DOCKER_IMAGE"],
+        new_values["VLLM_DOCKER_IMAGE"],
         suggested_image,
         _configured_model_docker_images(yaml_text),
-        Path(values["MODEL_ROOT"]),
+        Path(new_values["MODEL_ROOT"]),
     )
     print(
         "MODEL_ROOT is the model directory on this host. The vLLM model volume "
         "mounts that directory at /models inside each container; :ro makes it "
         "read-only and :rw makes it read-write."
     )
-    model_volume = current["VLLM_MODEL_VOLUME"]
-    old_volume = f'{current["MODEL_ROOT"]}:/models'
+    model_volume = existing_values["VLLM_MODEL_VOLUME"]
+    old_volume = f'{existing_values["MODEL_ROOT"]}:/models'
     if model_volume in (old_volume, f"{old_volume}:ro", f"{old_volume}:rw"):
-        model_volume = f'{values["MODEL_ROOT"]}:/models{model_volume[len(old_volume):]}'
-    values["VLLM_MODEL_VOLUME"] = _ask_value(
+        # Follow the changed model root, but keep a :ro or :rw suffix.
+        mount_mode = model_volume.removeprefix(old_volume)
+        model_volume = f'{new_values["MODEL_ROOT"]}:/models{mount_mode}'
+    new_values["VLLM_MODEL_VOLUME"] = _ask_value(
         "Model volume",
         model_volume,
         lambda value: value
         in (
-            f'{values["MODEL_ROOT"]}:/models',
-            f'{values["MODEL_ROOT"]}:/models:ro',
-            f'{values["MODEL_ROOT"]}:/models:rw',
+            f'{new_values["MODEL_ROOT"]}:/models',
+            f'{new_values["MODEL_ROOT"]}:/models:ro',
+            f'{new_values["MODEL_ROOT"]}:/models:rw',
         ),
     )
-    values["VLLM_CACHE_VOLUME"] = _ask_value(
-        "Cache volume", current["VLLM_CACHE_VOLUME"], bool
+    new_values["VLLM_CACHE_VOLUME"] = _ask_value(
+        "Cache volume", existing_values["VLLM_CACHE_VOLUME"], bool
     )
+
+
+def _ask_api_key(
+    key: str, new_values: dict[str, str], existing_key: str, env_path: Path
+) -> None:
+    """Generate, keep or ask for one API key; its value is never printed."""
+    placeholder = existing_key in PLACEHOLDER_KEYS
     print()
-    print(_heading("API keys"))
-    print(
-        "LITELLM_MASTER_KEY authenticates callers (clients) to LiteLLM; "
-        "LOCAL_VLLM_API_KEY authenticates LiteLLM to the vLLM backends."
-    )
-    for key in ("LITELLM_MASTER_KEY", "LOCAL_VLLM_API_KEY"):
-        placeholder = current[key] in PLACEHOLDER_KEYS
-        print()
-        if current[key] == "sk-change-me":
-            print(_warn(f"{key} is a public placeholder and must be replaced."))
+    if existing_key == "sk-change-me":
+        print(_warn(f"{key} is a public placeholder and must be replaced."))
+    if key == "LITELLM_MASTER_KEY":
+        print(
+            _warn(
+                "Generating a random master key requires updating every "
+                "caller with the new key."
+            )
+        )
+        print(
+            "Decline to keep or enter your own key instead, so caller "
+            "configurations stay unchanged after installation."
+        )
+    else:
+        print(
+            _warn(
+                "Changing this key requires recreating all existing vLLM "
+                "backend containers."
+            )
+        )
+    if _ask_yes_no(f"Generate a random {key}?", default=placeholder):
+        new_values[key] = "sk-" + secrets.token_urlsafe(32)
         if key == "LITELLM_MASTER_KEY":
             print(
                 _warn(
-                    "Generating a random master key requires updating every "
-                    "caller with the new key."
+                    "Update your callers with the new master key from "
+                    f"{env_path} before they reconnect."
                 )
             )
-            print(
-                "Decline to keep or enter your own key instead, so caller "
-                "configurations stay unchanged after installation."
+    elif placeholder or not _ask_yes_no(f"Keep the existing {key}?", default=True):
+        new_values[key] = _ask_secret(key)
+    if not new_values[key]:
+        print(
+            _warn(
+                f"WARNING: {key} is blank. Authentication may be disabled "
+                "or fail; use a strong key to protect the service."
             )
-        else:
-            print(
-                _warn(
-                    "Changing this key requires recreating all existing vLLM "
-                    "backend containers."
-                )
+        )
+    elif (
+        key == "LOCAL_VLLM_API_KEY"
+        and new_values[key] == new_values["LITELLM_MASTER_KEY"]
+    ):
+        print(
+            _warn(
+                "WARNING: LITELLM_MASTER_KEY and LOCAL_VLLM_API_KEY "
+                "are the same. Using separate secrets is recommended "
+                "to limit compromise of one service to the other."
             )
-        if _ask_yes_no(f"Generate a random {key}?", default=placeholder):
-            values[key] = "sk-" + secrets.token_urlsafe(32)
-            if key == "LITELLM_MASTER_KEY":
-                print(
-                    _warn(
-                        "Update your callers with the new master key from "
-                        f"{env_path} before they reconnect."
-                    )
-                )
-        elif placeholder or not _ask_yes_no(f"Keep the existing {key}?", default=True):
-            values[key] = _ask_secret(key)
-        if not values[key]:
-            print(
-                _warn(
-                    f"WARNING: {key} is blank. Authentication may be disabled "
-                    "or fail; use a strong key to protect the service."
-                )
-            )
-        elif (
-            key == "LOCAL_VLLM_API_KEY" and values[key] == values["LITELLM_MASTER_KEY"]
-        ):
-            print(
-                _warn(
-                    "WARNING: LITELLM_MASTER_KEY and LOCAL_VLLM_API_KEY "
-                    "are the same. Using separate secrets is recommended "
-                    "to limit compromise of one service to the other."
-                )
-            )
+        )
 
+
+def _ask_model_requirements(yaml_text: str, requirements: list[dict[str, Any]]) -> str:
+    """Ask about each required model setting and return the updated YAML text."""
     updated_yaml = yaml_text
     print()
     if not requirements:
@@ -1552,7 +1731,7 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
                 )
             )
             print(item["message"])
-            print(terminal_style(RISK_WARNING, code="0;91"))
+            print(terminal_style(RISK_WARNING, code=STYLE_RISK))
             choice = _ask_value(
                 f"{item['setting']} for {item['model']}: "
                 "1=keep current, 2=enable (true), 3=disable (false)",
@@ -1563,100 +1742,17 @@ def _configure(install_dir: Path, log: IO[str]) -> None:
                 updated_yaml = _update_model_setting(
                     updated_yaml, item["model"], item["setting"], choice == "2"
                 )
-
-    changed = {key: value for key, value in values.items() if value != current[key]}
-    updated_env = _update_environment(env_text, changed)
-    for path, old, updated in (
-        (env_path, env_text, updated_env),
-        (yaml_path, yaml_text, updated_yaml),
-    ):
-        if updated != old:
-            backup = _backup_and_write(path, updated, install_dir / "old_configs")
-            log.write(f"Updated {path.name}; previous configuration backed up.\n")
-            log.flush()
-            print(f"Updated {path}; backup: {backup}")
-    if "LOCAL_VLLM_API_KEY" in changed or updated_yaml != yaml_text:
-        print("Recreate affected existing vLLM containers to apply the changes.")
-    if any(key in changed for key in ("CADDY_BIND_HOST", "CADDY_HTTP_PORT", "CADDY_HTTPS_PORT", "CADDY_INGRESS_MODE")):
-        print("Recreate Caddy to apply ingress changes: harinezumigel-llm-stack caddy --start --recreate")
-    print(_heading("Review before starting:"))
-    print(f"Model root: {values['MODEL_ROOT']}")
-    print(f"Configuration: {yaml_path}")
-    print(f"Environment: {env_path}")
-    _print_socket_migration_notice()
+    return updated_yaml
 
 
 def _main() -> int:
+    """Parse the arguments and return the exit status (2 for wrong usage)."""
     arguments = sys.argv[1:]
     if arguments[:1] == ["--configure-only"] and (
         len(arguments) == 1
         or (len(arguments) == 3 and arguments[1] == "--install-root")
     ):
-        try:
-            install_dir = (
-                Path(arguments[2])
-                if len(arguments) == 3
-                else _configured_install_root(REPOSITORY)
-            )
-            validate_install_dir(install_dir)
-        except (InstallError, OSError, UnicodeError, ValueError) as exc:
-            print(f"ERROR: Cannot determine installation root: {exc}", file=sys.stderr)
-            return 1
-        try:
-            mode = install_dir.stat().st_mode
-        except FileNotFoundError:
-            print(
-                f"ERROR: {install_dir} does not exist. Run ./setup.py without "
-                "--configure-only to install first.",
-                file=sys.stderr,
-            )
-            return 1
-        except OSError as exc:
-            print(f"ERROR: Cannot inspect {install_dir}: {exc}", file=sys.stderr)
-            return 1
-        if not stat.S_ISDIR(mode):
-            print(f"ERROR: {install_dir} is not a directory.", file=sys.stderr)
-            return 1
-        try:
-            current = _is_current_installation(install_dir)
-        except (InstallError, OSError, UnicodeError) as exc:
-            print(f"ERROR: Cannot verify installation format: {exc}", file=sys.stderr)
-            return 1
-        if not current:
-            print(
-                f"ERROR: {install_dir} is an old or incomplete installation. "
-                "TCP/native installations are unsupported; no migration was performed.",
-                file=sys.stderr,
-            )
-            return 1
-        try:
-            validate_installation_format(install_dir, allow_empty=False)
-        except (OSError, UnicodeError, ValueError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-        try:
-            import yaml
-        except ModuleNotFoundError as exc:
-            if exc.name != "yaml":
-                raise
-            print("ERROR: PyYAML is required for deployment setup.", file=sys.stderr)
-            return 1
-
-        try:
-            run_setup(install_dir)
-        except (
-            OSError,
-            ValueError,
-            UnicodeError,
-            yaml.YAMLError,
-            EOFError,
-            KeyboardInterrupt,
-            InstallError,
-            subprocess.CalledProcessError,
-        ) as exc:
-            print(f"ERROR: Setup did not complete: {exc}", file=sys.stderr)
-            return 1
-        return 0
+        return _configure_only_main(arguments)
     if arguments:
         print(
             "Usage: python3 setup.py [--configure-only [--install-root PATH]]",
@@ -1666,19 +1762,92 @@ def _main() -> int:
     return _install_main()
 
 
+def _configure_only_main(arguments: list[str]) -> int:
+    """Check an existing installation, then run only the configuration wizard."""
+    try:
+        install_dir = (
+            Path(arguments[2])
+            if len(arguments) == 3
+            else _configured_install_root(REPOSITORY)
+        )
+        validate_install_dir(install_dir)
+    except (InstallError, OSError, UnicodeError, ValueError) as exc:
+        print(f"ERROR: Cannot determine installation root: {exc}", file=sys.stderr)
+        return 1
+    try:
+        mode = install_dir.stat().st_mode
+    except FileNotFoundError:
+        print(
+            f"ERROR: {install_dir} does not exist. Run ./setup.py without "
+            "--configure-only to install first.",
+            file=sys.stderr,
+        )
+        return 1
+    except OSError as exc:
+        print(f"ERROR: Cannot inspect {install_dir}: {exc}", file=sys.stderr)
+        return 1
+    if not stat.S_ISDIR(mode):
+        print(f"ERROR: {install_dir} is not a directory.", file=sys.stderr)
+        return 1
+    try:
+        is_current_format = _is_current_installation(install_dir)
+    except (InstallError, OSError, UnicodeError) as exc:
+        print(f"ERROR: Cannot verify installation format: {exc}", file=sys.stderr)
+        return 1
+    if not is_current_format:
+        print(
+            f"ERROR: {install_dir} is an old or incomplete installation. "
+            "TCP/native installations are unsupported; no migration was performed.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        validate_installation_format(install_dir, allow_empty=False)
+    except (OSError, UnicodeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    try:
+        import yaml
+    except ModuleNotFoundError as exc:
+        if exc.name != "yaml":
+            raise
+        print("ERROR: PyYAML is required for deployment setup.", file=sys.stderr)
+        return 1
+
+    try:
+        run_setup(install_dir)
+    except (
+        OSError,
+        ValueError,
+        UnicodeError,
+        yaml.YAMLError,
+        EOFError,
+        KeyboardInterrupt,
+        InstallError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        print(f"ERROR: Setup did not complete: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> int:
+    """Run setup and add recovery instructions if it failed."""
     status = _main()
+    # Status 2 means wrong usage; reinstalling would not help.
     if status and status != 2:
-        install_command = terminal_style("python3 setup.py", code="32", file=sys.stderr)
+        install_command = terminal_style(
+            "python3 setup.py", code=STYLE_SUCCESS, file=sys.stderr
+        )
         clone_command = terminal_style(
             "git clone https://github.com/HarinezumIgel/"
             'harinezumigel-llm-stack.git "$HOME/hls-llm-stack-fresh"',
-            code="32",
+            code=STYLE_SUCCESS,
             file=sys.stderr,
         )
         retry_command = terminal_style(
             'cd "$HOME/hls-llm-stack-fresh" && python3 setup.py',
-            code="32",
+            code=STYLE_SUCCESS,
             file=sys.stderr,
         )
         print(

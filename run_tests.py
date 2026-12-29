@@ -11,6 +11,7 @@ from hls_terminal import terminal_style
 
 
 def main() -> None:
+    """Replace this process with unittest and pass on all arguments."""
     python = os.environ.get("PYTHON") or "python3"
     os.chdir(Path(__file__).absolute().parent)
     print(

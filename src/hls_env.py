@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,19 @@ class AppConfigData:
     vllm_model_volume: str
     vllm_cache_volume: str
     litellm_docker_image: str = ""
+
+
+# Matches ${NAME} (group 1) and $NAME (group 2).
+ENV_REFERENCE = re.compile(r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def expand_env_references(value: str, variables: Mapping[str, str]) -> str:
+    """Replace ${NAME} and $NAME, using an empty string for unknown names."""
+
+    def _replacement(match: re.Match[str]) -> str:
+        return variables.get(match.group(1) or match.group(2), "")
+
+    return ENV_REFERENCE.sub(_replacement, value)
 
 
 def _strip_env_comment(value: str) -> str:
@@ -70,18 +84,8 @@ def read_env_text(text: str) -> dict[str, str]:
             continue
         key, value = assignment
 
-        expansion_env = dict(os.environ)
-        expansion_env.update(loaded)
-
-        def replace_var(match: re.Match[str]) -> str:
-            var_name = match.group(1) or match.group(2)
-            return expansion_env.get(var_name, "")
-
-        loaded[key] = re.sub(
-            r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-            replace_var,
-            value,
-        )
+        # Earlier assignments in the file win over the process environment.
+        loaded[key] = expand_env_references(value, {**os.environ, **loaded})
     return loaded
 
 

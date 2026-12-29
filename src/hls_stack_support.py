@@ -6,7 +6,6 @@ import builtins
 import argparse
 import copy
 import datetime
-import errno
 import hashlib
 import ipaddress
 import json
@@ -14,7 +13,6 @@ import math
 import os
 import re
 import shlex
-import socket
 import stat
 import subprocess
 import sys
@@ -54,6 +52,12 @@ from hls_model_validation import (
 from hls_terminal import (
     RISK_RECREATE_WARNING,
     RISK_WARNING,
+    STYLE_ACCENT,
+    STYLE_ERROR,
+    STYLE_ERROR_BOLD,
+    STYLE_RISK,
+    STYLE_SUCCESS,
+    STYLE_WARNING,
     terminal_print as print,
     terminal_style,
 )
@@ -68,6 +72,12 @@ __all__ = [
     "PreflightChecks",
     "RISK_RECREATE_WARNING",
     "RISK_WARNING",
+    "STYLE_ACCENT",
+    "STYLE_ERROR",
+    "STYLE_ERROR_BOLD",
+    "STYLE_RISK",
+    "STYLE_SUCCESS",
+    "STYLE_WARNING",
     "StartupJob",
     "_is_json_object",
     "_is_nonempty_string",
@@ -125,6 +135,10 @@ def style_help(text: str, program: str) -> str:
 
 
 LITELLM_TARGETS = ("litellm", "llm-lite", "lite-llm")
+# Service names that may appear in model_groups next to real models.
+SERVICE_TARGETS = (*LITELLM_TARGETS, "caddy")
+# Names that a model or alias in a group must never use.
+RESERVED_TARGETS = (*SERVICE_TARGETS, "all")
 VLLM_CONTAINER_PREFIX = "vllm-"
 LITELLM_CONTAINER_LABEL = "org.harinezumigel.llm-stack.installation"
 LITELLM_CONFIG_LABEL = "org.harinezumigel.llm-stack.proxy-config"
@@ -195,11 +209,6 @@ def litellm_container_name() -> str:
 def litellm_socket_path() -> Path:
     """Return the host-side Unix socket used by LiteLLM ingress."""
     return INSTALLED_BASE / "sockets" / "proxy" / "model.sock"
-
-
-def litellm_ingress_unit() -> str:
-    """Return this installation's transient user-service name."""
-    return f"hls-ingress-{litellm_container_identity()[:32]}.service"
 
 
 def backend_model_without_provider(model: str) -> str:
@@ -316,26 +325,6 @@ def format_sampling_parameters(
     return sampling_parts
 
 
-def port_in_use(port: int, host: str) -> bool:
-    """Return True if host:port is already in use.
-
-    Attempts to bind to the port to check availability.
-    Other bind errors are reported explicitly and stop the launcher.
-    """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-
-    try:
-        sock.bind((host, port))
-        return False
-    except OSError as exc:
-        if exc.errno == errno.EADDRINUSE:
-            return True
-        print(f"ERROR: Could not check port {port} on {host}: {exc}")
-        sys.exit(1)
-    finally:
-        sock.close()
-
-
 def run_command(
     command: list[str],
     *,
@@ -352,17 +341,73 @@ def run_command(
     )
 
 
-def start_background_process(command: list[str]) -> None:
-    """Start a long-running background process.
+def inspect_container(container: str) -> subprocess.CompletedProcess[str]:
+    """Return Docker's full JSON description of one container.
 
-    A context manager is intentionally not used here. The child process should
-    continue running after this CLI script exits.
-
-    Safety: This creates detached processes (servers, containers) that persist
-    after the script completes. This is the intended behavior.
+    The caller checks the exit status, because each service reports failures
+    with its own message.
     """
-    # pylint: disable=consider-using-with
-    subprocess.Popen(command)
+    return run_command(
+        ["docker", "inspect", "-f", "{{json .}}", container], capture=True
+    )
+
+
+def require_container_id(docker_output: str, service: str) -> str:
+    """Return the full container ID printed by ``docker run`` or ``docker start``."""
+    container_id = docker_output.strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise RuntimeError(f"Docker returned an invalid {service} container ID")
+    return container_id
+
+
+def remove_replaced_container(container_id: str, service: str) -> None:
+    """Remove a stopped service container so --recreate can build a new one."""
+    result = run_command(["docker", "rm", container_id], capture=True)
+    if result.returncode:
+        raise RuntimeError(
+            f"Cannot remove {service} container: {result.stderr.strip()}"
+        )
+    print(f"Recreation removed the previous {service} container and its Docker logs.")
+
+
+def print_container_settings(
+    service: str, image: str, *, network: str, environment_note: str, tmpfs_note: str
+) -> None:
+    """Show the isolation settings required for the Caddy or LiteLLM container."""
+    print(f"{service} required container settings:")
+    print(f"  Image: {image}")
+    print(f"  User: {os.getuid()}:{os.getgid()}; network: {network}; IPC: private")
+    print(
+        "  Read-only root; all capabilities dropped; no-new-privileges; PID limit: 128"
+    )
+    print(
+        "  Not privileged; no added capabilities, published ports or devices; "
+        "private PID namespace"
+    )
+    print(
+        "  Restart policy: no; automatic removal: false; "
+        f"environment verified {environment_note}"
+    )
+    print(f"  tmpfs: {tmpfs_note}; Docker logs: json-file, 10m x 3")
+
+
+def print_styled(text: str, style: str) -> None:
+    """Print one message in a STYLE_* color when the terminal supports it."""
+    print(terminal_style(text, code=style))
+
+
+def exit_if_command_failed(
+    result: subprocess.CompletedProcess[str],
+    message: str,
+    *,
+    exit_code: int | None = None,
+) -> None:
+    """Print the message and the command's stderr, then exit, if it failed."""
+    if result.returncode == 0:
+        return
+    print(f"ERROR: {message}")
+    print(result.stderr.strip())
+    sys.exit(result.returncode if exit_code is None else exit_code)
 
 
 def _format_human_log_line(obj_dict: dict[str, Any]) -> str:

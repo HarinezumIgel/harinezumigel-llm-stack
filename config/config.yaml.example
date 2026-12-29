@@ -720,7 +720,7 @@ model_list:
       max_tokens: 1024
       gpu_memory_utilization: 0.20
       max_num_seqs: 1
-      max_num_batched_tokens: 4096
+      max_num_batched_tokens: 8192
       quantization: null
       kv_cache_dtype: auto
       # Decoding, tools, and caching
@@ -787,7 +787,7 @@ model_list:
       # Single inference request at a time.
       max_num_seqs: 1
 
-      max_num_batched_tokens: 4096
+      max_num_batched_tokens: 8192
 
       quantization: null
 

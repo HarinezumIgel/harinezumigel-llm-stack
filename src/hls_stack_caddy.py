@@ -6,7 +6,6 @@ import hashlib
 import http.client
 import json
 import os
-import re
 import ssl
 import sys
 import time
@@ -18,6 +17,7 @@ from hls_caddy import (
     CaddyContainer,
     CaddyIngressConfig,
     caddy_container_name,
+    loopback_for_wildcard,
     prepare_ingress_files,
     validate_ingress_files,
 )
@@ -27,21 +27,35 @@ from hls_container_security import format_bind_mounts, managed_container_identit
 from hls_unix_sockets import prepare_socket_directory
 
 
+INACTIVE_CONTAINER_STATES = ("created", "exited", "dead")
+
+
 class StackCaddy(StackBase):
     """Manage this installation's independently selected ingress container."""
 
     def _caddy_tls(self, spec: CaddyContainer) -> CaddyTLS:
-        saved = CaddyTLS.resolve_directory(dependencies.INSTALLED_BASE, os.environ)
-        return CaddyTLS(spec.data_dir, saved)
+        """Return the CA of this container and its persistent copy."""
+        saved_ca_dir = CaddyTLS.resolve_directory(
+            dependencies.INSTALLED_BASE, os.environ
+        )
+        return CaddyTLS(spec.data_dir, saved_ca_dir)
 
     def _caddy_spec(self) -> tuple[CaddyIngressConfig, CaddyContainer]:
+        """Return the ingress settings and the container derived from them.
+
+        Raises:
+            ValueError: If a setting is invalid.
+        """
         config = CaddyIngressConfig.from_environment(
             self.config.caddy_bind_host, self.config.caddy_http_port, os.environ
         )
-        text = config.render()
+        caddyfile_text = config.render()
         image = os.environ.get("CADDY_DOCKER_IMAGE", "")
         root = dependencies.INSTALLED_BASE
-        fingerprint = hashlib.sha256((image + "\0" + text).encode()).hexdigest()
+        # A new image or Caddyfile changes this value and requires a new container.
+        fingerprint = hashlib.sha256(
+            (image + "\0" + caddyfile_text).encode()
+        ).hexdigest()
         spec = CaddyContainer(
             dependencies.litellm_container_identity(),
             image,
@@ -50,17 +64,20 @@ class StackCaddy(StackBase):
             root / "Caddy" / "data",
             fingerprint,
         )
-        spec.command()
+        spec.command()  # Validates the settings; the command is not needed yet.
         return config, spec
 
     def _managed_caddy_container(self) -> tuple[str, str] | None:
+        """Return the verified container ID and state, or None if there is none.
+
+        Raises:
+            RuntimeError: If the container does not belong to this installation.
+        """
         identity = dependencies.litellm_container_identity()
         name = caddy_container_name(identity)
         if name not in self._docker_list_container_names(all_containers=True):
             return None
-        result = dependencies.run_command(
-            ["docker", "inspect", "-f", "{{json .}}", name], capture=True
-        )
+        result = dependencies.inspect_container(name)
         try:
             if result.returncode:
                 raise ValueError(result.stderr.strip() or "Docker inspect failed")
@@ -86,6 +103,11 @@ class StackCaddy(StackBase):
     def _plan_caddy_start(
         self, *, recreate: bool
     ) -> tuple[CaddyIngressConfig, CaddyContainer, tuple[str, str] | None]:
+        """Check the CA, image and existing container without changing anything.
+
+        Raises:
+            RuntimeError: If the existing container must be recreated.
+        """
         config, spec = self._caddy_spec()
         self._caddy_tls(spec).check()
         dependencies.validate_socket_root(dependencies.INSTALLED_BASE / "sockets")
@@ -96,9 +118,8 @@ class StackCaddy(StackBase):
             raise RuntimeError("Cannot determine Caddy image ID")
         container = self._managed_caddy_container()
         if container and not recreate:
-            result = dependencies.run_command(
-                ["docker", "inspect", "-f", "{{json .}}", container[0]], capture=True
-            )
+            container_id, _ = container
+            result = dependencies.inspect_container(container_id)
             if result.returncode:
                 raise RuntimeError(
                     f"Cannot inspect Caddy container: {result.stderr.strip()}"
@@ -113,7 +134,6 @@ class StackCaddy(StackBase):
                     f"Cannot reuse Caddy: {exc}; "
                     f"use {dependencies.program_name()} caddy --start --recreate"
                 ) from exc
-        self._litellm_ingress_state()
         return config, spec, container
 
     def _wait_for_caddy(
@@ -124,22 +144,19 @@ class StackCaddy(StackBase):
         *,
         timeout: float,
     ) -> None:
+        """Wait until each enabled listener answers its readiness path."""
+        # Caddy starts within seconds; do not wait as long as for a model.
         deadline = time.monotonic() + min(timeout, 30)
-        endpoints: list[tuple[str, int]] = []
-        if config.mode in ("http", "both"):
-            endpoints.append(("http", config.http_port))
-        if config.mode in ("https", "both"):
-            endpoints.append(("https", config.https_port))
-        for scheme, port in endpoints:
+        host = loopback_for_wildcard(config.bind_host)
+        for scheme, port in config.listeners():
             while True:
                 state = self._docker_container_state(container_id)
                 if state != "running":
                     raise RuntimeError(f"Caddy container is {state or 'unavailable'}")
                 try:
-                    host = config.bind_host
-                    if host in ("0.0.0.0", "::"):
-                        host = "127.0.0.1" if host == "0.0.0.0" else "::1"
                     if scheme == "https":
+                        # Create it on each try: Caddy writes its CA only on
+                        # first start, so the file may not exist yet.
                         context = tls.client_context(internal=True)
                         connection = http.client.HTTPSConnection(
                             host, port, timeout=1, context=context
@@ -165,36 +182,26 @@ class StackCaddy(StackBase):
                     time.sleep(0.25)
 
     def _print_caddy_container_settings(self) -> None:
-        dependencies.print("Caddy required container settings:")
-        dependencies.print(
-            f"  Image: {os.environ.get('CADDY_DOCKER_IMAGE', '(not configured)')}"
-        )
-        dependencies.print(
-            f"  User: {os.getuid()}:{os.getgid()}; network: host; IPC: private"
-        )
-        dependencies.print(
-            "  Read-only root; all capabilities dropped; no-new-privileges; PID limit: 128"
-        )
-        dependencies.print(
-            "  Not privileged; no added capabilities, published ports or devices; private PID namespace"
-        )
-        dependencies.print(
-            "  Restart policy: no; automatic removal: false; environment verified on reuse"
-        )
-        dependencies.print(
-            "  tmpfs: /tmp (64m) and /config (16m), noexec, nosuid; Docker logs: json-file, 10m x 3"
+        """Show the isolation settings of the container."""
+        dependencies.print_container_settings(
+            "Caddy",
+            os.environ.get("CADDY_DOCKER_IMAGE", "(not configured)"),
+            network="host",
+            environment_note="on reuse",
+            tmpfs_note="/tmp (64m) and /config (16m), noexec, nosuid",
         )
 
     def _print_caddy_ingress_settings(
         self, config: CaddyIngressConfig, spec: CaddyContainer
     ) -> None:
+        """Show listeners, mounts and limits, with warnings about exposure."""
         dependencies.print(f"Caddy container: {spec.name}")
         dependencies.print(f"Ingress mode: {config.mode}; bind: {config.bind_host}")
         dependencies.print("  Bind mounts:")
         dependencies.print(format_bind_mounts(spec.bind_mounts()))
-        if config.mode in ("http", "both"):
+        if config.http_enabled:
             dependencies.print(f"  HTTP port: {config.http_port}")
-        if config.mode in ("https", "both"):
+        if config.https_enabled:
             dependencies.print(f"  HTTPS port: {config.https_port}")
             dependencies.print(f"  CA certificate: {self._caddy_tls(spec).certificate}")
         dependencies.print(
@@ -204,7 +211,7 @@ class StackCaddy(StackBase):
         dependencies.print(
             "WARNING: Host networking bypasses container network isolation; verify firewall rules."
         )
-        if config.mode in ("http", "both"):
+        if config.http_enabled:
             dependencies.print(
                 "WARNING: HTTP sends API keys and requests without encryption."
             )
@@ -215,14 +222,20 @@ class StackCaddy(StackBase):
         spec: CaddyContainer,
         container: tuple[str, str] | None,
     ) -> tuple[str, bool]:
+        """Start or create the container unless it is already running.
+
+        Returns:
+            The container ID and whether this call started it.
+        """
         prepare_socket_directory(dependencies.litellm_socket_path())
-        if container and container[1] == "running":
-            return container[0], False
         if container:
-            if container[1] not in ("created", "exited"):
-                raise RuntimeError(f"Cannot start Caddy in state {container[1]}")
+            container_id, state = container
+            if state == "running":
+                return container_id, False
+            if state not in ("created", "exited"):
+                raise RuntimeError(f"Cannot start Caddy in state {state}")
             result = dependencies.run_command(
-                ["docker", "start", container[0]], capture=True
+                ["docker", "start", container_id], capture=True
             )
         else:
             prepare_ingress_files(
@@ -234,10 +247,7 @@ class StackCaddy(StackBase):
             result = dependencies.run_command(spec.command(), capture=True)
         if result.returncode:
             raise RuntimeError(f"Cannot start Caddy container: {result.stderr.strip()}")
-        container_id = result.stdout.strip()
-        if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
-            raise RuntimeError("Docker returned an invalid Caddy container ID")
-        return container_id, True
+        return dependencies.require_container_id(result.stdout, "Caddy"), True
 
     def start_caddy(
         self,
@@ -247,7 +257,12 @@ class StackCaddy(StackBase):
         recreate: bool = False,
         timeout: float = 900,
     ) -> None:
-        started: str | None = None
+        """Start the ingress container and keep its CA and the saved copy in sync.
+
+        Exits with status 1 on failure. A container started by this call is then
+        stopped; one that was already running is left alone.
+        """
+        container_to_stop_on_failure: str | None = None
         try:
             self._print_caddy_container_settings()
             config, spec, container = self._plan_caddy_start(recreate=recreate)
@@ -257,31 +272,20 @@ class StackCaddy(StackBase):
                 return
             tls = self._caddy_tls(spec)
             ca_state = tls.check()
-            if (
-                ca_state == "saved-only"
-                and container
-                and container[1] == "running"
-                and not recreate
-            ):
+            is_running = container is not None and container[1] == "running"
+            if ca_state == "saved-only" and is_running and not recreate:
                 raise RuntimeError(
-                    "Caddy's CA files are missing while its container is running; stop Caddy first"
+                    "Caddy's CA files are missing while its container is running; "
+                    "stop Caddy first"
                 )
+            # Save the CA before anything can remove it, so clients keep trusting it.
             if ca_state == "internal-only":
                 tls.save()
                 self._report_saved_caddy_ca(tls.saved_dir)
-            self._stop_litellm_ingress(dry_run=False)
             if container and recreate:
+                container_id, _ = container
                 self.stop_caddy()
-                result = dependencies.run_command(
-                    ["docker", "rm", container[0]], capture=True
-                )
-                if result.returncode:
-                    raise RuntimeError(
-                        f"Cannot remove Caddy container: {result.stderr.strip()}"
-                    )
-                dependencies.print(
-                    "Recreation removed the previous Caddy container and its Docker logs."
-                )
+                dependencies.remove_replaced_container(container_id, "Caddy")
                 container = None
             if container and tls.check() == "saved-only":
                 tls.restore()
@@ -289,29 +293,30 @@ class StackCaddy(StackBase):
                 config, spec, container
             )
             if newly_started:
-                started = container_id
+                container_to_stop_on_failure = container_id
             self._wait_for_caddy(container_id, config, tls, timeout=timeout)
+            # On its first start Caddy has just created a new CA.
             ca_state = tls.check()
             if ca_state == "internal-only":
                 tls.save()
                 self._report_saved_caddy_ca(tls.saved_dir)
                 ca_state = "matching"
-            if config.mode in ("https", "both") and ca_state != "matching":
+            if config.https_enabled and ca_state != "matching":
                 raise RuntimeError("Caddy CA is missing after HTTPS startup")
             if ca_state == "matching":
                 dependencies.print("Caddy CA matches its persistent copy.")
                 dependencies.print(
                     f"Caddy CA certificate SHA-256 fingerprint: {tls.fingerprint()}"
                 )
-            started = None
+            container_to_stop_on_failure = None
             dependencies.print("Caddy ingress is ready.")
             if follow_log:
                 self.show_caddy_logs(tail="100", follow=True, show_log_path=False)
         except (RuntimeError, ValueError, OSError) as exc:
             dependencies.print(f"ERROR: Cannot start Caddy: {exc}")
-            if started is not None:
+            if container_to_stop_on_failure is not None:
                 result = dependencies.run_command(
-                    ["docker", "stop", started], capture=True
+                    ["docker", "stop", container_to_stop_on_failure], capture=True
                 )
                 if result.returncode:
                     dependencies.print(
@@ -320,6 +325,7 @@ class StackCaddy(StackBase):
             sys.exit(1)
 
     def _report_saved_caddy_ca(self, saved_dir: Path) -> None:
+        """Tell the user to distribute and protect the CA files."""
         dependencies.print(
             "WARNING: Created a persistent copy of Caddy's CA certificate and private key.\n"
             f"Distribute the public certificate to clients using a trusted channel: {saved_dir / CaddyTLS.CERTIFICATE}\n"
@@ -327,16 +333,18 @@ class StackCaddy(StackBase):
         )
 
     def stop_caddy(self, *, dry_run: bool = False) -> None:
+        """Stop this installation's Caddy container; exit if that fails."""
         try:
             container = self._managed_caddy_container()
-            if container is None or container[1] in ("created", "exited", "dead"):
+            if container is None or container[1] in INACTIVE_CONTAINER_STATES:
                 dependencies.print("No running managed Caddy container found.")
                 return
+            container_id, _ = container
             if dry_run:
                 dependencies.print("Dry run only. Caddy was not stopped.")
                 return
             result = dependencies.run_command(
-                ["docker", "stop", container[0]], capture=True
+                ["docker", "stop", container_id], capture=True
             )
             if result.returncode:
                 raise RuntimeError(
@@ -345,11 +353,9 @@ class StackCaddy(StackBase):
 
             def remaining() -> list[str]:
                 current = self._managed_caddy_container()
-                return (
-                    [current[0]]
-                    if current and current[1] not in ("created", "exited", "dead")
-                    else []
-                )
+                if current is None or current[1] in INACTIVE_CONTAINER_STATES:
+                    return []
+                return [current[0]]
 
             self._wait_for_stop("Caddy", remaining)
         except (RuntimeError, OSError) as exc:
@@ -357,6 +363,7 @@ class StackCaddy(StackBase):
             sys.exit(1)
 
     def show_caddy_logs(self, *, tail: str, follow: bool, show_log_path: bool) -> None:
+        """Show or follow the logs of the managed Caddy container."""
         container = self._managed_caddy_container()
         if container is None:
             dependencies.print("No managed Caddy container found.")
@@ -370,16 +377,19 @@ class StackCaddy(StackBase):
         )
 
     def show_caddy_log_path(self) -> None:
+        """Show the state and Docker log path of the container."""
         container = self._managed_caddy_container()
         if container is None:
             dependencies.print("No managed Caddy container found.")
             return
-        path = self._docker_container_log_path(container[0])
+        container_id, state = container
+        path = self._docker_container_log_path(container_id)
         dependencies.print(
-            f"\nCaddy\n  state:    {container[1]}\n  log_path: {path or '(not available)'}\n"
+            f"\nCaddy\n  state:    {state}\n  log_path: {path or '(not available)'}\n"
         )
 
     def clean_caddy_logs(self, *, dry_run: bool = False) -> None:
+        """Truncate the Docker log of the managed Caddy container."""
         container = self._managed_caddy_container()
         if container is None:
             dependencies.print("No managed Caddy container found.")

@@ -21,19 +21,61 @@ from hls_container_security import (
     bind_mount_settings,
     container_user_setting,
     require_container_settings,
+    environment_arguments,
     require_non_root_invocation,
+    sandbox_arguments,
     sandbox_settings,
 )
 
 INGRESS_LABEL = "org.harinezumigel.llm-stack.ingress"
 CONFIG_LABEL = "org.harinezumigel.llm-stack.ingress-config"
 
+# command() starts the container with these values and validate_inspect() checks
+# for the same values before reuse, so both must read them from here.
+CADDY_COMMAND = [
+    "caddy",
+    "run",
+    "--config",
+    "/etc/caddy/Launcher_Caddyfile",
+    "--adapter",
+    "caddyfile",
+]
+CADDY_ENVIRONMENT = {
+    "HOME": "/tmp",
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "XDG_DATA_HOME": "/data",
+    "XDG_CONFIG_HOME": "/config",
+}
+CADDY_TMPFS = {
+    "/tmp": "rw,noexec,nosuid,size=64m",
+    "/config": "rw,noexec,nosuid,size=16m",
+}
+
 
 def caddy_container_name(identity: str) -> str:
+    """Return the container name reserved for an installation."""
     return f"hls-caddy-{identity[:32]}"
 
 
+def loopback_for_wildcard(host: str) -> str:
+    """Return an address a local client can connect to.
+
+    0.0.0.0 and :: mean "listen everywhere"; they are not valid destinations.
+    """
+    if host == "0.0.0.0":
+        return "127.0.0.1"
+    if host == "::":
+        return "::1"
+    return host
+
+
+def bracket_ipv6(host: str) -> str:
+    """Wrap an IPv6 address in the brackets that URLs require."""
+    return f"[{host}]" if ":" in host else host
+
+
 def validate_caddy_image(image: str) -> None:
+    """Require a digest, so the image cannot change unnoticed."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}", image):
         raise ValueError("CADDY_DOCKER_IMAGE must include a sha256 digest")
 
@@ -69,6 +111,25 @@ class CaddyIngressConfig:
         config.render()
         return config
 
+    @property
+    def http_enabled(self) -> bool:
+        """Whether Caddy serves plain HTTP."""
+        return self.mode in ("http", "both")
+
+    @property
+    def https_enabled(self) -> bool:
+        """Whether Caddy serves HTTPS."""
+        return self.mode in ("https", "both")
+
+    def listeners(self) -> list[tuple[str, int]]:
+        """Return (scheme, port) for each enabled listener, HTTP first."""
+        listeners: list[tuple[str, int]] = []
+        if self.http_enabled:
+            listeners.append(("http", self.http_port))
+        if self.https_enabled:
+            listeners.append(("https", self.https_port))
+        return listeners
+
     def render(self) -> str:
         """Validate settings and render a Caddyfile with a Unix-socket upstream."""
         try:
@@ -80,9 +141,9 @@ class CaddyIngressConfig:
         if self.mode not in ("http", "https", "both"):
             raise ValueError("CADDY_INGRESS_MODE must be http, https, or both")
         ports: list[tuple[str, int]] = []
-        if self.mode in ("http", "both"):
+        if self.http_enabled:
             ports.append(("CADDY_HTTP_PORT", self.http_port))
-        if self.mode in ("https", "both"):
+        if self.https_enabled:
             if address.is_unspecified:
                 raise ValueError(
                     "HTTPS requires a specific CADDY_BIND_HOST IP for the certificate"
@@ -122,15 +183,7 @@ class CaddyIngressConfig:
             "}",
             "",
         ]
-        for scheme, port in (
-            (("http", self.http_port),)
-            if self.mode == "http"
-            else (
-                (("https", self.https_port),)
-                if self.mode == "https"
-                else (("http", self.http_port), ("https", self.https_port))
-            )
-        ):
+        for scheme, port in self.listeners():
             # A wildcard is a bind address, not an HTTP Host matcher.
             site = f":{port}" if address.is_unspecified else f"{host}:{port}"
             lines.append(f"{scheme}://{site} {{")
@@ -178,9 +231,11 @@ class CaddyContainer:
 
     @property
     def name(self) -> str:
+        """The container name of this installation."""
         return caddy_container_name(self.identity)
 
     def bind_mounts(self) -> tuple[BindMount, ...]:
+        """Return (host path, container path, writable) for each mount."""
         return (
             (str(self.socket_dir), "/s/proxy", False),
             (str(self.config_file), "/etc/caddy/Launcher_Caddyfile", False),
@@ -209,38 +264,11 @@ class CaddyContainer:
             f"{INGRESS_LABEL}={self.identity}",
             "--label",
             f"{CONFIG_LABEL}={self.fingerprint}",
-            "--network=host",
-            "--ipc=private",
-            "--user",
-            f"{os.getuid()}:{os.getgid()}",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit",
-            "128",
-            "--log-driver=json-file",
-            "--log-opt=max-size=10m",
-            "--log-opt=max-file=3",
-            "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=64m",
-            "--tmpfs",
-            "/config:rw,noexec,nosuid,size=16m",
+            *sandbox_arguments(network_mode="host", tmpfs=CADDY_TMPFS),
             *bind_mount_arguments(self.bind_mounts()),
-            "--env",
-            "HOME=/tmp",
-            "--env",
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "--env",
-            "XDG_DATA_HOME=/data",
-            "--env",
-            "XDG_CONFIG_HOME=/config",
+            *environment_arguments(CADDY_ENVIRONMENT),
             self.image,
-            "caddy",
-            "run",
-            "--config",
-            "/etc/caddy/Launcher_Caddyfile",
-            "--adapter",
-            "caddyfile",
+            *CADDY_COMMAND,
         ]
 
     def validate_inspect(self, data: dict[str, Any], image_id: str) -> None:
@@ -271,42 +299,26 @@ class CaddyContainer:
                     (
                         "command",
                         config["Cmd"],
-                        [
-                            "caddy",
-                            "run",
-                            "--config",
-                            "/etc/caddy/Launcher_Caddyfile",
-                            "--adapter",
-                            "caddyfile",
-                        ],
+                        CADDY_COMMAND,
                     ),
                     (
                         "environment matches baseline",
                         (
                             not set(environment)
-                            - {
-                                "PATH",
-                                "CADDY_VERSION",
-                                "HOME",
-                                "XDG_DATA_HOME",
-                                "XDG_CONFIG_HOME",
-                            }
+                            # The official image adds CADDY_VERSION itself.
+                            - {*CADDY_ENVIRONMENT, "CADDY_VERSION"}
                             and len(environment) == len(config["Env"])
-                            and environment.get("HOME") == "/tmp"
-                            and environment.get("PATH")
-                            == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                            and environment.get("XDG_DATA_HOME") == "/data"
-                            and environment.get("XDG_CONFIG_HOME") == "/config"
+                            and all(
+                                environment.get(name) == value
+                                for name, value in CADDY_ENVIRONMENT.items()
+                            )
                         ),
                         True,
                     ),
                     *sandbox_settings(
                         host,
                         network_mode="host",
-                        tmpfs={
-                            "/tmp": "rw,noexec,nosuid,size=64m",
-                            "/config": "rw,noexec,nosuid,size=16m",
-                        },
+                        tmpfs=CADDY_TMPFS,
                     ),
                     *bind_mount_settings(mounts, set(self.bind_mounts())),
                 ]
@@ -323,6 +335,7 @@ def prepare_ingress_files(
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     def open_private(directory: int, component: str) -> int:
+        """Create or open a directory that only this user may access."""
         created = False
         try:
             os.mkdir(component, 0o700, dir_fd=directory)

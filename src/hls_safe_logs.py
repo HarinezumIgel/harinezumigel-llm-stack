@@ -21,6 +21,7 @@ def open_directory_no_symlinks(path: Path) -> int:
             next_directory = os.open(component, flags, dir_fd=directory)
             os.close(directory)
             directory = next_directory
+        # The caller now owns the descriptor, so finally must not close it.
         result = directory
         directory = -1
         return result
@@ -61,6 +62,7 @@ def clean_docker_log(path: Path, *, dry_run: bool) -> str:
 
 
 def _main() -> int:
+    """Run one preview or cleanup; meant to be called through sudo."""
     if len(sys.argv) != 3 or sys.argv[1] not in ("--dry-run", "--clean"):
         print("Usage: hls_safe_logs.py (--dry-run | --clean) PATH", file=sys.stderr)
         return 2

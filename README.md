@@ -377,9 +377,6 @@ keeps Caddy's working state in `$INSTALL_ROOT/Caddy/data`; both and a custom
 CA directory setting are preserved on reinstalls. The Caddyfile is regenerated
 from the configured settings; do not edit it directly.
 
-Starting Caddy or LiteLLM checks for a conflicting systemd user listener and
-stops it if present; inability to verify it blocks startup.
-
 #### Backend configuration
 
 vLLM backends use individual sockets derived from `model_name`; no backend
@@ -435,7 +432,7 @@ and proxy settings. The following sections explain these parts together.
 | `model_list` | List of model entries, each with `model_name`, `litellm_params`, and `model_info` |
 | `model_list[].rebuild` | Boolean permission for explicit container recreation; defaults to false |
 | `model_groups` | Named, ordered lists of model names, CLI aliases, `caddy`, or LiteLLM targets; no nesting or `all` |
-| `litellm_settings.keep_alive` | Positive number of seconds, exported as `AIOHTTP_KEEPALIVE_TIMEOUT` |
+| `litellm_settings.keep_alive` | Finite positive number of seconds, exported as `AIOHTTP_KEEPALIVE_TIMEOUT` |
 | `litellm_settings.debug` | Enable proxy debug output; defaults to false, with `set_verbose` as a fallback when `debug` is omitted |
 | `litellm_settings.detailed_debug` | Enable detailed proxy debug output; defaults to false |
 | `router_settings.model_group_alias` | Map API aliases to configured model names; separate from CLI aliases |
@@ -1080,7 +1077,7 @@ usage or full help. Use `harinezumigel-llm-stack --help` when you want the guide
 | Request authentication failure | Use `LITELLM_MASTER_KEY` for clients; verify `litellm_params.api_key` references `LOCAL_VLLM_API_KEY` for backends. Recreate/restart affected services after key changes. |
 | API model not found / invalid model | Use YAML `model_name` or a configured `router_settings.model_group_alias`, not a CLI-only alias. For BGE embeddings use `bge-m3-embedder` (or `bge-m3`), not `BAAI/bge-m3`. Keep `litellm_params.model` consistent with the backend's served name. |
 | Configuration changes ignored | Recreate LiteLLM for proxy routing or API-alias changes. Recreate affected vLLM containers when their startup settings change. |
-| Proxy cannot start | Check both local images, Caddy and LiteLLM logs, the systemd user manager, and the bind address. |
+| Proxy cannot start | Check both local images, Caddy and LiteLLM logs, and the bind address. |
 
 For startup failures, inspect the relevant model's `--show-log --tail 100`
 and preview `--start --recreate --dry-run` before changing the deployment.

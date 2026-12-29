@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 import os
 import sys
 from pathlib import Path
@@ -78,71 +77,6 @@ class StackLogs(StackBase):
             )
             sys.exit(returncode)
 
-    def _litellm_logs_dir(self, *, create: bool = True) -> Path:
-        """Use only the logs directory under the existing LiteLLM deployment."""
-        logs_dir = dependencies.INSTALLED_BASE / "logs"
-        if logs_dir.is_symlink():
-            dependencies.print(
-                f"ERROR: LiteLLM logs directory must not be a symlink: {logs_dir}"
-            )
-            sys.exit(1)
-
-        if create:
-            try:
-                logs_dir.mkdir(exist_ok=True)
-            except OSError as exc:
-                dependencies.print(
-                    f"ERROR: Failed to create LiteLLM log directory: {logs_dir}"
-                )
-                dependencies.print(str(exc))
-                sys.exit(1)
-
-        return logs_dir
-
-    def _litellm_log_path(self) -> Path | None:
-        """Return the latest managed LiteLLM log path, if present."""
-        logs_dir = self._litellm_logs_dir()
-
-        if logs_dir.exists() and logs_dir.is_dir():
-            paths = sorted(
-                path
-                for path in logs_dir.glob("litellm_*.log")
-                if path.is_file() and not path.is_symlink()
-            )
-            if paths:
-                return paths[-1]
-
-        return None
-
-    def _new_litellm_log_path(self, *, create: bool = True) -> Path:
-        """Return the next timestamped LiteLLM log file path."""
-        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        return self._litellm_logs_dir(create=create) / f"litellm_{stamp}.log"
-
-    def _tail_file_logs(
-        self,
-        log_path: Path,
-        *,
-        tail: str,
-        follow: bool,
-        pretty_debug: bool = False,
-    ) -> int:
-        """Tail a local log file and stream output through the formatter."""
-        if tail.lower() == "all":
-            command = ["tail", "-n", "+1"]
-        else:
-            command = ["tail", "-n", str(tail)]
-
-        if follow:
-            command.append("-f")
-
-        command.append(str(log_path))
-        return (
-            dependencies._stream_formatted_logs(  # pyright: ignore[reportPrivateUsage]
-                command, pretty_debug=pretty_debug
-            )
-        )
-
     def show_litellm_logs(
         self,
         *,
@@ -207,6 +141,7 @@ class StackLogs(StackBase):
         self.clean_litellm_logs(dry_run=dry_run)
 
     def _vllm_log_containers(self, target: str) -> list[str]:
+        """Return the containers of one model or of all; exit if it is unknown."""
         if target == "all":
             containers: list[str] = []
             for model_name in self.models:
@@ -376,7 +311,7 @@ class StackLogs(StackBase):
                     dependencies.print(
                         dependencies.terminal_style(
                             f"            Run: docker restart {container}",
-                            code="33",
+                            code=dependencies.STYLE_WARNING,
                         )
                     )
             else:

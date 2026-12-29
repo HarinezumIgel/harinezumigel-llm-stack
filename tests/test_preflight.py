@@ -346,6 +346,12 @@ class TestImagePreflight(unittest.TestCase):
         self.assertIn("No newer-tag suggestions are available.", warning)
         self.assertNotIn("Image update check incomplete", warning)
 
+    def test_invalid_ghcr_authorization_response_is_named_in_notice(self):
+        checks = app.PreflightChecks("ghcr.io/berriai/litellm:v1.108.28", Mock())
+        with patch.object(checks._tag_checker, "_read_registry_json", return_value=[]):
+            warning = checks.check_newer_image_tags()
+        self.assertIn("GHCR returned invalid authorization metadata", warning)
+
     def test_newer_tag_digest_failure_does_not_suggest_unpinned_pull(self):
         response = {
             "images": [

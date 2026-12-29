@@ -1,6 +1,6 @@
 """Comparison of non-secret Docker container security requirements."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import json
 import os
 import re
@@ -51,6 +51,7 @@ def bind_mount_settings(
 
 
 def bind_mount_arguments(mounts: Iterable[BindMount]) -> list[str]:
+    """Return ``--mount`` options; mounts are read-only unless writable."""
     arguments: list[str] = []
     for source, destination, writable in mounts:
         option = f"type=bind,src={source},dst={destination}"
@@ -58,7 +59,16 @@ def bind_mount_arguments(mounts: Iterable[BindMount]) -> list[str]:
     return arguments
 
 
+def environment_arguments(environment: Mapping[str, str]) -> list[str]:
+    """Return ``--env NAME=value`` options for non-secret container settings."""
+    arguments: list[str] = []
+    for name, value in environment.items():
+        arguments.extend(["--env", f"{name}={value}"])
+    return arguments
+
+
 def format_bind_mounts(mounts: Iterable[BindMount]) -> str:
+    """Return one readable line for each mount."""
     return "\n".join(
         f"    {source} -> {destination} ({'read-write' if writable else 'read-only'})"
         for source, destination, writable in mounts
@@ -90,6 +100,31 @@ def managed_container_identity(
     ):
         raise ValueError("container identity does not match this installation")
     return container_id, state
+
+
+def sandbox_arguments(*, network_mode: str, tmpfs: dict[str, str]) -> list[str]:
+    """Return the ``docker run`` isolation options shared by Caddy and LiteLLM.
+
+    Keep this in step with sandbox_settings(), which verifies the same options
+    before an existing container is reused.
+    """
+    arguments = [
+        f"--network={network_mode}",
+        "--ipc=private",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit",
+        "128",
+        "--log-driver=json-file",
+        "--log-opt=max-size=10m",
+        "--log-opt=max-file=3",
+    ]
+    for mount_point, options in tmpfs.items():
+        arguments.extend(["--tmpfs", f"{mount_point}:{options}"])
+    return arguments
 
 
 def sandbox_settings(

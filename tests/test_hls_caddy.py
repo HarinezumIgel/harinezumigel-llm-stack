@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from contextlib import redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from hls_caddy import (
@@ -395,12 +395,10 @@ class CaddyLifecycleTests(unittest.TestCase):
         https.assert_called_once_with("127.0.0.1", 4443, timeout=1, context=context)
         connection.close.assert_called_once()
 
-    def test_start_creates_only_caddy_and_stops_legacy_listener_first(self):
-        events = Mock()
+    def test_start_creates_only_caddy(self):
         result = subprocess.CompletedProcess([], 0, "d" * 64, "")
         with (
             patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, self.spec, None)),
-            patch.object(self.stack, "_stop_litellm_ingress", create=True) as legacy,
             patch.object(self.stack, "_wait_for_caddy") as ready,
             patch("hls_stack_caddy.prepare_socket_directory"),
             patch("hls_stack_caddy.prepare_ingress_files"),
@@ -408,10 +406,7 @@ class CaddyLifecycleTests(unittest.TestCase):
             patch("hls_stack_caddy.os.geteuid", return_value=1000),
             patch("hls_stack_caddy.dependencies.run_command", return_value=result) as command,
         ):
-            events.attach_mock(legacy, "legacy")
-            events.attach_mock(command, "command")
             self.stack.start_caddy()
-        self.assertEqual(events.mock_calls[0], call.legacy(dry_run=False))
         self.assertEqual(command.call_count, 1)
         self.assertEqual(command.call_args.args[0][:3], ["docker", "run", "-d"])
         ready.assert_called_once()
@@ -420,7 +415,6 @@ class CaddyLifecycleTests(unittest.TestCase):
         container = ("d" * 64, "running")
         with (
             patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, self.spec, container)),
-            patch.object(self.stack, "_stop_litellm_ingress", create=True),
             patch.object(self.stack, "_wait_for_caddy") as ready,
             patch("hls_stack_caddy.prepare_socket_directory"),
             patch("hls_stack_caddy.prepare_ingress_files") as prepare,
@@ -435,7 +429,6 @@ class CaddyLifecycleTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, "d" * 64, "")
         with (
             patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, self.spec, None)),
-            patch.object(self.stack, "_stop_litellm_ingress", create=True),
             patch.object(self.stack, "_wait_for_caddy", side_effect=RuntimeError("not ready")),
             patch("hls_stack_caddy.prepare_socket_directory"),
             patch("hls_stack_caddy.prepare_ingress_files"),
@@ -451,7 +444,6 @@ class CaddyLifecycleTests(unittest.TestCase):
         container = ("d" * 64, "running")
         with (
             patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, self.spec, container)),
-            patch.object(self.stack, "_stop_litellm_ingress", create=True),
             patch.object(self.stack, "_wait_for_caddy", side_effect=RuntimeError("not ready")),
             patch("hls_stack_caddy.prepare_socket_directory"),
             patch("hls_stack_caddy.dependencies.run_command") as command,
@@ -464,14 +456,12 @@ class CaddyLifecycleTests(unittest.TestCase):
         output = io.StringIO()
         with (
             patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, self.spec, None)),
-            patch.object(self.stack, "_stop_litellm_ingress", create=True) as legacy,
             patch("hls_stack_caddy.prepare_socket_directory") as sockets,
             patch("hls_stack_caddy.prepare_ingress_files") as files,
             patch("hls_stack_caddy.dependencies.run_command") as command,
             redirect_stdout(output),
         ):
             self.stack.start_caddy(dry_run=True, recreate=True)
-        legacy.assert_not_called()
         sockets.assert_not_called()
         files.assert_not_called()
         command.assert_not_called()
@@ -502,17 +492,15 @@ class CaddyLifecycleTests(unittest.TestCase):
         ):
             self.stack._managed_caddy_container()
 
-    def test_preflight_mismatch_blocks_start_and_legacy_changes(self):
+    def test_preflight_mismatch_blocks_start(self):
         with (
             patch.object(self.stack, "_plan_caddy_start", side_effect=RuntimeError(
                 "network mode: expected 'host', found 'bridge'"
             )),
-            patch.object(self.stack, "_stop_litellm_ingress", create=True) as legacy,
             patch("hls_stack_caddy.dependencies.run_command") as command,
             self.assertRaises(SystemExit),
         ):
             self.stack.start_caddy()
-        legacy.assert_not_called()
         command.assert_not_called()
 
     def test_show_logs_labels_caddy_output(self):
@@ -571,7 +559,6 @@ class CaddyLifecycleTests(unittest.TestCase):
                 patch.dict(os.environ, {"CADDY_CA_DIR": str(saved)}),
                 patch("hls_stack_caddy.dependencies.INSTALLED_BASE", root),
                 patch.object(self.stack, "_plan_caddy_start", return_value=(self.config, spec, ("old-id", "running"))),
-                patch.object(self.stack, "_stop_litellm_ingress", create=True),
                 patch.object(self.stack, "stop_caddy", side_effect=stop),
                 patch.object(self.stack, "_wait_for_caddy"),
                 patch("hls_stack_caddy.prepare_socket_directory"),
@@ -603,7 +590,7 @@ class CaddyLifecycleTests(unittest.TestCase):
                 patch.dict(os.environ, {"CADDY_CA_DIR": str(saved), "TERM": "xterm"}),
                 patch("hls_stack_caddy.dependencies.INSTALLED_BASE", root / "install"),
                 patch.object(self.stack, "_plan_caddy_start", return_value=(config, spec, ("id", "running"))),
-                patch.object(self.stack, "_stop_litellm_ingress", create=True) as legacy,
+                patch.object(self.stack, "stop_caddy") as stop_caddy,
                 patch.object(self.stack, "_wait_for_caddy"),
                 patch("hls_stack_caddy.prepare_socket_directory"),
                 patch.object(output, "isatty", return_value=True),
@@ -615,10 +602,9 @@ class CaddyLifecycleTests(unittest.TestCase):
                 self.assertIn("Caddy CA matches its persistent copy.", output.getvalue())
                 self.assertIn(f"Caddy CA certificate SHA-256 fingerprint: {TEST_CA_FINGERPRINT}", plain)
                 (saved / "root.key").write_text("different")
-                legacy.reset_mock()
                 with self.assertRaises(SystemExit):
                     self.stack.start_caddy(recreate=True)
-                legacy.assert_not_called()
+                stop_caddy.assert_not_called()
                 self.assertIn("\033[1;31mERROR: Cannot start Caddy: Caddy CA differs", output.getvalue())
 
     def test_new_https_caddy_saves_generated_ca_and_reports_public_path(self):
@@ -647,7 +633,6 @@ class CaddyLifecycleTests(unittest.TestCase):
                 patch.dict(os.environ, {"CADDY_CA_DIR": str(saved)}),
                 patch("hls_stack_caddy.dependencies.INSTALLED_BASE", root / "install"),
                 patch.object(self.stack, "_plan_caddy_start", return_value=(config, spec, None)),
-                patch.object(self.stack, "_stop_litellm_ingress", create=True),
                 patch.object(self.stack, "_launch_caddy_container", return_value=("id", True)),
                 patch.object(self.stack, "_wait_for_caddy", side_effect=create_ca),
                 redirect_stdout(output),

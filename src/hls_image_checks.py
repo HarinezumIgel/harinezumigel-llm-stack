@@ -19,6 +19,20 @@ IMAGE_DOWNLOAD_LICENSE_NOTICE = (
 IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX = "Image tag check: Could not resolve tags"
 
 
+MAX_REGISTRY_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_GHCR_CANDIDATES = 10
+
+NIGHTLY_TAG = re.compile(r"(?:^|[-_.])nightly(?:$|[-_.])", re.IGNORECASE)
+
+# (tag, publication date); the date is None if the registry does not report it.
+PublishedTag = tuple[str, datetime | None]
+SemanticVersion = tuple[int, int, int]
+
+
+class ImageCheckError(RuntimeError):
+    """An image check could not be completed; the message explains why."""
+
+
 class CommandRunner(Protocol):
     """Callable interface used to run checked host and Docker commands."""
 
@@ -31,15 +45,53 @@ class CommandRunner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
+def command_failure_detail(result: subprocess.CompletedProcess[str]) -> str:
+    """Describe a failed Docker command, even if it printed nothing."""
+    return result.stderr.strip() or f"docker exited with status {result.returncode}"
+
+
+def inspect_registry_image(
+    command_runner: CommandRunner, reference: str, field: str
+) -> subprocess.CompletedProcess[str]:
+    """Read one JSON field ("Manifest" or "Image") without pulling the image."""
+    return command_runner(
+        [
+            "docker",
+            "buildx",
+            "imagetools",
+            "inspect",
+            f"--format={{{{json .{field}}}}}",
+            reference,
+        ],
+        capture=True,
+    )
+
+
+def _platform_from_metadata(metadata: object) -> tuple[str, str] | None:
+    """Return a lowercase (os, architecture) pair, or None if it is incomplete."""
+    if not isinstance(metadata, dict):
+        return None
+    fields = cast(dict[str, object], metadata)
+    os_name, architecture = fields.get("os"), fields.get("architecture")
+    if not isinstance(os_name, str) or not isinstance(architecture, str):
+        return None
+    return os_name.lower(), architecture.lower()
+
+
 class ImageCheckHelpers:
     """Shared image-reference and diagnostic formatting helpers."""
 
     @staticmethod
     def _has_tag(reference: str) -> bool:
+        """Return whether the reference ends in a tag, not only a registry port."""
         return ":" in reference.rsplit("/", 1)[-1]
 
     @staticmethod
     def _image_repository(reference: str) -> str:
+        """Return the full repository name without tag and digest.
+
+        Docker's short names are expanded: ``ubuntu`` is docker.io/library/ubuntu.
+        """
         repository = reference.split("@", 1)[0]
         last_component = repository.rsplit("/", 1)[-1]
         if ":" in last_component:
@@ -59,6 +111,7 @@ class ImageCheckHelpers:
 
     @staticmethod
     def _manifest_digests(output: str) -> set[str]:
+        """Return the manifest's digest, or an empty set if there is none."""
         payload: object = json.loads(output)
         if isinstance(payload, dict):
             digest = cast(dict[str, object], payload).get("digest")
@@ -68,6 +121,7 @@ class ImageCheckHelpers:
 
     @staticmethod
     def _image_update_warning(message: str) -> str:
+        """Add the prefix by which callers recognize update messages."""
         return f"Image update: {message}"
 
 
@@ -88,133 +142,122 @@ class ImageUpdateChecker(ImageCheckHelpers):
                 "specify a tag as well."
             )
 
-        if configured_digest:
-            local_digests = {configured_digest}
-        else:
-            try:
-                local_result = self._run_command(
-                    [
-                        "docker",
-                        "image",
-                        "inspect",
-                        "--format={{json .RepoDigests}}",
-                        self.image,
-                    ],
-                    capture=True,
-                )
-            except OSError as exc:
-                return self._image_update_warning(
-                    f"Could not check the local digest for {self.image!r}: {exc}"
-                )
-            if local_result.returncode != 0:
-                detail = local_result.stderr.strip()
-                return self._image_update_warning(
-                    f"Could not check the local digest for {self.image!r}: "
-                    f"{detail or f'docker exited with status {local_result.returncode}'}"
-                )
-            try:
-                repo_digests = json.loads(local_result.stdout)
-            except json.JSONDecodeError as exc:
-                return self._image_update_warning(
-                    f"Could not parse the local digest for {self.image!r}: {exc}"
-                )
-            if not isinstance(repo_digests, list):
-                return self._image_update_warning(
-                    f"Could not determine the local digest for {self.image!r}."
-                )
-            repository = self._image_repository(registry_reference)
-            local_digests = {
-                digest.rsplit("@", 1)[1]
-                for digest in cast(list[object], repo_digests)
-                if isinstance(digest, str)
-                and "@" in digest
-                and self._image_repository(digest) == repository
-            }
-            if not local_digests:
-                return self._image_update_warning(
-                    f"Could not determine the local registry digest for "
-                    f"{self.image!r}."
-                )
-
         try:
-            remote_result = self._run_command(
-                [
-                    "docker",
-                    "buildx",
-                    "imagetools",
-                    "inspect",
-                    "--format={{json .Manifest}}",
-                    registry_reference,
-                ],
-                capture=True,
-            )
-        except OSError as exc:
-            return self._image_update_warning(
-                f"Could not check the registry for {self.image!r}: {exc}"
-            )
-        if remote_result.returncode != 0:
-            detail = remote_result.stderr.strip()
-            return self._image_update_warning(
-                f"Could not check the registry for {self.image!r}: "
-                f"{detail or f'docker exited with status {remote_result.returncode}'}"
-            )
-        try:
-            remote_digests = self._manifest_digests(remote_result.stdout)
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            return self._image_update_warning(
-                f"Could not parse the registry digest for {self.image!r}: {exc}"
-            )
-        if not remote_digests:
-            return self._image_update_warning(
-                f"Could not determine the registry digest for {self.image!r}."
-            )
-        if not local_digests.intersection(remote_digests):
-            remote_digest = next(iter(remote_digests))
-            created_details = self._registry_image_created(
-                f"{registry_reference}@{remote_digest}"
-            )
-            new_reference = (
-                f"{registry_reference}@{remote_digest}"
+            local_digests = (
+                {configured_digest}
                 if configured_digest
-                else registry_reference
+                else self._local_digests(registry_reference)
             )
-            pull_command = shlex.join(["docker", "pull", new_reference])
-            pin_details = (
-                f"\nUpdate the configured image reference to: {new_reference}"
-                if configured_digest
-                else ""
-            )
-            return self._image_update_warning(
-                f"The registry digest for {self.image!r} differs from the local "
-                "image. Review the available image update; nothing was downloaded."
-                f"\n{created_details}"
-                f"\n{IMAGE_DOWNLOAD_LICENSE_NOTICE}"
-                f"\nDownload command: {pull_command}{pin_details}"
-                "\nRecreate existing containers to use the updated image."
-            )
-        return None
+            remote_digests = self._registry_digests(registry_reference)
+        except ImageCheckError as exc:
+            return self._image_update_warning(str(exc))
+        if local_digests.intersection(remote_digests):
+            return None
 
-    def _registry_image_created(self, reference: str) -> str:
-        """Return the registry image-config creation time or an explanatory error."""
+        remote_digest = next(iter(remote_digests))
+        pinned_reference = f"{registry_reference}@{remote_digest}"
+        created_details = self._registry_image_created(pinned_reference)
+        # Keep the user's style: suggest a pinned image only if it was pinned before.
+        new_reference = pinned_reference if configured_digest else registry_reference
+        pin_details = (
+            f"\nUpdate the configured image reference to: {new_reference}"
+            if configured_digest
+            else ""
+        )
+        pull_command = shlex.join(["docker", "pull", new_reference])
+        return self._image_update_warning(
+            f"The registry digest for {self.image!r} differs from the local "
+            "image. Review the available image update; nothing was downloaded."
+            f"\n{created_details}"
+            f"\n{IMAGE_DOWNLOAD_LICENSE_NOTICE}"
+            f"\nDownload command: {pull_command}{pin_details}"
+            "\nRecreate existing containers to use the updated image."
+        )
+
+    def _local_digests(self, registry_reference: str) -> set[str]:
+        """Return the registry digests that Docker recorded for the local image."""
         try:
             result = self._run_command(
                 [
                     "docker",
-                    "buildx",
-                    "imagetools",
+                    "image",
                     "inspect",
-                    "--format={{json .Image}}",
-                    reference,
+                    "--format={{json .RepoDigests}}",
+                    self.image,
                 ],
                 capture=True,
             )
         except OSError as exc:
+            raise ImageCheckError(
+                f"Could not check the local digest for {self.image!r}: {exc}"
+            ) from exc
+        if result.returncode != 0:
+            raise ImageCheckError(
+                f"Could not check the local digest for {self.image!r}: "
+                f"{command_failure_detail(result)}"
+            )
+        try:
+            repo_digests = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise ImageCheckError(
+                f"Could not parse the local digest for {self.image!r}: {exc}"
+            ) from exc
+        if not isinstance(repo_digests, list):
+            raise ImageCheckError(
+                f"Could not determine the local digest for {self.image!r}."
+            )
+        # The same local image may carry digests from several repositories.
+        repository = self._image_repository(registry_reference)
+        local_digests = {
+            digest.rsplit("@", 1)[1]
+            for digest in cast(list[object], repo_digests)
+            if isinstance(digest, str)
+            and "@" in digest
+            and self._image_repository(digest) == repository
+        }
+        if not local_digests:
+            raise ImageCheckError(
+                f"Could not determine the local registry digest for {self.image!r}."
+            )
+        return local_digests
+
+    def _registry_digests(self, registry_reference: str) -> set[str]:
+        """Return the digest that the registry currently serves for the tag."""
+        try:
+            result = inspect_registry_image(
+                self._run_command, registry_reference, "Manifest"
+            )
+        except OSError as exc:
+            raise ImageCheckError(
+                f"Could not check the registry for {self.image!r}: {exc}"
+            ) from exc
+        if result.returncode != 0:
+            raise ImageCheckError(
+                f"Could not check the registry for {self.image!r}: "
+                f"{command_failure_detail(result)}"
+            )
+        try:
+            remote_digests = self._manifest_digests(result.stdout)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ImageCheckError(
+                f"Could not parse the registry digest for {self.image!r}: {exc}"
+            ) from exc
+        if not remote_digests:
+            raise ImageCheckError(
+                f"Could not determine the registry digest for {self.image!r}."
+            )
+        return remote_digests
+
+    def _registry_image_created(self, reference: str) -> str:
+        """Return the registry image-config creation time or an explanatory error."""
+        try:
+            result = inspect_registry_image(self._run_command, reference, "Image")
+        except OSError as exc:
             return f"New image creation date unavailable: {exc}"
         if result.returncode != 0:
-            detail = result.stderr.strip()
             return (
                 "New image creation date unavailable: "
-                f"{detail or f'docker exited with status {result.returncode}'}"
+                f"{command_failure_detail(result)}"
             )
         try:
             payload = json.loads(result.stdout)
@@ -255,7 +298,12 @@ class ImageTagChecker(ImageCheckHelpers):
         self.newer_tag_filters: list[str] = []
 
     def check_newer_image_tags(self, *, include_digests: bool = False) -> str | None:
-        """Find tags published after the configured tag in supported registries."""
+        """Find tags published after the configured tag in supported registries.
+
+        Returns:
+            None if there is nothing newer, else a warning. If the tags could not be
+            looked up, the warning explains why.
+        """
         self.newer_tag_filters = []
         reference = self.image.split("@", 1)[0]
         if "@" in self.image and not self._has_tag(reference):
@@ -266,164 +314,203 @@ class ImageTagChecker(ImageCheckHelpers):
         if not self._has_tag(reference):
             tag = "latest"
         repository = self._image_repository(reference)
-        semantic_version = self._semantic_version(tag)
-        version_ordered = False
-        semantic_sort = False
+        # GHCR reports no publication dates, so its tags are compared by version.
+        is_ghcr = repository.startswith("ghcr.io/")
         try:
-            if repository.startswith("ghcr.io/"):
-                ghcr_tags = self._ghcr_tags(repository)
-                if semantic_version is None:
-                    raise ValueError(
-                        f"configured tag {tag!r} is not a stable semantic version"
-                    )
-                major, minor, patch = semantic_version
-                versions = {
-                    name: version
-                    for name in ghcr_tags
-                    if name.startswith("v") == tag.startswith("v")
-                    and (version := self._semantic_version(name)) is not None
-                    and version[0] == major
-                }
-                if tag not in versions:
-                    raise ValueError(
-                        f"configured semantic version {tag!r} was not found"
-                    )
-                newer_names = sorted(
-                    (
-                        name
-                        for name, version in versions.items()
-                        if version > (major, minor, patch)
-                    ),
-                    key=lambda name: versions[name],
-                    reverse=True,
-                )
-                newer = [(name, None) for name in newer_names[:10]]
-                self.newer_tag_filters = [
-                    f"stable semantic versions newer than {tag!r}",
-                    f"same major version ({major})",
-                    "up to the 10 highest versions checked",
-                ]
-                version_ordered = True
-                semantic_sort = True
-            elif repository.startswith("docker.io/"):
-                tags = self._docker_hub_tags(repository.removeprefix("docker.io/"))
-            elif repository.startswith("nvcr.io/"):
-                tags = self._ngc_tags(repository.removeprefix("nvcr.io/"))
-            else:
-                raise ValueError(f"tag discovery is not supported for {repository!r}")
-            if not repository.startswith("ghcr.io/"):
-                baseline = next((date for name, date in tags if name == tag), None)
-                if baseline is None:
-                    raise ValueError(f"configured tag {tag!r} was not found")
-                try:
-                    family = self._tag_family_pattern(repository, tag)
-                except ValueError:
-                    if semantic_version is None:
-                        raise
-                    major, minor, patch = semantic_version
-                    newer = [
-                        (name, date)
-                        for name, date in tags
-                        if date > baseline
-                        and (candidate := self._semantic_version(name)) is not None
-                        and candidate[0] == major
-                        and candidate > (major, minor, patch)
-                    ]
-                    self.newer_tag_filters = [
-                        f"stable semantic versions newer than {tag!r}",
-                        f"same major version ({major})",
-                        f"published after {tag!r}",
-                    ]
-                    semantic_sort = True
-                else:
-                    self.newer_tag_filters = [
-                        f"same tag family (pattern: {family.pattern})",
-                        f"published after {tag!r}",
-                        "nightly tags excluded",
-                    ]
-                    newer = [
-                        (name, date)
-                        for name, date in tags
-                        if name != tag
-                        and date > baseline
-                        and family.fullmatch(name)
-                        and not re.search(
-                            r"(?:^|[-_.])nightly(?:$|[-_.])", name, re.IGNORECASE
-                        )
-                    ]
-                if semantic_sort:
-                    newer.sort(
-                        key=lambda item: self._semantic_version(item[0]) or (0, 0, 0),
-                        reverse=True,
-                    )
-                else:
-                    newer.sort(key=lambda item: (item[1], item[0]), reverse=True)
+            newer_tags = (
+                self._newer_ghcr_tags(repository, tag)
+                if is_ghcr
+                else self._newer_dated_tags(repository, tag)
+            )
         except (OSError, URLError, ValueError, json.JSONDecodeError) as exc:
             return self._tag_discovery_notice(self.image, str(exc))
-        if not newer:
+        if not newer_tags:
             return None
 
         try:
-            platform = self._docker_platform()
-            self.newer_tag_filters.append(
-                f"supports Docker platform {platform[0]}/{platform[1]}"
-            )
-            candidates: list[tuple[str, datetime | None, str]] = []
-            for name, date in newer:
-                tag_reference = f"{repository}:{name}"
-                digest, platforms = self._registry_tag_platforms(tag_reference)
-                if platform in platforms:
-                    candidates.append((name, date, digest))
+            compatible_tags = self._compatible_tags(repository, newer_tags)
         except (RuntimeError, ValueError) as exc:
             return self._tag_discovery_notice(self.image, str(exc))
-        if not candidates:
+        if not compatible_tags:
             return None
+        text = self._format_newer_tags(
+            repository,
+            tag,
+            compatible_tags,
+            show_dates=not is_ghcr,
+            include_digests=include_digests,
+        )
+        return self._image_update_warning(text)
 
-        width = max(len("Tag"), *(len(name) for name, _, _ in candidates))
-        if version_ordered:
-            lines = [
-                f"Newer semantic versions for {self.image!r} "
-                "(publication time, model, and driver compatibility not checked):",
-                (
-                    f"          {'Tag':<{width}}  Download command"
-                    if include_digests
-                    else f"          Tag"
-                ),
-            ]
+    def _newer_ghcr_tags(self, repository: str, tag: str) -> list[PublishedTag]:
+        """Return newer versions with the same major version, highest first."""
+        tag_names = self._ghcr_tags(repository)
+        configured_version = self._semantic_version(tag)
+        if configured_version is None:
+            raise ValueError(f"configured tag {tag!r} is not a stable semantic version")
+        major = configured_version[0]
+        versions: dict[str, SemanticVersion] = {}
+        for name in tag_names:
+            # Do not mix "v1.2.3" with "1.2.3"; they can be different builds.
+            if name.startswith("v") != tag.startswith("v"):
+                continue
+            version = self._semantic_version(name)
+            if version is not None and version[0] == major:
+                versions[name] = version
+        if tag not in versions:
+            raise ValueError(f"configured semantic version {tag!r} was not found")
+        newer_names = [
+            name for name, version in versions.items() if version > configured_version
+        ]
+        newer_names.sort(key=lambda name: versions[name], reverse=True)
+        self.newer_tag_filters = [
+            f"stable semantic versions newer than {tag!r}",
+            f"same major version ({major})",
+            f"up to the {MAX_GHCR_CANDIDATES} highest versions checked",
+        ]
+        return [(name, None) for name in newer_names[:MAX_GHCR_CANDIDATES]]
+
+    def _newer_dated_tags(self, repository: str, tag: str) -> list[PublishedTag]:
+        """Return comparable tags published after the configured one, newest first."""
+        if repository.startswith("docker.io/"):
+            published_tags = self._docker_hub_tags(
+                repository.removeprefix("docker.io/")
+            )
+        elif repository.startswith("nvcr.io/"):
+            published_tags = self._ngc_tags(repository.removeprefix("nvcr.io/"))
         else:
-            lines = [
+            raise ValueError(f"tag discovery is not supported for {repository!r}")
+        configured_tag_date = next(
+            (date for name, date in published_tags if name == tag), None
+        )
+        if configured_tag_date is None:
+            raise ValueError(f"configured tag {tag!r} was not found")
+        later_tags = [
+            (name, date) for name, date in published_tags if date > configured_tag_date
+        ]
+
+        try:
+            tag_family = self._tag_family_pattern(repository, tag)
+        except ValueError:
+            configured_version = self._semantic_version(tag)
+            if configured_version is None:
+                raise
+            return self._newer_versions(tag, configured_version, later_tags)
+
+        self.newer_tag_filters = [
+            f"same tag family (pattern: {tag_family.pattern})",
+            f"published after {tag!r}",
+            "nightly tags excluded",
+        ]
+        later_tags.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        newer_tags: list[PublishedTag] = []
+        for name, date in later_tags:
+            if name == tag or not tag_family.fullmatch(name):
+                continue
+            if NIGHTLY_TAG.search(name):
+                continue
+            newer_tags.append((name, date))
+        return newer_tags
+
+    def _newer_versions(
+        self,
+        tag: str,
+        configured_version: SemanticVersion,
+        later_tags: list[tuple[str, datetime]],
+    ) -> list[PublishedTag]:
+        """Return higher versions with the same major version, highest first."""
+        major = configured_version[0]
+        newer_versions: list[tuple[SemanticVersion, str, datetime]] = []
+        for name, date in later_tags:
+            version = self._semantic_version(name)
+            if (
+                version is not None
+                and version[0] == major
+                and version > configured_version
+            ):
+                newer_versions.append((version, name, date))
+        newer_versions.sort(key=lambda item: item[0], reverse=True)
+        self.newer_tag_filters = [
+            f"stable semantic versions newer than {tag!r}",
+            f"same major version ({major})",
+            f"published after {tag!r}",
+        ]
+        return [(name, date) for _, name, date in newer_versions]
+
+    def _compatible_tags(
+        self, repository: str, newer_tags: list[PublishedTag]
+    ) -> list[tuple[str, datetime | None, str]]:
+        """Keep tags for this machine's platform and add their digests."""
+        platform = self._docker_platform()
+        self.newer_tag_filters.append(
+            f"supports Docker platform {platform[0]}/{platform[1]}"
+        )
+        compatible_tags: list[tuple[str, datetime | None, str]] = []
+        for name, date in newer_tags:
+            digest, platforms = self._registry_tag_platforms(f"{repository}:{name}")
+            if platform in platforms:
+                compatible_tags.append((name, date, digest))
+        return compatible_tags
+
+    def _format_newer_tags(
+        self,
+        repository: str,
+        tag: str,
+        compatible_tags: list[tuple[str, datetime | None, str]],
+        *,
+        show_dates: bool,
+        include_digests: bool,
+    ) -> str:
+        """Return a table of newer tags; the first row is marked as the latest."""
+        width = max(len("Tag"), *(len(name) for name, _, _ in compatible_tags))
+        if show_dates:
+            title = (
                 f"Newer tags for {self.image!r} (published after {tag!r}; "
-                "model and driver compatibility not checked):",
-                (
+                "model and driver compatibility not checked):"
+            )
+            header = f"          {'Tag':<{width}}  Published (UTC)"
+            if include_digests:
+                header = (
                     f"          {'Tag':<{width}}  {'Published (UTC)':<25}  "
                     "Download command"
-                    if include_digests
-                    else f"          {'Tag':<{width}}  Published (UTC)"
-                ),
-            ]
+                )
+        else:
+            title = (
+                f"Newer semantic versions for {self.image!r} "
+                "(publication time, model, and driver compatibility not checked):"
+            )
+            header = "          Tag"
+            if include_digests:
+                header = f"          {'Tag':<{width}}  Download command"
+        lines = [title]
         if include_digests:
-            lines.insert(1, IMAGE_DOWNLOAD_LICENSE_NOTICE)
-        for index, (name, date, digest) in enumerate(candidates):
+            lines.append(IMAGE_DOWNLOAD_LICENSE_NOTICE)
+        lines.append(header)
+
+        for index, (name, date, digest) in enumerate(compatible_tags):
             marker = "LATEST  " if index == 0 else "        "
-            if version_ordered:
+            if date is None:
                 row = f"  {marker}{name}"
             else:
-                assert date is not None
                 published = date.astimezone(timezone.utc).isoformat(timespec="seconds")
                 row = f"  {marker}{name:<{width}}  {published:<25}"
             if include_digests:
-                tag_reference = f"{repository}:{name}"
-                pull = shlex.join(["docker", "pull", f"{tag_reference}@{digest}"])
-                row += f"  {pull}"
+                pinned_reference = f"{repository}:{name}@{digest}"
+                row += f"  {shlex.join(['docker', 'pull', pinned_reference])}"
             lines.append(row)
         lines.append(
             "Review compatibility and pin the selected image digest before use; "
             "recreate existing containers to apply it."
         )
-        return self._image_update_warning("\n".join(lines))
+        return "\n".join(lines)
 
     @staticmethod
     def _tag_family_pattern(repository: str, tag: str) -> re.Pattern[str]:
+        """Return a pattern for tags that are variants of the same product line.
+
+        Raises:
+            ValueError: If the naming scheme of this repository is not known.
+        """
         if repository == "docker.io/vllm/vllm-openai" and re.fullmatch(
             r"qwen4(?:-(?:arm64|x86_64)-cu[0-9]+)?", tag
         ):
@@ -437,6 +524,7 @@ class ImageTagChecker(ImageCheckHelpers):
         )
 
     def _docker_platform(self) -> tuple[str, str]:
+        """Return Docker's (os, architecture) in registry notation."""
         try:
             result = self._run_command(
                 ["docker", "info", "--format={{.OSType}}/{{.Architecture}}"],
@@ -447,7 +535,7 @@ class ImageTagChecker(ImageCheckHelpers):
         if result.returncode != 0:
             raise RuntimeError(
                 "could not determine Docker platform: "
-                f"{result.stderr.strip() or f'docker exited with status {result.returncode}'}"
+                f"{command_failure_detail(result)}"
             )
         parts = result.stdout.strip().lower().split("/")
         if len(parts) != 2 or not all(parts):
@@ -459,10 +547,12 @@ class ImageTagChecker(ImageCheckHelpers):
     def _read_registry_json(
         url: str, *, headers: dict[str, str] | None = None
     ) -> object:
+        """Download and parse a JSON response of limited size."""
         request = Request(url, headers=headers) if headers else url
         with urlopen(request, timeout=15) as response:
-            data = response.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
+            # Read one extra byte to detect a response above the limit.
+            data = response.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
+        if len(data) > MAX_REGISTRY_RESPONSE_BYTES:
             raise ValueError("registry response exceeded 4 MiB")
         return json.loads(data)
 
@@ -470,6 +560,7 @@ class ImageTagChecker(ImageCheckHelpers):
     def _tag_records(
         items: object, *, name_field: str, date_field: str
     ) -> list[tuple[str, datetime]]:
+        """Validate registry entries and return (tag, publication date)."""
         if not isinstance(items, list):
             raise ValueError("registry tag list is missing or invalid")
         result: list[tuple[str, datetime]] = []
@@ -493,6 +584,7 @@ class ImageTagChecker(ImageCheckHelpers):
         return result
 
     def _ngc_tags(self, repository: str) -> list[tuple[str, datetime]]:
+        """Return all tags from NVIDIA's registry."""
         path = "/".join(quote(part, safe="") for part in repository.split("/"))
         payload = self._read_registry_json(
             f"https://api.ngc.nvidia.com/v2/repos/{path}/images"
@@ -505,6 +597,10 @@ class ImageTagChecker(ImageCheckHelpers):
         )
 
     def _docker_hub_tags(self, repository: str) -> list[tuple[str, datetime]]:
+        """Return all tags from Docker Hub, following its pages.
+
+        Page links come from the response, so each is checked before it is used.
+        """
         parts = repository.split("/")
         if len(parts) != 2:
             raise ValueError(f"invalid Docker Hub repository {repository!r}")
@@ -541,6 +637,7 @@ class ImageTagChecker(ImageCheckHelpers):
         return tags
 
     def _ghcr_tags(self, repository: str) -> list[str]:
+        """Return tag names from GitHub's registry, using an anonymous token."""
         path = repository.removeprefix("ghcr.io/")
         parts = path.split("/")
         if len(parts) < 2 or any(
@@ -553,7 +650,7 @@ class ImageTagChecker(ImageCheckHelpers):
         )
         token_payload = self._read_registry_json(token_url)
         if not isinstance(token_payload, dict):
-            raise ValueError("urned invalid authorization metadata")
+            raise ValueError("GHCR returned invalid authorization metadata")
         token_data = cast(dict[str, object], token_payload)
         token = token_data.get("token", token_data.get("access_token"))
         if not isinstance(token, str) or not token:
@@ -585,7 +682,8 @@ class ImageTagChecker(ImageCheckHelpers):
         return tags
 
     @staticmethod
-    def _semantic_version(tag: str) -> tuple[int, int, int] | None:
+    def _semantic_version(tag: str) -> SemanticVersion | None:
+        """Parse 1.2.3 or v1.2.3; return None for pre-releases and others."""
         match = re.fullmatch(
             r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",
             tag,
@@ -598,25 +696,20 @@ class ImageTagChecker(ImageCheckHelpers):
     def _registry_tag_platforms(
         self, reference: str
     ) -> tuple[str, set[tuple[str, str]]]:
+        """Return the tag's digest and all platforms that it supports.
+
+        Raises:
+            RuntimeError: If the registry cannot be reached.
+            ValueError: If its response is incomplete.
+        """
         try:
-            result = self._run_command(
-                [
-                    "docker",
-                    "buildx",
-                    "imagetools",
-                    "inspect",
-                    "--format={{json .Manifest}}",
-                    reference,
-                ],
-                capture=True,
-            )
+            result = inspect_registry_image(self._run_command, reference, "Manifest")
         except OSError as exc:
             raise RuntimeError(f"could not inspect {reference!r}: {exc}") from exc
         if result.returncode != 0:
-            detail = result.stderr.strip()
             raise RuntimeError(
                 f"could not inspect {reference!r}: "
-                f"{detail or f'docker exited with status {result.returncode}'}"
+                f"{command_failure_detail(result)}"
             )
         try:
             digests = self._manifest_digests(result.stdout)
@@ -638,52 +731,48 @@ class ImageTagChecker(ImageCheckHelpers):
             for entry in cast(list[object], entries):
                 if not isinstance(entry, dict):
                     raise ValueError(f"invalid platform metadata for {reference!r}")
-                platform = cast(dict[str, object], entry).get("platform")
-                if isinstance(platform, dict):
-                    data = cast(dict[str, object], platform)
-                    os_name, architecture = data.get("os"), data.get("architecture")
-                    if isinstance(os_name, str) and isinstance(architecture, str):
-                        platforms.add((os_name.lower(), architecture.lower()))
+                platform = _platform_from_metadata(
+                    cast(dict[str, object], entry).get("platform")
+                )
+                if platform is not None:
+                    platforms.add(platform)
         elif entries is None:
-            pinned = f"{reference}@{digest}"
-            try:
-                result = self._run_command(
-                    [
-                        "docker",
-                        "buildx",
-                        "imagetools",
-                        "inspect",
-                        "--format={{json .Image}}",
-                        pinned,
-                    ],
-                    capture=True,
-                )
-            except OSError as exc:
-                raise RuntimeError(
-                    f"could not inspect platform for {reference!r}: {exc}"
-                ) from exc
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"could not inspect platform for {reference!r}: "
-                    f"{result.stderr.strip() or f'docker exited with status {result.returncode}'}"
-                )
-            try:
-                image: object = json.loads(result.stdout)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"invalid platform metadata for {reference!r}: {exc}"
-                ) from exc
-            if isinstance(image, dict):
-                data = cast(dict[str, object], image)
-                os_name, architecture = data.get("os"), data.get("architecture")
-                if isinstance(os_name, str) and isinstance(architecture, str):
-                    platforms.add((os_name.lower(), architecture.lower()))
+            # No list of manifests: the tag holds a single-platform image.
+            platform = self._single_image_platform(reference, digest)
+            if platform is not None:
+                platforms.add(platform)
         if not platforms:
             raise ValueError(f"platform metadata unavailable for {reference!r}")
         return digest, platforms
 
+    def _single_image_platform(
+        self, reference: str, digest: str
+    ) -> tuple[str, str] | None:
+        """Read the platform from the configuration of a single-platform image."""
+        try:
+            result = inspect_registry_image(
+                self._run_command, f"{reference}@{digest}", "Image"
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"could not inspect platform for {reference!r}: {exc}"
+            ) from exc
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"could not inspect platform for {reference!r}: "
+                f"{command_failure_detail(result)}"
+            )
+        try:
+            image: object = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"invalid platform metadata for {reference!r}: {exc}"
+            ) from exc
+        return _platform_from_metadata(image)
+
     @staticmethod
     def _tag_discovery_notice(image: str, reason: str) -> str:
+        """Explain why no newer tags can be suggested."""
         return (
             f"{IMAGE_TAG_CHECK_UNAVAILABLE_PREFIX} for {image!r}: {reason}.\n"
             "No newer-tag suggestions are available."

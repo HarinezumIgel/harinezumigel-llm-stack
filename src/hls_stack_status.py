@@ -10,9 +10,91 @@ import sys
 from typing import Any, cast
 
 import hls_stack_support as dependencies
-from hls_caddy import CaddyIngressConfig, caddy_container_name
+from hls_caddy import CaddyIngressConfig, bracket_ipv6, caddy_container_name
 from hls_stack_base import StackBase
 from hls_stack_parser import build_argument_parser
+from hls_stack_support import ModelDeployment
+
+
+# model_info keys that the detailed model list shows if they are configured.
+DISPLAYED_MODEL_INFO_KEYS = (
+    "model_dir",
+    "docker_image",
+    "privileged",
+    "use_rust_frontend",
+    "ipc",
+    "tensor_parallel_size",
+    "engine_ready_timeout_s",
+    "max_model_len",
+    "disable_flashinfer_autotune",
+    "quantization",
+    "load_format",
+    "kv_cache_dtype",
+    "override_generation_config",
+    "max_num_batched_tokens",
+    "max_num_seqs",
+    "attention_backend",
+    "attention_config",
+    "compilation_config",
+    "structured_outputs_config",
+    "enable_prefix_caching",
+    "enable_chunked_prefill",
+    "enforce_eager",
+    "enable_auto_tool_choice",
+    "reasoning_config",
+    "tool_call_parser",
+    "reasoning_parser",
+    "speculative_config",
+    "trust_remote_code",
+)
+STATUS_TABLE_HEADER = (
+    "MODEL",
+    "STATE/READY",
+    "CONTAINER",
+    "ID",
+    "IMAGE",
+    "STATUS",
+    "CREATED",
+    "PORTS",
+)
+
+
+def _parse_docker_rows(
+    output: str,
+    required_fields: tuple[str, ...],
+    *,
+    response_name: str,
+    missing_fields_text: str,
+) -> list[dict[str, str]]:
+    """Parse ``docker ps --format '{{json .}}'``, which prints one object per line.
+
+    Exits if a line is not an object or if a required text field is missing.
+    """
+    rows: list[dict[str, str]] = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = cast(object, json.loads(line))
+        except json.JSONDecodeError as exc:
+            dependencies.print(f"ERROR: Invalid Docker {response_name} response: {exc}")
+            sys.exit(1)
+        if not isinstance(row, dict) or not all(
+            isinstance(cast(dict[str, object], row).get(field), str)
+            for field in required_fields
+        ):
+            dependencies.print(
+                f"ERROR: Docker {response_name} response is missing "
+                f"{missing_fields_text}"
+            )
+            sys.exit(1)
+        rows.append(cast(dict[str, str], row))
+    return rows
+
+
+def _print_field(name: str, value: object) -> None:
+    """Print one aligned line of the detailed model list."""
+    dependencies.print(f"  {name + ':':<25} {value}")
 
 
 class StackStatus(StackBase):
@@ -31,30 +113,15 @@ class StackStatus(StackBase):
             result = dependencies.run_command(
                 ["docker", "ps", "--format", "{{json .}}"], capture=True
             )
-            if result.returncode != 0:
-                dependencies.print("ERROR: Failed to query running Docker containers")
-                dependencies.print(result.stderr.strip())
-                sys.exit(1)
-            containers = []
-            for line in result.stdout.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    dependencies.print(
-                        f"ERROR: Invalid Docker connection response: {exc}"
-                    )
-                    sys.exit(1)
-                if not isinstance(item, dict) or not all(
-                    isinstance(cast("dict[str, object]", item).get(field), str)
-                    for field in ("Names", "State", "ID")
-                ):
-                    dependencies.print(
-                        "ERROR: Docker connection response is missing text fields"
-                    )
-                    sys.exit(1)
-                containers.append(cast("dict[str, Any]", item))
+            dependencies.exit_if_command_failed(
+                result, "Failed to query running Docker containers", exit_code=1
+            )
+            containers = _parse_docker_rows(
+                result.stdout,
+                ("Names", "State", "ID"),
+                response_name="connection",
+                missing_fields_text="text fields",
+            )
             proxy = self._managed_litellm_container()
 
         groups: dict[str, list[tuple[str, str, dict[str, str]]]] = {}
@@ -75,27 +142,7 @@ class StackStatus(StackBase):
         if not groups:
             dependencies.print("No configured models are running.")
             return
-        host = self.config.caddy_bind_host
-        if ":" in host:
-            host = f"[{host}]"
-        caddy = self._managed_caddy_container()
-        if (
-            proxy is not None
-            and proxy[1] == "running"
-            and caddy
-            and caddy[1] == "running"
-        ):
-            ingress = CaddyIngressConfig.from_environment(
-                self.config.caddy_bind_host, self.config.caddy_http_port, os.environ
-            )
-            urls: list[str] = []
-            if ingress.mode in ("http", "both"):
-                urls.append(f"http://{host}:{ingress.http_port}/v1")
-            if ingress.mode in ("https", "both"):
-                urls.append(f"https://{host}:{ingress.https_port}/v1")
-            published = ", ".join(urls)
-        else:
-            published = "(not published: Caddy or LiteLLM is not running)"
+        published_urls = self._published_endpoint(proxy)
         for category, members in groups.items():
             dependencies.print(
                 "\n" + dependencies.terminal_style(category, accent=True)
@@ -103,10 +150,24 @@ class StackStatus(StackBase):
             for name, label, container in members:
                 dependencies.print(label)
                 dependencies.print(f"  Model: {name}")
-                dependencies.print(f"  Published endpoint: {published}")
+                dependencies.print(f"  Published endpoint: {published_urls}")
                 log_path = self._docker_container_log_path(container["ID"])
                 dependencies.print(f"  Log file: {log_path or '(not available)'}")
                 dependencies.print(f"  Socket: {dependencies.vllm_socket_path(name)}")
+
+    def _published_endpoint(self, proxy: tuple[str, str] | None) -> str:
+        """Return the client URLs, or a note if Caddy or LiteLLM is not running."""
+        caddy = self._managed_caddy_container()
+        for container in (proxy, caddy):
+            if container is None or container[1] != "running":
+                return "(not published: Caddy or LiteLLM is not running)"
+        ingress = CaddyIngressConfig.from_environment(
+            self.config.caddy_bind_host, self.config.caddy_http_port, os.environ
+        )
+        host = bracket_ipv6(self.config.caddy_bind_host)
+        return ", ".join(
+            f"{scheme}://{host}:{port}/v1" for scheme, port in ingress.listeners()
+        )
 
     def show_status(
         self,
@@ -118,122 +179,118 @@ class StackStatus(StackBase):
         result = dependencies.run_command(
             ["docker", "ps", "-a", "--format", "{{json .}}"], capture=True
         )
-        if result.returncode != 0:
-            dependencies.print("ERROR: Failed to query Docker containers")
-            dependencies.print(result.stderr.strip())
-            sys.exit(1)
+        dependencies.exit_if_command_failed(
+            result, "Failed to query Docker containers", exit_code=1
+        )
 
-        fields = ("Names", "State", "ID", "Image", "Status", "CreatedAt", "Ports")
-        containers: list[dict[str, str]] = []
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            try:
-                container = cast(object, json.loads(line))
-            except json.JSONDecodeError as exc:
-                dependencies.print(f"ERROR: Invalid Docker status response: {exc}")
-                sys.exit(1)
-            if not isinstance(container, dict):
-                dependencies.print(
-                    "ERROR: Docker status response is missing expected text fields"
-                )
-                sys.exit(1)
-            container_fields = cast(dict[str, object], container)
-            if not all(
-                isinstance(container_fields.get(field), str) for field in fields
-            ):
-                dependencies.print(
-                    "ERROR: Docker status response is missing expected text fields"
-                )
-                sys.exit(1)
-            containers.append(cast(dict[str, str], container_fields))
-
+        containers = _parse_docker_rows(
+            result.stdout,
+            ("Names", "State", "ID", "Image", "Status", "CreatedAt", "Ports"),
+            response_name="status",
+            missing_fields_text="expected text fields",
+        )
         proxy = self._managed_litellm_container()
         dependencies.print("\n=== Configured Model Status ===\n")
-        rows = [
-            (
-                "MODEL",
-                "STATE/READY",
-                "CONTAINER",
-                "ID",
-                "IMAGE",
-                "STATUS",
-                "CREATED",
-                "PORTS",
-            )
-        ]
-        for model_name in sorted(self.models if model_names is None else model_names):
-            matches = [
+        rows = self._model_status_rows(
+            containers, sorted(self.models if model_names is None else model_names)
+        )
+        self._print_status_table(rows)
+        dependencies.print("\nReadiness reflects startup logs, not current API health.")
+        self._print_caddy_status()
+        self._print_litellm_status(proxy)
+        self.show_running_model_connections(
+            model_names, containers=containers, proxy=proxy, model_display=model_display
+        )
+
+    def _model_status_rows(
+        self, containers: list[dict[str, str]], model_names: list[str]
+    ) -> list[tuple[str, ...]]:
+        """Return table rows in STATUS_TABLE_HEADER order, active models last."""
+        rows: list[tuple[str, ...]] = []
+        for model_name in model_names:
+            model_containers = [
                 container
                 for container in containers
                 if self._container_matches_model(container["Names"], model_name)
             ]
-            if not matches:
+            if not model_containers:
                 rows.append((model_name, "not created", "-", "-", "-", "-", "-", "-"))
-            for container in sorted(matches, key=lambda item: item["Names"]):
+            for container in sorted(model_containers, key=lambda item: item["Names"]):
                 state = container["State"]
-                readiness = (
-                    self._vllm_readiness(container["Names"])
-                    if state == "running"
-                    else "-"
-                )
-                try:
-                    created_at = datetime.datetime.strptime(
-                        " ".join(container["CreatedAt"].split()[:3]),
-                        "%Y-%m-%d %H:%M:%S %z",
-                    )
-                except ValueError as exc:
-                    dependencies.print(
-                        "ERROR: Invalid Docker creation timestamp for "
-                        f"{container['Names']}: {exc}"
-                    )
-                    sys.exit(1)
+                if state == "running":
+                    state = f"running/{self._vllm_readiness(container['Names'])}"
                 rows.append(
                     (
                         model_name,
-                        f"{state}/{readiness}" if state == "running" else state,
+                        state,
                         container["Names"],
                         container["ID"],
                         container["Image"],
                         container["Status"],
-                        created_at.astimezone(datetime.timezone.utc).strftime(
-                            "%Y-%m-%d %H:%M:%SZ"
-                        ),
+                        self._creation_time_utc(container),
                         container["Ports"] or "-",
                     )
                 )
-        rows[1:] = sorted(
-            rows[1:],
+        return sorted(
+            rows,
             key=lambda row: (
                 row[1].startswith(("running/", "restarting")),
                 row[0],
                 row[2],
             ),
         )
-        widths = [max(len(row[index]) for row in rows) for index in range(8)]
-        for row in rows:
+
+    @staticmethod
+    def _creation_time_utc(container: dict[str, str]) -> str:
+        """Convert Docker's creation time, such as 2026-12-26 16:00:00 +0100 CET."""
+        try:
+            # Drop the time zone name; strptime cannot parse all of them.
+            created_at = datetime.datetime.strptime(
+                " ".join(container["CreatedAt"].split()[:3]),
+                "%Y-%m-%d %H:%M:%S %z",
+            )
+        except ValueError as exc:
+            dependencies.print(
+                "ERROR: Invalid Docker creation timestamp for "
+                f"{container['Names']}: {exc}"
+            )
+            sys.exit(1)
+        return created_at.astimezone(datetime.timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%SZ"
+        )
+
+    @staticmethod
+    def _print_status_table(rows: list[tuple[str, ...]]) -> None:
+        """Print aligned rows; running models are highlighted."""
+        table = [STATUS_TABLE_HEADER, *rows]
+        widths = [
+            max(len(row[column]) for row in table)
+            for column in range(len(STATUS_TABLE_HEADER))
+        ]
+        for row in table:
             line = "  ".join(value.ljust(width) for value, width in zip(row, widths))
-            if row[1].startswith("running/"):
+            state = row[1]
+            if state == "running/ready":
                 line = dependencies.terminal_style(
-                    line, code="32" if row[1] == "running/ready" else "36"
+                    line, code=dependencies.STYLE_SUCCESS
                 )
-            elif row[1] == "restarting":
-                line = dependencies.terminal_style(line, code="36")
+            elif state.startswith("running/") or state == "restarting":
+                line = dependencies.terminal_style(line, code=dependencies.STYLE_ACCENT)
             # Table data may contain colons; do not restyle it as a label.
             builtins.print(line)
 
-        dependencies.print("\nReadiness reflects startup logs, not current API health.")
+    def _print_caddy_status(self) -> None:
+        """Print Caddy's container state and its configured listeners."""
         dependencies.print("\n=== Caddy Status ===\n")
         caddy = self._managed_caddy_container()
         dependencies.print(f"Caddy: {caddy[1] if caddy else 'not created'}")
         if caddy:
             name = caddy_container_name(dependencies.litellm_container_identity())
             dependencies.print(f"  Container: {name} ({caddy[0][:12]})")
+        # Read the raw values, so an invalid configuration can still be displayed.
         mode = os.environ.get("CADDY_INGRESS_MODE", "https").strip().lower()
         dependencies.print(f"  Ingress mode: {mode or '(not configured)'}")
-        bind_host = self.config.caddy_bind_host or "(not configured)"
-        if ":" in bind_host:
-            bind_host = f"[{bind_host}]"
+        bind_host = bracket_ipv6(self.config.caddy_bind_host or "(not configured)")
         if mode in ("http", "both"):
             port = (
                 str(self.config.caddy_http_port)
@@ -245,6 +302,8 @@ class StackStatus(StackBase):
             port = os.environ.get("CADDY_HTTPS_PORT", "4443") or "(not configured)"
             dependencies.print(f"  HTTPS bind: {bind_host}:{port}")
 
+    def _print_litellm_status(self, proxy: tuple[str, str] | None) -> None:
+        """Print LiteLLM's container state and configuration file."""
         dependencies.print("\n=== LiteLLM Status ===\n")
         dependencies.print(f"LiteLLM: {proxy[1] if proxy else 'not created'}")
         if proxy:
@@ -253,9 +312,6 @@ class StackStatus(StackBase):
             )
             dependencies.print("  Readiness: unknown")
         dependencies.print(f"  Config: {self.config.litellm_config}")
-        self.show_running_model_connections(
-            model_names, containers=containers, proxy=proxy, model_display=model_display
-        )
 
     def _print_container_reuse_notice(
         self, container_name: str, model_name: str, port: int | None
@@ -334,116 +390,79 @@ class StackStatus(StackBase):
         """Print configured model deployments."""
         dependencies.print("\nModels from LiteLLM config:")
         dependencies.print("---------------------------")
-
-        interesting_keys = [
-            "model_dir",
-            "docker_image",
-            "privileged",
-            "use_rust_frontend",
-            "ipc",
-            "tensor_parallel_size",
-            "engine_ready_timeout_s",
-            "max_model_len",
-            "disable_flashinfer_autotune",
-            "quantization",
-            "load_format",
-            "kv_cache_dtype",
-            "override_generation_config",
-            "max_num_batched_tokens",
-            "max_num_seqs",
-            "attention_backend",
-            "attention_config",
-            "compilation_config",
-            "structured_outputs_config",
-            "enable_prefix_caching",
-            "enable_chunked_prefill",
-            "enforce_eager",
-            "enable_auto_tool_choice",
-            "reasoning_config",
-            "tool_call_parser",
-            "reasoning_parser",
-            "speculative_config",
-            "trust_remote_code",
-        ]
-
         for model in self.models.values():
-            raw_info = model.model_info
-            generation_config, _ = model.generation_settings()
-            backend_served = dependencies.backend_model_without_provider(
-                model.backend_model
-            )
-
-            dependencies.print(f"{model.name}")
-            if model.alias:
-                dependencies.print(f"  alias:                    {model.alias}")
-            if model.description:
-                dependencies.print(f"  description:              {model.description}")
-            if model.detail:
-                dependencies.print(f"  detail:                   {model.detail}")
-            dependencies.print(f"  api_base:                 {model.api_base}")
-            dependencies.print(f"  api_base_host:            {model.api_base_host}")
-            dependencies.print(f"  api_base_port:            {model.api_base_port}")
-            dependencies.print(f"  vllm_host:                {self.config.vllm_host}")
-            dependencies.print(
-                f"  vllm_bind_host:           {self.config.vllm_bind_host}"
-            )
-            dependencies.print(f"  backend_model:            {model.backend_model}")
-            dependencies.print(f"  backend_served_model:     {backend_served}")
-            dependencies.print(f"  context_length:           {model.context_length}")
-            dependencies.print(f"  max_input_tokens:         {model.max_input_tokens}")
-            dependencies.print(f"  max_output_tokens:        {model.max_output_tokens}")
-            dependencies.print(
-                f"  gpu_memory_utilization:   {model.gpu_memory_utilization}"
-            )
-            dependencies.print(
-                f"  max_num_seqs:             {model.max_num_seqs or '(vLLM default)'}"
-            )
-            dependencies.print(f"  generation_config:        {generation_config}")
-            sampling_info = dependencies.format_sampling_parameters(
-                cast(dict[str, Any], raw_info.get("override_generation_config") or {}),
-                model.litellm_params,
-            )
-            if sampling_info:
-                dependencies.print(
-                    f"  sampling_defaults:        {', '.join(sampling_info)}"
-                )
-
-            for key in interesting_keys:
-                if key in raw_info:
-                    dependencies.print(f"  {key:<25} {raw_info.get(key)}")
-
-            if model.license:
-                dependencies.print(f"  license:                  {model.license}")
-            if model.upstream:
-                dependencies.print(f"  upstream:                 {model.upstream}")
-
-            if model.backend_model and backend_served != model.name:
-                dependencies.print(
-                    "  WARNING: backend served model does not match model_name"
-                )
-                dependencies.print(f"  Recommended: model: openai/{model.name}")
-
-            dependencies.print()
-
+            self._print_model(model)
         self.list_aliases_and_groups()
+
+    def _print_model(self, model: ModelDeployment) -> None:
+        """Print all configured settings of one model."""
+        model_info = model.model_info
+        generation_config, _ = model.generation_settings()
+        served_name = dependencies.backend_model_without_provider(model.backend_model)
+
+        dependencies.print(f"{model.name}")
+        if model.alias:
+            _print_field("alias", model.alias)
+        if model.description:
+            _print_field("description", model.description)
+        if model.detail:
+            _print_field("detail", model.detail)
+        _print_field("api_base", model.api_base)
+        _print_field("api_base_host", model.api_base_host)
+        _print_field("api_base_port", model.api_base_port)
+        _print_field("vllm_host", self.config.vllm_host)
+        _print_field("vllm_bind_host", self.config.vllm_bind_host)
+        _print_field("backend_model", model.backend_model)
+        _print_field("backend_served_model", served_name)
+        _print_field("context_length", model.context_length)
+        _print_field("max_input_tokens", model.max_input_tokens)
+        _print_field("max_output_tokens", model.max_output_tokens)
+        _print_field("gpu_memory_utilization", model.gpu_memory_utilization)
+        _print_field("max_num_seqs", model.max_num_seqs or "(vLLM default)")
+        _print_field("generation_config", generation_config)
+        sampling_info = dependencies.format_sampling_parameters(
+            cast(dict[str, Any], model_info.get("override_generation_config") or {}),
+            model.litellm_params,
+        )
+        if sampling_info:
+            _print_field("sampling_defaults", ", ".join(sampling_info))
+
+        for key in DISPLAYED_MODEL_INFO_KEYS:
+            if key in model_info:
+                dependencies.print(f"  {key:<25} {model_info.get(key)}")
+
+        if model.license:
+            _print_field("license", model.license)
+        if model.upstream:
+            _print_field("upstream", model.upstream)
+
+        if model.backend_model and served_name != model.name:
+            dependencies.print(
+                "  WARNING: backend served model does not match model_name"
+            )
+            dependencies.print(f"  Recommended: model: openai/{model.name}")
+
+        dependencies.print()
 
     def list_aliases_and_groups(self) -> None:
         """Print compact alias and ordered model-group tables."""
         aliases = [
-            (m.alias, m.name, m.description) for m in self.models.values() if m.alias
+            (model.alias, model.name, model.description)
+            for model in self.models.values()
+            if model.alias
         ]
         dependencies.print(dependencies.terminal_style("Aliases"))
         dependencies.print("-------")
         if aliases:
-            col_alias = max(len(a) for a, _, _ in aliases)
-            col_name = max(len(n) for _, n, _ in aliases)
+            alias_width = max(len(alias) for alias, _, _ in aliases)
+            name_width = max(len(name) for _, name, _ in aliases)
             for alias, model_name, description in aliases:
-                desc_display = description or "(no description)"
+                description_text = description or "(no description)"
                 alias_display = dependencies.terminal_style(
-                    f"{alias:<{col_alias}}", accent=True
+                    f"{alias:<{alias_width}}", accent=True
                 )
                 dependencies.print(
-                    f"  {alias_display}  →  {model_name:<{col_name}}  {desc_display}"
+                    f"  {alias_display}  →  {model_name:<{name_width}}  {description_text}"
                 )
             dependencies.print()
         else:

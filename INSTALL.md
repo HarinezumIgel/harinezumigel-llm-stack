@@ -89,8 +89,6 @@ terminal when creating the installation directory or installing system packages.
 If the Docker prerequisite check fails, run `docker info` as the same user to
 see whether the daemon is stopped or access is denied. Docker group membership
 grants root-equivalent privileges; do not run the installer as root.
-Startup and LiteLLM stop require a working systemd user manager to verify and
-stop a conflicting user listener safely.
 
 The installer installs PyYAML if needed, using the system package manager or a
 hash-verified pip requirement.

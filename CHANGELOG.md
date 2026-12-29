@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [12/11/2026 Versin 167]
 
 ### Changed
 - Mount the configured LiteLLM YAML directly in the proxy instead of generating
@@ -16,6 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dry runs, and show Caddy's container name in status output.
 - Describe unsafe directory ownership or permissions without referring to
   sockets when the shared directory check is used for Caddy.
+- Split large launcher and setup functions and share container helpers; no
+  behaviour change.
+- Reject an infinite or NaN `litellm_settings.keep_alive` when loading the
+  configuration, as `--check-config` already does.
+
+### Fixed
+- Correct the truncated error message for invalid GHCR authorization metadata
+  and mention Caddy in the `--stop` usage error.
+
+### Removed
+- Remove unused helpers for host-run LiteLLM processes and TCP port checks.
+- Remove the unused `hls_proxy_ingress.py` and the handling of its systemd user
+  service. The launcher no longer needs a systemd user manager and does not
+  detect or stop an ingress service started by an older version; stop it before
+  upgrading.
 
 ### Security
 - Reject root invocation of the launcher and `test_configured_models` before

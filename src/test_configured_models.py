@@ -23,11 +23,15 @@ from urllib.request import (
     build_opener,
 )
 
-from hls_caddy import CaddyIngressConfig
+from hls_caddy import CaddyIngressConfig, bracket_ipv6, loopback_for_wildcard
 from hls_caddy_tls import CaddyTLS
 from hls_container_security import reject_root_command
 from hls_paths import validate_install_dir
 from hls_terminal import (
+    STYLE_ERROR,
+    STYLE_ERROR_BOLD,
+    STYLE_SUCCESS,
+    STYLE_WARNING,
     print_banner,
     style_status_line,
     terminal_print as print,
@@ -37,6 +41,8 @@ from hls_version import __version__
 
 
 class _SmokeLogStream:
+    """Write output to the terminal and to the log file."""
+
     def __init__(self, original: TextIO, log: TextIO) -> None:
         self.original = original
         self.log = log
@@ -62,6 +68,7 @@ class _SmokeLogStream:
 
 
 def _smoke_log_context() -> Any:
+    """Return a context that also logs output if install_logs/ exists."""
     configured_root = os.environ.get("INSTALL_ROOT")
     install_root = (
         Path(configured_root)
@@ -95,6 +102,7 @@ def _smoke_log_context() -> Any:
 
 
 def _load_launcher() -> Any:
+    """Import the launcher, whose file name is not a valid module name."""
     configured_root = os.environ.get("INSTALL_ROOT")
     install_root = (
         Path(configured_root)
@@ -114,6 +122,10 @@ def _load_launcher() -> Any:
 
 
 def _missing_files(directory: Path) -> str | None:
+    """Return why a model directory is incomplete, or None if it looks usable.
+
+    Only file names and sizes are checked, not the contents of the weights.
+    """
     if not directory.is_dir():
         return "model directory missing"
     if not (directory / "config.json").is_file():
@@ -146,6 +158,7 @@ def _missing_files(directory: Path) -> str | None:
 
 
 def _running_backends() -> list[str]:
+    """Return the names of all running vLLM containers on this host."""
     result = subprocess.run(
         ["docker", "ps", "--format", "{{.Names}}"],
         capture_output=True,
@@ -162,6 +175,7 @@ def _request(
     *,
     tls_context: ssl.SSLContext | None = None,
 ) -> Any:
+    """Send a GET request, or a POST request with a JSON payload."""
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(
         url,
@@ -200,6 +214,7 @@ def _wait_for_proxy(
 
 
 def _run_launcher(model: str, *options: str) -> None:
+    """Run the installed command and show its output when it has finished."""
     result = subprocess.run(
         ["harinezumigel-llm-stack", model, *options],
         capture_output=True,
@@ -217,6 +232,7 @@ def _run_launcher(model: str, *options: str) -> None:
 
 
 def _normalize_model_selections(selections: list[str] | None) -> list[str] | None:
+    """Split comma-separated names; return None if none remain."""
     if selections is None:
         return None
     names = [
@@ -304,8 +320,8 @@ def _test_model(
     return content.strip()[:200]
 
 
-def _main_impl() -> int:
-    print_banner(f"{Path(sys.argv[0]).name} {__version__}")
+def _parse_arguments() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """Parse and check the options; the parser is needed for later errors."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--preview",
@@ -333,32 +349,34 @@ def _main_impl() -> int:
         parser.error("--max-tokens must be positive")
     if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
         parser.error("--startup-timeout must be finite and greater than zero")
+    return parser, args
 
-    if args.recreate and not args.preview:
-        print(
-            "\n"
-            + terminal_style(
-                "WARNING: --recreate removes and rebuilds Caddy, LiteLLM, and "
-                "each selected model container. Container-local data and Docker "
-                "logs will be lost.",
-                code="1;31",
-            )
+
+def _confirm_recreation() -> bool:
+    """Warn about data loss and require the typed word yes."""
+    print(
+        "\n"
+        + terminal_style(
+            "WARNING: --recreate removes and rebuilds Caddy, LiteLLM, and "
+            "each selected model container. Container-local data and Docker "
+            "logs will be lost.",
+            code=STYLE_ERROR_BOLD,
         )
-        try:
-            confirmation = input(
-                "Type 'yes' to recreate Caddy, LiteLLM and the selected models: "
-            )
-        except EOFError:
-            confirmation = ""
-        if confirmation.strip().lower() != "yes":
-            print("Recreation cancelled; no containers or requests changed.")
-            return 1
-
-    launcher = _load_launcher()
-    stack = launcher.LLMStack(launcher.APP)
-    report = stack.check_config(
-        image_models=set(args.models) if args.models is not None else None
     )
+    try:
+        confirmation = input(
+            "Type 'yes' to recreate Caddy, LiteLLM and the selected models: "
+        )
+    except EOFError:
+        confirmation = ""
+    if confirmation.strip().lower() != "yes":
+        print("Recreation cancelled; no containers or requests changed.")
+        return False
+    return True
+
+
+def _print_config_report(report: Any) -> None:
+    """Print configuration problems to stderr."""
     for error in report.errors:
         print(f"ERROR: {error}", file=sys.stderr)
     for warning in report.warnings:
@@ -366,42 +384,144 @@ def _main_impl() -> int:
         if warning.startswith("Image update:") and sys.stderr.isatty():
             message = "\n".join(style_status_line(line) for line in message.split("\n"))
         print(message, file=sys.stderr)
-    if report.errors:
-        return 1
-    stack.load_models()
-    selected_models: set[str] | None = None
-    if args.models:
-        selected_models = set()
-        unknown: list[str] = []
-        for selection in args.models:
-            resolved = stack._resolve_model_name(selection)
-            if resolved is None:
-                unknown.append(selection)
-            else:
-                selected_models.add(resolved)
-        if unknown:
-            parser.error("Unknown model names or aliases: " + ", ".join(unknown))
+
+
+def _resolve_selection(
+    stack: Any, selections: list[str] | None, parser: argparse.ArgumentParser
+) -> set[str] | None:
+    """Convert names and aliases to model names; None selects all models."""
+    if not selections:
+        return None
+    selected_models: set[str] = set()
+    unknown: list[str] = []
+    for selection in selections:
+        resolved = stack._resolve_model_name(selection)
+        if resolved is None:
+            unknown.append(selection)
+        else:
+            selected_models.add(resolved)
+    if unknown:
+        parser.error("Unknown model names or aliases: " + ", ".join(unknown))
+    return selected_models
+
+
+def _plan_checks(
+    stack: Any, selected_models: set[str] | None, *, recreate: bool
+) -> tuple[list[Any], list[tuple[str, str]]]:
+    """Return the models to test and a SKIP result for each incomplete one."""
     models: list[Any] = []
-    results: list[tuple[str, str]] = []
+    skipped: list[tuple[str, str]] = []
     for model in stack.models.values():
         if selected_models is not None and model.name not in selected_models:
             continue
         directory = Path(stack.config.model_root) / model.model_info["model_dir"]
         reason = _missing_files(directory)
         if reason:
-            results.append((model.name, f"SKIP: {reason}"))
+            skipped.append((model.name, f"SKIP: {reason}"))
             print(f"SKIP {model.name}: {reason}")
         else:
             models.append(model)
             print(
                 f"PLAN {model.name}: "
                 f"{model.model_info.get('mode', 'inference')} -> start"
-                f"{' with recreate' if args.recreate else ''} -> test -> stop"
+                f"{' with recreate' if recreate else ''} -> test -> stop"
             )
+    return models, skipped
 
-    print(
-        f"PLAN Caddy and LiteLLM: start{' with recreate' if args.recreate else ''} -> stop"
+
+def _proxy_base_url(ingress: CaddyIngressConfig) -> str:
+    """Return the URL for API requests, preferring HTTPS if it is enabled."""
+    if ingress.https_enabled:
+        return f"https://{bracket_ipv6(ingress.bind_host)}:{ingress.https_port}"
+    host = loopback_for_wildcard(ingress.bind_host)
+    return f"http://{bracket_ipv6(host)}:{ingress.http_port}"
+
+
+def _check_model(
+    model: Any,
+    base_url: str,
+    api_key: str,
+    args: argparse.Namespace,
+    results: list[tuple[str, str]],
+    *,
+    tls_context: ssl.SSLContext | None,
+) -> None:
+    """Start, test and stop one model, and add its PASS or FAIL to the results."""
+    status = "FAIL"
+    try:
+        options = [
+            "--start",
+            "--startup-logs",
+            "--startup-timeout",
+            str(args.startup_timeout),
+        ]
+        if args.recreate:
+            options.append("--recreate")
+        _run_launcher(model.name, *options)
+        result = _test_model(
+            base_url, api_key, model, args.max_tokens, tls_context=tls_context
+        )
+        status = "PASS"
+        print(f"PASS {model.name}: {result}")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        subprocess.CalledProcessError,
+    ) as error:
+        detail = str(error)
+        if isinstance(error, HTTPError):
+            detail += ": " + error.read(4096).decode(errors="replace")
+        for secret in (api_key, model.api_key):
+            if secret:
+                detail = detail.replace(secret, "***REDACTED***")
+        print(f"FAIL {model.name}: {detail}", file=sys.stderr)
+    finally:
+        # Record the result first, because stopping the model can also fail.
+        results.append((model.name, status))
+        # Stop even after a startup timeout; never overlap model allocations.
+        _run_launcher(model.name, "--stop")
+        if _running_backends():
+            raise RuntimeError("Backend still running after stop; aborting")
+
+
+def _print_summary(results: list[tuple[str, str]]) -> None:
+    """Print one colored PASS, FAIL or SKIP line for each result."""
+    print("\n=== Model check summary ===")
+    status_colors = {
+        "PASS": STYLE_SUCCESS,
+        "FAIL": STYLE_ERROR,
+        "SKIP": STYLE_WARNING,
+    }
+    for name, status in results:
+        label = terminal_style(name, code="35")
+        outcome = terminal_style(status, code=status_colors[status.partition(":")[0]])
+        print(f"{label}: {outcome}")
+
+
+def _main_impl() -> int:
+    """Check the configured models one after another and return the exit code."""
+    print_banner(f"{Path(sys.argv[0]).name} {__version__}")
+    parser, args = _parse_arguments()
+    if args.recreate and not args.preview and not _confirm_recreation():
+        return 1
+
+    launcher = _load_launcher()
+    stack = launcher.LLMStack(launcher.APP)
+    report = stack.check_config(
+        image_models=set(args.models) if args.models is not None else None
     )
+    _print_config_report(report)
+    if report.errors:
+        return 1
+    stack.load_models()
+    selected_models = _resolve_selection(stack, args.models, parser)
+    models, results = _plan_checks(stack, selected_models, recreate=args.recreate)
+
+    recreate_note = " with recreate" if args.recreate else ""
+    print(f"PLAN Caddy and LiteLLM: start{recreate_note} -> stop")
     if args.preview:
         print(
             "\nPreview only; no containers or requests changed. "
@@ -409,20 +529,14 @@ def _main_impl() -> int:
         )
         return 0
 
-    key = os.environ.get("LITELLM_MASTER_KEY", "")
-    if not key:
+    api_key = os.environ.get("LITELLM_MASTER_KEY", "")
+    if not api_key:
         raise RuntimeError("LITELLM_MASTER_KEY is required")
     ingress = CaddyIngressConfig.from_environment(
         stack.config.caddy_bind_host, stack.config.caddy_http_port, os.environ
     )
-    host = ingress.bind_host
-    if ingress.mode == "http" and host in ("0.0.0.0", "::"):
-        host = "127.0.0.1" if host == "0.0.0.0" else "::1"
-    url_host = f"[{host}]" if ":" in host else host
-    scheme = "http" if ingress.mode == "http" else "https"
-    port = ingress.http_port if scheme == "http" else ingress.https_port
-    base = f"{scheme}://{url_host}:{port}"
-    failed = bool(results)
+    base_url = _proxy_base_url(ingress)
+    # Whatever fails below, finally stops all services and prints the summary.
     try:
         print("\nStopping LiteLLM and all configured model backends before testing.")
         _run_launcher("all", "--stop")
@@ -438,13 +552,15 @@ def _main_impl() -> int:
         _run_launcher("caddy", *proxy_options)
         _run_launcher("litellm", *proxy_options)
         tls_context = None
-        if scheme == "https":
+        if ingress.https_enabled:
             tls_context = CaddyTLS.from_environment(
                 launcher.INSTALLED_BASE, os.environ
             ).client_context()
         proxy_status = "FAIL"
         try:
-            _wait_for_proxy(base, key, args.startup_timeout, tls_context=tls_context)
+            _wait_for_proxy(
+                base_url, api_key, args.startup_timeout, tls_context=tls_context
+            )
             proxy_status = "PASS"
             print("PASS LiteLLM: model-list API responded.")
         finally:
@@ -453,60 +569,20 @@ def _main_impl() -> int:
         for model in models:
             if _running_backends():
                 raise RuntimeError("Another vLLM backend started; refusing to continue")
-            status = "FAIL"
-            try:
-                options = [
-                    "--start",
-                    "--startup-logs",
-                    "--startup-timeout",
-                    str(args.startup_timeout),
-                ]
-                if args.recreate:
-                    options.append("--recreate")
-                _run_launcher(model.name, *options)
-                result = _test_model(
-                    base, key, model, args.max_tokens, tls_context=tls_context
-                )
-                status = "PASS"
-                print(f"PASS {model.name}: {result}")
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                IndexError,
-                TypeError,
-                subprocess.CalledProcessError,
-            ) as error:
-                detail = str(error)
-                if isinstance(error, HTTPError):
-                    detail += ": " + error.read(4096).decode(errors="replace")
-                for secret in (key, model.api_key):
-                    if secret:
-                        detail = detail.replace(secret, "***REDACTED***")
-                print(f"FAIL {model.name}: {detail}", file=sys.stderr)
-                failed = True
-            finally:
-                results.append((model.name, status))
-                # Stop even after a startup timeout; never overlap model allocations.
-                _run_launcher(model.name, "--stop")
-                if _running_backends():
-                    raise RuntimeError("Backend still running after stop; aborting")
+            _check_model(
+                model, base_url, api_key, args, results, tls_context=tls_context
+            )
     finally:
         print("\nStopping Caddy, LiteLLM and model backends.")
         _run_launcher("all", "--stop")
-        print("\n=== Model check summary ===")
-        status_colors = {"PASS": "32", "FAIL": "31", "SKIP": "33"}
-        for name, status in results:
-            label = terminal_style(name, code="35")
-            outcome = terminal_style(
-                status, code=status_colors[status.partition(":")[0]]
-            )
-            print(f"{label}: {outcome}")
+        _print_summary(results)
         print("Caddy, LiteLLM and configured model backends were stopped.")
-    return 1 if failed else 0
+    # A skipped model also counts as a failure.
+    return 1 if any(status != "PASS" for _, status in results) else 0
 
 
 def _main() -> int:
+    """Run the checks as a normal user with logging."""
     reject_root_command("test_configured_models")
     with _smoke_log_context():
         return _main_impl()

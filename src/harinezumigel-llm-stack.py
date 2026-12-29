@@ -2,8 +2,8 @@
 # pylint: disable=too-many-lines,too-few-public-methods
 """harinezumigel-llm-stack - Unified LiteLLM + vLLM launcher.
 
-This script provides a unified interface for managing LiteLLM proxy servers and
-vLLM model backends running in Docker containers.
+This script provides a unified interface for managing the Caddy ingress, the
+LiteLLM proxy server and vLLM model backends running in Docker containers.
 
 DISCLAIMER: This project is not affiliated with LLMStack (llmstack.ai / Promptly)
 
@@ -16,10 +16,11 @@ The script reads configuration from two sources:
 It manages:
 1. LiteLLM proxy server (network-isolated Docker container)
 2. vLLM model backends (network-isolated Docker containers)
+3. Caddy ingress (HTTPS and optional HTTP access to LiteLLM)
 
 ## Features
 
-- Start/stop LiteLLM proxy and vLLM model containers
+- Start/stop Caddy, LiteLLM proxy and vLLM model containers
 - Per-model Unix-socket endpoints
 - Container reuse to avoid unnecessary rebuilds
 - Dry-run mode for safe testing
@@ -28,7 +29,8 @@ It manages:
 
 ## Safety
 
-- Only manages containers with 'vllm-' prefix
+- Only manages its own model ('vllm-'), LiteLLM ('hls-litellm-') and Caddy
+  ('hls-caddy-') containers
 - Respects --dry-run flag for all destructive operations
 - Requires explicit --recreate flag to remove containers
   ! Do NOT store models or any non-reproducible data inside containers.
@@ -110,7 +112,6 @@ import math
 import os
 import re
 import shlex
-import socket
 import stat
 import subprocess
 import sys
@@ -318,13 +319,10 @@ from hls_stack_support import (
     format_sampling_parameters,
     litellm_container_identity,
     litellm_container_name,
-    litellm_ingress_unit,
     litellm_socket_path,
-    port_in_use,
     redact_command,
     resolve_env_value,
     run_command,
-    start_background_process,
     style_help,
     validate_model_info,
     validate_model_requirements,
@@ -406,7 +404,6 @@ __all__ = [
     "json",
     "litellm_container_identity",
     "litellm_container_name",
-    "litellm_ingress_unit",
     "litellm_socket_path",
     "load_groups",
     "math",
@@ -415,7 +412,6 @@ __all__ = [
     "open_directory_no_symlinks",
     "parse_env_assignment",
     "partial",
-    "port_in_use",
     "prepare_model_socket",
     "re",
     "redact_command",
@@ -428,8 +424,6 @@ __all__ = [
     "run_startup",
     "select_models",
     "shlex",
-    "socket",
-    "start_background_process",
     "startup_category",
     "stat",
     "style_help",

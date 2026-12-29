@@ -18,6 +18,7 @@ def is_nonempty_string(value: Any) -> bool:
 
 
 def _is_config_bool(value: Any) -> bool:
+    """Return whether _config_bool() can convert the value."""
     return (
         isinstance(value, bool)
         or (type(value) is int and value in (0, 1))
@@ -29,6 +30,7 @@ def _is_config_bool(value: Any) -> bool:
 
 
 def _config_bool(value: Any) -> bool:
+    """Convert the boolean spellings accepted in config.yaml."""
     if isinstance(value, bool):
         return value
     if type(value) is int:
@@ -38,31 +40,40 @@ def _config_bool(value: Any) -> bool:
     raise ValueError("value is not a supported boolean")
 
 
-def _is_json_value(value: Any, active: set[int] | None = None) -> bool:
+def _is_json_value(value: Any, open_container_ids: set[int] | None = None) -> bool:
+    """Return whether a value can be written as JSON.
+
+    ``open_container_ids`` holds the containers that are currently being checked.
+    Meeting one of them again means that the value contains itself.
+    """
     if value is None or isinstance(value, (str, bool, int)):
         return True
     if isinstance(value, float):
         return math.isfinite(value)
     if not isinstance(value, (list, dict)):
         return False
-    if active is None:
-        active = set()
+    if open_container_ids is None:
+        open_container_ids = set()
     identity = id(cast(object, value))
-    if identity in active:
+    if identity in open_container_ids:
         return False
-    active.add(identity)
+    open_container_ids.add(identity)
     try:
         if isinstance(value, list):
-            return all(_is_json_value(item, active) for item in cast(list[Any], value))
+            return all(
+                _is_json_value(item, open_container_ids)
+                for item in cast(list[Any], value)
+            )
         return all(
-            isinstance(key, str) and _is_json_value(item, active)
+            isinstance(key, str) and _is_json_value(item, open_container_ids)
             for key, item in cast(dict[object, Any], value).items()
         )
     finally:
-        active.remove(identity)
+        open_container_ids.remove(identity)
 
 
 def is_json_object(value: Any) -> bool:
+    """Return whether value is a JSON-compatible mapping or its JSON text."""
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -72,6 +83,7 @@ def is_json_object(value: Any) -> bool:
 
 
 def _is_nonnegative_number(value: Any) -> bool:
+    """Return whether value is a finite number, but not a boolean, >= 0."""
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -86,6 +98,7 @@ _REQUIRED_SETTING_FIELDS: dict[str, tuple[Callable[[Any], bool], Any]] = {
 
 
 def _is_required_settings(value: Any) -> bool:
+    """Return whether every requirement is supported and well-formed."""
     if not isinstance(value, dict):
         return False
     for key, requirement in cast(dict[object, Any], value).items():

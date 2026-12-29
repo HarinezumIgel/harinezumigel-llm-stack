@@ -9,6 +9,7 @@ from pathlib import Path
 
 from hls_image_checks import (
     CommandRunner,
+    command_failure_detail,
     IMAGE_DOWNLOAD_LICENSE_NOTICE,
     ImageTagChecker,
     ImageUpdateChecker,
@@ -41,6 +42,7 @@ class PreflightChecks:
 
     @property
     def newer_tag_filters(self) -> list[str]:
+        """Describe which tags the last tag check considered."""
         return self._tag_checker.newer_tag_filters
 
     def check_image_available(self, *, include_id: bool = False) -> str | None:
@@ -75,13 +77,15 @@ class PreflightChecks:
             )
         raise RuntimeError(
             f"Could not inspect Docker image {self.image!r}: "
-            f"{detail or f'docker exited with status {result.returncode}'}"
+            f"{command_failure_detail(result)}"
         )
 
     def check_image_update(self) -> str | None:
+        """Return a warning if the registry has a different image for the tag."""
         return self._image_update_checker.check_image_update()
 
     def check_newer_image_tags(self, *, include_digests: bool = False) -> str | None:
+        """Return a warning if there are newer tags for this image."""
         return self._tag_checker.check_newer_image_tags(include_digests=include_digests)
 
     def check_gpu_memory(
@@ -100,59 +104,20 @@ class PreflightChecks:
             if len(model_names) == 1
             else f"{len(model_names)} selected models ({', '.join(model_names)})"
         )
-        command = [
-            "nvidia-smi",
-            "--query-gpu=index,memory.free,memory.total",
-            "--format=csv,noheader,nounits",
-        ]
-        result = self._run_command(command, capture=True)
-        if result.returncode != 0:
-            print(f"ERROR: Could not check available GPU VRAM for {target}.")
-            if result.stderr.strip():
-                print(result.stderr.strip())
-            sys.exit(1)
-
-        gpu_zero: tuple[float, float] | None = None
-        memory_name = "GPU VRAM"
-        try:
-            for line in result.stdout.splitlines():
-                fields = [field.strip() for field in line.split(",")]
-                if len(fields) != 3:
-                    raise ValueError("unexpected nvidia-smi output")
-                index = int(fields[0])
-                if index != 0:
-                    continue
-                if any(value in ("N/A", "[N/A]") for value in fields[1:]):
-                    gpu_zero = self._gb10_shared_memory()
-                    memory_name = "Shared system memory"
-                    continue
-                free_mb, total_mb = (int(field) for field in fields[1:])
-                if total_mb <= 0 or free_mb < 0:
-                    raise ValueError("invalid GPU memory values")
-                if index == 0:
-                    gpu_zero = (free_mb, total_mb)
-        except ValueError:
-            print("ERROR: Could not parse GPU VRAM reported by nvidia-smi.")
-            sys.exit(1)
-
-        if gpu_zero is None:
-            print("ERROR: nvidia-smi did not report GPU 0.")
-            sys.exit(1)
-
-        free_mb, total_mb = gpu_zero
-        required_mb = total_mb * gpu_memory_utilization
-        label = " (dry-run)" if dry_run else ""
+        free_mib, total_mib, memory_name = self._gpu_zero_memory(target)
+        required_mib = total_mib * gpu_memory_utilization
+        dry_run_note = " (dry-run)" if dry_run else ""
         memory_details = (
-            f"Available: {free_mb:g} MiB ({free_mb / 1024:.2f} GiB); "
-            f"required: {required_mb:.0f} MiB ({required_mb / 1024:.2f} GiB) "
+            f"Available: {free_mib:g} MiB ({free_mib / 1024:.2f} GiB); "
+            f"required: {required_mib:.0f} MiB ({required_mib / 1024:.2f} GiB) "
             f"({gpu_memory_utilization:.0%} of "
-            f"{total_mb:g} MiB ({total_mb / 1024:.2f} GiB))."
+            f"{total_mib:g} MiB ({total_mib / 1024:.2f} GiB))."
         )
-        if (total_mb if capacity_only else free_mb) < required_mb:
+        if (total_mib if capacity_only else free_mib) < required_mib:
             capacity_label = " total capacity" if capacity_only else ""
             print(
                 f"ERROR: Insufficient {memory_name}{capacity_label} "
-                f"for {target}{label}."
+                f"for {target}{dry_run_note}."
             )
             print(f"  GPU 0: {memory_details}")
             sys.exit(1)
@@ -167,9 +132,54 @@ class PreflightChecks:
             return
 
         print(
-            f"{memory_name} preflight{label} passed for {target}. "
+            f"{memory_name} preflight{dry_run_note} passed for {target}. "
             f"GPU 0: {memory_details}"
         )
+
+    def _gpu_zero_memory(self, target: str) -> tuple[float, float, str]:
+        """Return GPU 0's free and total memory in MiB, and the memory's name.
+
+        Exits if the values cannot be read. ``target`` is only used in messages.
+        """
+        command = [
+            "nvidia-smi",
+            "--query-gpu=index,memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ]
+        result = self._run_command(command, capture=True)
+        if result.returncode != 0:
+            print(f"ERROR: Could not check available GPU VRAM for {target}.")
+            if result.stderr.strip():
+                print(result.stderr.strip())
+            sys.exit(1)
+
+        gpu_zero_memory: tuple[float, float] | None = None
+        memory_name = "GPU VRAM"
+        try:
+            for line in result.stdout.splitlines():
+                fields = [field.strip() for field in line.split(",")]
+                if len(fields) != 3:
+                    raise ValueError("unexpected nvidia-smi output")
+                if int(fields[0]) != 0:
+                    continue
+                if any(value in ("N/A", "[N/A]") for value in fields[1:]):
+                    # GB10 has no separate VRAM: CPU and GPU share system memory.
+                    gpu_zero_memory = self._gb10_shared_memory()
+                    memory_name = "Shared system memory"
+                    continue
+                free_mib, total_mib = (int(field) for field in fields[1:])
+                if total_mib <= 0 or free_mib < 0:
+                    raise ValueError("invalid GPU memory values")
+                gpu_zero_memory = (free_mib, total_mib)
+        except ValueError:
+            print("ERROR: Could not parse GPU VRAM reported by nvidia-smi.")
+            sys.exit(1)
+
+        if gpu_zero_memory is None:
+            print("ERROR: nvidia-smi did not report GPU 0.")
+            sys.exit(1)
+        free_memory, total_memory = gpu_zero_memory
+        return free_memory, total_memory, memory_name
 
     def _gb10_shared_memory(self) -> tuple[float, float]:
         """Read GB10 shared memory using the same counters as DGX Dashboard."""
@@ -227,6 +237,10 @@ class PreflightChecks:
         output_parts = [result.stdout.strip(), result.stderr.strip()]
         output = "\n".join(part for part in output_parts if part)
 
+        self._report_driver_failure(output)
+
+    def _report_driver_failure(self, output: str) -> None:
+        """Explain a failed probe; exit only if a driver mismatch is confirmed."""
         print("NVIDIA pre-run compatibility check failed.")
         print(f"Docker image: {self.image}")
 
